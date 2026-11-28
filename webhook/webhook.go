@@ -119,7 +119,7 @@ func (d *Dispatcher) send(entry *Entry, name, ip string) {
 		log.Printf("WEBHOOK: failed to send to %s: %v", entry.URL, err)
 		return
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		log.Printf("WEBHOOK: successfully sent to %s (status %d)", entry.URL, resp.StatusCode)

@@ -2,7 +2,7 @@
 vendor/
 /whoami
 /who
-dist/
+/dist/
 config.json
 .claude
 docs/

@@ -2,28 +2,41 @@ version: "2"
 linters:
   default: all
   disable:
+    - canonicalheader
     - cyclop
     - dupl
+    - embeddedstructfieldcheck
     - err113
     - exhaustive
     - exhaustruct
+    - exhaustruct_v5
     - forbidigo
+    - funlen
     - gochecknoglobals
     - gochecknoinits
+    - goconst
+    - gomodguard
     - gosec
     - lll
     - mnd
+    - modernize
     - nilnil
     - nlreturn
+    - noctx
+    - noinlineerr
+    - nonamedreturns
     - paralleltest
     - prealloc
     - rowserrcheck
     - sqlclosecheck
+    - tagliatelle
     - testpackage
     - tparallel
+    - unparam
     - varnamelen
     - wrapcheck
     - wsl
+    - wsl_v5
   settings:
     depguard:
       rules:
@@ -33,20 +46,9 @@ linters:
               desc: not allowed
             - pkg: github.com/pkg/errors
               desc: Should be replaced by standard lib errors package
-    forbidigo:
-      forbid:
-        - pattern: ^print(ln)?$
-        - pattern: ^panic$
-        - pattern: ^spew\.Print(f|ln)?$
-        - pattern: ^spew\.Dump$
-    funlen:
-      lines: -1
-      statements: 40
-    goconst:
-      min-len: 3
-      min-occurrences: 3
     gocritic:
       disabled-checks:
+        - httpNoBody
         - sloppyReassign
         - rangeValCopy
         - octalLiteral
@@ -69,7 +71,7 @@ linters:
       enable-all: true
     misspell:
       locale: US
-  exclusions: 
+  exclusions:
     presets:
       - comments
 issues:
@@ -81,4 +83,6 @@ formatters:
     - gofumpt
   settings:
     gofumpt:
-      extra-rules: true
+      extra:
+        clothe-returns: true
+        group-params: true

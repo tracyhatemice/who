@@ -30,7 +30,7 @@ type Server struct {
 }
 
 // getClientIP extracts the client IP from the request.
-// Priority: X-Forwarded-For (last) > X-Real-IP > RemoteAddr
+// Priority: X-Forwarded-For (last) > X-Real-IP > RemoteAddr.
 func getClientIP(r *http.Request) string {
 	// Check X-Forwarded-For (use last IP - closest to server)
 	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {

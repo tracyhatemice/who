@@ -15,7 +15,7 @@ import (
 
 const route53Host = "route53.amazonaws.com"
 
-// XML structures for Route53 API
+// XML structures for Route53 API.
 type changeRequest struct {
 	XMLName     xml.Name    `xml:"ChangeResourceRecordSetsRequest"`
 	XMLNS       string      `xml:"xmlns,attr"`
@@ -89,7 +89,7 @@ func (r *Route53) Update(domain, ip string, ttl int) error {
 	if err != nil {
 		return fmt.Errorf("executing request: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode >= 300 {
 		respBody, _ := io.ReadAll(resp.Body)
@@ -102,7 +102,7 @@ func (r *Route53) Update(domain, ip string, ttl int) error {
 func (r *Route53) buildChangeXML(domain, ip, recordType string, ttl int) ([]byte, error) {
 	// Ensure domain ends with a dot (FQDN)
 	if !strings.HasSuffix(domain, ".") {
-		domain = domain + "."
+		domain += "."
 	}
 
 	req := changeRequest{
