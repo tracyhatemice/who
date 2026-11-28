@@ -145,7 +145,7 @@ function inspectIamRecord() {
             </dt>
             <dd class="flex flex-col gap-1.5">
               {#if resultIps.length > 0}
-                {#each resultIps as addr (addr)}
+                {#each resultIps as addr, idx (`${idx}:${addr}`)}
                   <CopyText value={addr} label="Copy result IP" />
                 {/each}
               {:else}
