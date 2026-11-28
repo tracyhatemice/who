@@ -106,13 +106,16 @@ func TestStoreSnapshotAndDelete(t *testing.T) {
 	}
 
 	s.Load("bob", "2001:db8::2", 999)
+	s.LoadIfAbsent("bob", "2001:db8::ffff", 111)
+	s.LoadIfAbsent("carol", "192.0.2.44", 777)
 
 	snap := s.Snapshot()
 	wantSnap := map[string]StoreSnapshot{
 		"alice": {IP: "198.51.100.7", LastUpdate: ts2},
 		"bob":   {IP: "2001:db8::2", LastUpdate: 999},
+		"carol": {IP: "192.0.2.44", LastUpdate: 777},
 	}
-	if len(snap) != len(wantSnap) || snap["alice"] != wantSnap["alice"] || snap["bob"] != wantSnap["bob"] {
+	if len(snap) != len(wantSnap) || snap["alice"] != wantSnap["alice"] || snap["bob"] != wantSnap["bob"] || snap["carol"] != wantSnap["carol"] {
 		t.Fatalf("Snapshot() = %+v, want %+v", snap, wantSnap)
 	}
 
@@ -123,6 +126,7 @@ func TestStoreSnapshotAndDelete(t *testing.T) {
 	}
 
 	s.Delete("alice")
+	s.Delete("carol")
 	s.Delete("missing")
 	if _, ok := s.Get("alice"); ok {
 		t.Error("expected alice to be deleted")

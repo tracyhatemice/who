@@ -161,9 +161,7 @@ func (s *Server) persistIamChange(
 	}
 
 	if isPersisted {
-		if err := s.db.UpdateWhoIP(ctx, name, newIP, lastUpdate); err != nil && !errors.Is(err, storage.ErrNotFound) {
-			log.Printf("WHO: failed to update persisted IP for %s: %v", name, err)
-		}
+		s.persistWhoIP(ctx, name)
 	}
 
 	historyID, err := s.db.RecordIPChange(ctx, storage.IPHistoryEntry{
@@ -178,6 +176,22 @@ func (s *Server) persistIamChange(
 		log.Printf("WHO: failed to record IP history for %s: %v", name, err)
 	}
 	return historyID
+}
+
+func (s *Server) persistWhoIP(ctx context.Context, name string) {
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+
+	if s.store == nil {
+		return
+	}
+	curIP, curTS, ok := s.store.GetRecord(name)
+	if !ok || curIP == "" {
+		return
+	}
+	if err := s.db.UpdateWhoIP(ctx, name, curIP, curTS); err != nil && !errors.Is(err, storage.ErrNotFound) {
+		log.Printf("WHO: failed to update persisted IP for %s: %v", name, err)
+	}
 }
 
 // saveWhoIP updates the IP and last-change timestamp for a who entry

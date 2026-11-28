@@ -164,10 +164,7 @@ func (s *Server) syncWhoRecordsSnapshot(
 			continue
 		}
 		if rec.IP != "" && s.store != nil {
-			curIP, curTS, ok := s.store.GetRecord(rec.IAM)
-			if !ok || curIP != rec.IP || curTS != rec.LastUpdate {
-				s.store.Load(rec.IAM, rec.IP, rec.LastUpdate)
-			}
+			s.store.LoadIfAbsent(rec.IAM, rec.IP, rec.LastUpdate)
 		}
 	}
 

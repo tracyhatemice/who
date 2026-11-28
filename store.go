@@ -59,6 +59,16 @@ func (s *Store) Load(name, ip string, lastUpdate int64) {
 	s.data[name] = record{ip: ip, lastUpdate: lastUpdate}
 }
 
+// LoadIfAbsent pre-loads a name-IP mapping only when name is not already present
+// in the store, avoiding overwriting live /iam updates during concurrent reloads.
+func (s *Store) LoadIfAbsent(name, ip string, lastUpdate int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.data[name]; !exists {
+		s.data[name] = record{ip: ip, lastUpdate: lastUpdate}
+	}
+}
+
 // Delete removes a name-IP mapping from the store if present.
 func (s *Store) Delete(name string) {
 	s.mu.Lock()

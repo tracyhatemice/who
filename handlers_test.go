@@ -486,24 +486,7 @@ func TestWrapPublicRecordsWhoamiWhoisAndConcurrentReload(t *testing.T) {
 		mux.ServeHTTP(rec, req)
 	}
 
-	// Concurrent ReloadFromDB + /whois + /iam race test.
-	var wg sync.WaitGroup
-	for i := range 8 {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			for range 10 {
-				if id%2 == 0 {
-					_ = srv.ReloadFromDB(ctx)
-				} else {
-					req := httptest.NewRequest(http.MethodGet, "/whois/dual", nil)
-					rec := httptest.NewRecorder()
-					mux.ServeHTTP(rec, req)
-				}
-			}
-		}(i)
-	}
-	wg.Wait()
+	runConcurrentReloadWhoisIam(t, srv, mux)
 
 	if err := logger.Close(ctx); err != nil {
 		t.Fatalf("logger.Close: %v", err)
@@ -514,8 +497,50 @@ func TestWrapPublicRecordsWhoamiWhoisAndConcurrentReload(t *testing.T) {
 		t.Fatalf("expected whoami_headers ResultIP empty, got %+v (err=%v)", hdrLogs.Items, err)
 	}
 
-	whoisLogs, err := db.QueryAccessLogs(ctx, storage.AccessLogFilter{Kind: "whois", IAM: "dual", Limit: 10})
-	if err != nil || len(whoisLogs.Items) == 0 || whoisLogs.Items[0].ResultIP != "198.51.100.1,2001:db8::1" {
-		t.Fatalf("expected alias whois ResultIP '198.51.100.1,2001:db8::1', got %+v (err=%v)", whoisLogs.Items, err)
+	whoisLogs, err := db.QueryAccessLogs(ctx, storage.AccessLogFilter{Kind: "whois", IAM: "dual", Limit: 200})
+	if err != nil || len(whoisLogs.Items) == 0 {
+		t.Fatalf("expected alias whois logs, got %+v (err=%v)", whoisLogs.Items, err)
+	}
+	oldestWhois := whoisLogs.Items[len(whoisLogs.Items)-1]
+	if oldestWhois.ResultIP != "198.51.100.1,2001:db8::1" {
+		t.Fatalf("expected initial alias whois ResultIP '198.51.100.1,2001:db8::1', got %+v", oldestWhois)
+	}
+}
+
+func runConcurrentReloadWhoisIam(t *testing.T, srv *Server, mux *http.ServeMux) {
+	t.Helper()
+	ctx := context.Background()
+
+	var wg sync.WaitGroup
+	for i := range 9 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for step := range 15 {
+				switch id % 3 {
+				case 0:
+					_ = srv.ReloadFromDB(ctx)
+				case 1:
+					req := httptest.NewRequest(http.MethodGet, "/whois/dual", nil)
+					rec := httptest.NewRecorder()
+					mux.ServeHTTP(rec, req)
+				default:
+					octet := (id*20+step)%250 + 2
+					target := fmt.Sprintf("/iam/v4/198.51.100.%d", octet)
+					req := httptest.NewRequest(http.MethodGet, target, nil)
+					req.Header.Set("X-Real-Ip", "192.0.2.88")
+					rec := httptest.NewRecorder()
+					mux.ServeHTTP(rec, req)
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	storeIP, storeTS, storeOK := srv.store.GetRecord("v4")
+	whoRec, err := srv.db.GetWhoRecord(ctx, "v4")
+	if !storeOK || err != nil || whoRec.IP != storeIP || whoRec.LastUpdate != storeTS {
+		t.Fatalf("Store and who_entries diverged after concurrent /iam + ReloadFromDB: store=(%q,%d,%v) db=(%+v,%v)",
+			storeIP, storeTS, storeOK, whoRec, err)
 	}
 }
