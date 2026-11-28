@@ -1,0 +1,966 @@
+package auth_test
+
+import (
+	"context"
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/tracyhatemice/who/internal/auth"
+	"github.com/tracyhatemice/who/internal/storage"
+)
+
+type idTokenClaimsSpec struct {
+	Sub           string
+	Email         string
+	EmailVerified *bool
+	Name          string
+	OverrideNonce string
+}
+
+type authCodeRecord struct {
+	codeChallenge   string
+	challengeMethod string
+	nonce           string
+	redirectURI     string
+	claims          idTokenClaimsSpec
+}
+
+type discoveryDoc struct {
+	Issuer                           string   `json:"issuer"`
+	AuthorizationEndpoint            string   `json:"authorization_endpoint"`
+	TokenEndpoint                    string   `json:"token_endpoint"`
+	JWKSURI                          string   `json:"jwks_uri"`
+	ResponseTypesSupported           []string `json:"response_types_supported"`
+	SubjectTypesSupported            []string `json:"subject_types_supported"`
+	IDTokenSigningAlgValuesSupported []string `json:"id_token_signing_alg_values_supported"`
+}
+
+type jwkEntry struct {
+	Kty string `json:"kty"`
+	Alg string `json:"alg"`
+	Use string `json:"use"`
+	Kid string `json:"kid"`
+	N   string `json:"n"`
+	E   string `json:"e"`
+}
+
+type jwksDoc struct {
+	Keys []jwkEntry `json:"keys"`
+}
+
+type tokenEndpointResponse struct {
+	AccessToken string `json:"access_token"`
+	TokenType   string `json:"token_type"`
+	ExpiresIn   int    `json:"expires_in"`
+	IDToken     string `json:"id_token"`
+}
+
+type mockOIDCIdP struct {
+	server        *httptest.Server
+	privKey       *rsa.PrivateKey
+	kid           string
+	mu            sync.Mutex
+	codes         map[string]authCodeRecord
+	nextClaims    idTokenClaimsSpec
+	discoveryHits atomic.Int64
+	tokenCalls    atomic.Int64
+}
+
+func newMockOIDCIdP(t *testing.T) *mockOIDCIdP {
+	t.Helper()
+
+	privKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	mustNoErr(t, err, "rsa.GenerateKey")
+
+	verified := true
+	idp := &mockOIDCIdP{
+		privKey: privKey,
+		kid:     "test-rsa-key-1",
+		codes:   make(map[string]authCodeRecord),
+		nextClaims: idTokenClaimsSpec{
+			Sub:           "sub-owner-1",
+			Email:         "owner@example.org",
+			EmailVerified: &verified,
+			Name:          "Site Owner",
+		},
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /.well-known/openid-configuration", idp.handleDiscovery)
+	mux.HandleFunc("GET /jwks", idp.handleJWKS)
+	mux.HandleFunc("GET /authorize", idp.handleAuthorize)
+	mux.HandleFunc("POST /token", idp.handleToken)
+
+	idp.server = httptest.NewServer(mux)
+	t.Cleanup(idp.server.Close)
+	return idp
+}
+
+func (m *mockOIDCIdP) setNextClaims(spec idTokenClaimsSpec) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.nextClaims = spec
+}
+
+func (m *mockOIDCIdP) issueCode(t *testing.T, authRedirectURL string) (code, state string) {
+	t.Helper()
+
+	parsed, err := url.Parse(authRedirectURL)
+	mustNoErr(t, err, "parse auth redirect URL")
+	if !strings.HasPrefix(authRedirectURL, m.server.URL+"/authorize?") {
+		t.Fatalf("unexpected authorize URL %q (want prefix %q)", authRedirectURL, m.server.URL+"/authorize?")
+	}
+
+	q := parsed.Query()
+	state = q.Get("state")
+	nonce := q.Get("nonce")
+	challenge := q.Get("code_challenge")
+	method := q.Get("code_challenge_method")
+	redirectURI := q.Get("redirect_uri")
+
+	if state == "" || nonce == "" || challenge == "" {
+		t.Fatalf("missing OIDC/PKCE params in authorize URL: %v", q)
+	}
+	if method != "S256" {
+		t.Fatalf("expected code_challenge_method=S256, got %q", method)
+	}
+
+	var raw [16]byte
+	_, randErr := rand.Read(raw[:])
+	mustNoErr(t, randErr, "rand.Read")
+	code = base64.RawURLEncoding.EncodeToString(raw[:])
+
+	m.mu.Lock()
+	m.codes[code] = authCodeRecord{
+		codeChallenge:   challenge,
+		challengeMethod: method,
+		nonce:           nonce,
+		redirectURI:     redirectURI,
+		claims:          m.nextClaims,
+	}
+	m.mu.Unlock()
+
+	return code, state
+}
+
+func (m *mockOIDCIdP) handleDiscovery(w http.ResponseWriter, _ *http.Request) {
+	m.discoveryHits.Add(1)
+	writeTestJSON(w, discoveryDoc{
+		Issuer:                           m.server.URL,
+		AuthorizationEndpoint:            m.server.URL + "/authorize",
+		TokenEndpoint:                    m.server.URL + "/token",
+		JWKSURI:                          m.server.URL + "/jwks",
+		ResponseTypesSupported:           []string{"code"},
+		SubjectTypesSupported:            []string{"public"},
+		IDTokenSigningAlgValuesSupported: []string{"RS256"},
+	})
+}
+
+func (m *mockOIDCIdP) handleJWKS(w http.ResponseWriter, _ *http.Request) {
+	pub := &m.privKey.PublicKey
+	nB64 := base64.RawURLEncoding.EncodeToString(pub.N.Bytes())
+	eBytes := big.NewInt(int64(pub.E)).Bytes()
+	eB64 := base64.RawURLEncoding.EncodeToString(eBytes)
+
+	writeTestJSON(w, jwksDoc{
+		Keys: []jwkEntry{
+			{
+				Kty: "RSA",
+				Alg: "RS256",
+				Use: "sig",
+				Kid: m.kid,
+				N:   nB64,
+				E:   eB64,
+			},
+		},
+	})
+}
+
+func (m *mockOIDCIdP) handleAuthorize(w http.ResponseWriter, _ *http.Request) {
+	w.WriteHeader(http.StatusOK)
+}
+
+func (m *mockOIDCIdP) handleToken(w http.ResponseWriter, r *http.Request) {
+	m.tokenCalls.Add(1)
+
+	if err := r.ParseForm(); err != nil || r.Form.Get("grant_type") != "authorization_code" {
+		http.Error(w, `{"error":"invalid_request"}`, http.StatusBadRequest)
+		return
+	}
+
+	code := r.Form.Get("code")
+	verifier := r.Form.Get("code_verifier")
+	redirectURI := r.Form.Get("redirect_uri")
+
+	m.mu.Lock()
+	rec, ok := m.codes[code]
+	delete(m.codes, code)
+	m.mu.Unlock()
+
+	if !ok || verifier == "" {
+		http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
+		return
+	}
+
+	sum := sha256.Sum256([]byte(verifier))
+	if base64.RawURLEncoding.EncodeToString(sum[:]) != rec.codeChallenge || redirectURI != rec.redirectURI {
+		http.Error(w, `{"error":"pkce_or_redirect_mismatch"}`, http.StatusBadRequest)
+		return
+	}
+
+	clientID, _, okBasic := r.BasicAuth()
+	if !okBasic {
+		clientID = r.Form.Get("client_id")
+	}
+	if clientID == "" {
+		http.Error(w, `{"error":"invalid_client"}`, http.StatusUnauthorized)
+		return
+	}
+
+	idToken, err := m.buildSignedIDToken(clientID, &rec)
+	if err != nil {
+		http.Error(w, "sign error", http.StatusInternalServerError)
+		return
+	}
+
+	writeTestJSON(w, tokenEndpointResponse{
+		AccessToken: "mock-access-token",
+		TokenType:   "Bearer",
+		ExpiresIn:   300,
+		IDToken:     idToken,
+	})
+}
+
+func (m *mockOIDCIdP) buildSignedIDToken(clientID string, rec *authCodeRecord) (string, error) {
+	nonce := rec.nonce
+	if rec.claims.OverrideNonce != "" {
+		nonce = rec.claims.OverrideNonce
+	}
+
+	now := time.Now()
+	payload := map[string]any{
+		"iss":   m.server.URL,
+		"sub":   rec.claims.Sub,
+		"aud":   clientID,
+		"iat":   now.Unix(),
+		"exp":   now.Add(5 * time.Minute).Unix(),
+		"nonce": nonce,
+	}
+	if rec.claims.Email != "" {
+		payload["email"] = rec.claims.Email
+	}
+	if rec.claims.EmailVerified != nil {
+		payload["email_verified"] = *rec.claims.EmailVerified
+	}
+	if rec.claims.Name != "" {
+		payload["name"] = rec.claims.Name
+	}
+
+	headerBytes, err := json.Marshal(map[string]string{
+		"alg": "RS256",
+		"typ": "JWT",
+		"kid": m.kid,
+	})
+	if err != nil {
+		return "", err
+	}
+	claimsBytes, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+
+	signingInput := base64.RawURLEncoding.EncodeToString(headerBytes) + "." +
+		base64.RawURLEncoding.EncodeToString(claimsBytes)
+	digest := sha256.Sum256([]byte(signingInput))
+
+	sig, err := rsa.SignPKCS1v15(rand.Reader, m.privKey, crypto.SHA256, digest[:])
+	if err != nil {
+		return "", err
+	}
+	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig), nil
+}
+
+func writeTestJSON(w http.ResponseWriter, payload any) {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(data)
+}
+
+func mustNoErr(t *testing.T, err error, label string) {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("%s: %v", label, err)
+	}
+}
+
+func mustStatus(t *testing.T, rec *httptest.ResponseRecorder, want int, label string) {
+	t.Helper()
+	if rec.Code != want {
+		t.Fatalf("%s: status = %d, want %d (body: %s)", label, rec.Code, want, rec.Body.String())
+	}
+}
+
+func mustRedirect(t *testing.T, rec *httptest.ResponseRecorder, wantLoc, label string) {
+	t.Helper()
+	mustStatus(t, rec, http.StatusFound, label)
+	if got := rec.Header().Get("Location"); got != wantLoc {
+		t.Fatalf("%s: Location = %q, want %q", label, got, wantLoc)
+	}
+}
+
+func openAuthTestDB(t *testing.T) *storage.DB {
+	t.Helper()
+	db, err := storage.Open(filepath.Join(t.TempDir(), "data"))
+	mustNoErr(t, err, "storage.Open")
+	t.Cleanup(func() {
+		if closeErr := db.Close(); closeErr != nil {
+			t.Errorf("db.Close: %v", closeErr)
+		}
+	})
+	return db
+}
+
+func findCookie(cookies []*http.Cookie, name string) *http.Cookie {
+	for _, c := range cookies {
+		if c.Name == name {
+			return c
+		}
+	}
+	return nil
+}
+
+func fixedClientIP(r *http.Request) string {
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		return xff
+	}
+	return "198.51.100.42"
+}
+
+type decodedAuthStatus struct {
+	OIDCEnabled   bool `json:"oidcEnabled"`
+	Authenticated bool `json:"authenticated"`
+	User          *struct {
+		Sub   string `json:"sub"`
+		Email string `json:"email"`
+		Name  string `json:"name"`
+	} `json:"user"`
+}
+
+func decodeStatus(t *testing.T, rec *httptest.ResponseRecorder) decodedAuthStatus {
+	t.Helper()
+	var out decodedAuthStatus
+	mustNoErr(t, json.Unmarshal(rec.Body.Bytes(), &out), "decode /auth/status")
+	return out
+}
+
+func runMockOIDCFlow(
+	t *testing.T,
+	mux *http.ServeMux,
+	idp *mockOIDCIdP,
+	baseURL string,
+	forwardedHTTPS bool,
+) *httptest.ResponseRecorder {
+	t.Helper()
+
+	loginReq := httptest.NewRequest(http.MethodGet, baseURL+"/auth/oidc/login", nil)
+	if forwardedHTTPS {
+		loginReq.Header.Set("X-Forwarded-Proto", "https")
+	}
+	loginRec := httptest.NewRecorder()
+	mux.ServeHTTP(loginRec, loginReq)
+	mustStatus(t, loginRec, http.StatusFound, "GET /auth/oidc/login")
+
+	txCookie := findCookie(loginRec.Result().Cookies(), "who_oidc_tx")
+	if txCookie == nil {
+		t.Fatal("expected who_oidc_tx cookie on login redirect")
+	}
+
+	code, state := idp.issueCode(t, loginRec.Header().Get("Location"))
+	cbURL := baseURL + "/auth/oidc/callback?code=" + url.QueryEscape(code) + "&state=" + url.QueryEscape(state)
+	cbReq := httptest.NewRequest(http.MethodGet, cbURL, nil)
+	if forwardedHTTPS {
+		cbReq.Header.Set("X-Forwarded-Proto", "https")
+	}
+	cbReq.Header.Set("User-Agent", "TestBrowser/1.0")
+	cbReq.AddCookie(txCookie)
+
+	cbRec := httptest.NewRecorder()
+	mux.ServeHTTP(cbRec, cbReq)
+	return cbRec
+}
+
+func TestDisabledManagerLocksAdminWith503(t *testing.T) {
+	db := openAuthTestDB(t)
+
+	mgr, err := auth.NewManager(auth.Config{}, db, fixedClientIP)
+	mustNoErr(t, err, "NewManager")
+	if mgr.Enabled() {
+		t.Fatal("expected Enabled() == false when Issuer/ClientID are empty")
+	}
+
+	mux := http.NewServeMux()
+	mgr.RegisterRoutes(mux)
+	mux.Handle("GET /api/v1/overview", mgr.RequireAdmin(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})))
+
+	statusRec := httptest.NewRecorder()
+	mux.ServeHTTP(statusRec, httptest.NewRequest(http.MethodGet, "http://who.local/auth/status", nil))
+	mustStatus(t, statusRec, http.StatusOK, "GET /auth/status")
+
+	statusBody := decodeStatus(t, statusRec)
+	if statusBody.OIDCEnabled || statusBody.Authenticated || statusBody.User != nil {
+		t.Fatalf("unexpected disabled /auth/status payload: %s", statusRec.Body.String())
+	}
+
+	for _, tc := range []struct {
+		method string
+		target string
+	}{
+		{http.MethodGet, "http://who.local/api/v1/overview"},
+		{http.MethodGet, "http://who.local/auth/oidc/login"},
+		{http.MethodGet, "http://who.local/auth/oidc/callback"},
+		{http.MethodPost, "http://who.local/auth/logout"},
+	} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.target, nil))
+		mustStatus(t, rec, http.StatusServiceUnavailable, tc.method+" "+tc.target)
+		if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "application/json") {
+			t.Fatalf("expected JSON Content-Type on 503 for %s, got %q", tc.target, ct)
+		}
+	}
+}
+
+func TestOIDCLoginCallbackSessionAndLogout(t *testing.T) {
+	ctx := context.Background()
+	db := openAuthTestDB(t)
+	idp := newMockOIDCIdP(t)
+
+	mgr, err := auth.NewManager(auth.Config{
+		Issuer:        idp.server.URL,
+		ClientID:      "who-admin",
+		ClientSecret:  "super-secret",
+		AllowedEmails: []string{"owner@example.org"},
+		HTTPClient:    idp.server.Client(),
+	}, db, fixedClientIP)
+	mustNoErr(t, err, "NewManager")
+	if !mgr.Enabled() {
+		t.Fatal("expected Enabled() == true")
+	}
+	if idp.discoveryHits.Load() != 0 {
+		t.Fatalf("expected lazy OIDC discovery (0 hits at startup), got %d", idp.discoveryHits.Load())
+	}
+
+	mux := http.NewServeMux()
+	mgr.RegisterRoutes(mux)
+
+	var capturedActor auth.Actor
+	adminHandler := mgr.RequireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		actor, ok := auth.ActorFromContext(r.Context())
+		if !ok {
+			t.Error("expected Actor in context")
+		}
+		capturedActor = actor
+		w.WriteHeader(http.StatusOK)
+	}))
+	mux.Handle("GET /api/v1/records", adminHandler)
+	mux.Handle("POST /api/v1/records", adminHandler)
+	mux.Handle("PUT /api/v1/records", adminHandler)
+	mux.Handle("DELETE /api/v1/records", adminHandler)
+	mux.Handle("PATCH /api/v1/records", adminHandler)
+
+	verifyUnauthenticatedBeforeLogin(t, mux)
+	sessCookie := verifyOIDCLoginAndCookie(ctx, t, mux, idp, db)
+	verifyAuthenticatedStatusAndMiddleware(t, mux, sessCookie, &capturedActor)
+	verifyLogoutAndAuditTrail(ctx, t, mux, db, sessCookie)
+}
+
+func verifyUnauthenticatedBeforeLogin(t *testing.T, mux *http.ServeMux) {
+	t.Helper()
+
+	unauthStatus := httptest.NewRecorder()
+	mux.ServeHTTP(unauthStatus, httptest.NewRequest(http.MethodGet, "https://who.example.org/auth/status", nil))
+	mustStatus(t, unauthStatus, http.StatusOK, "unauthenticated /auth/status")
+	parsed := decodeStatus(t, unauthStatus)
+	if !parsed.OIDCEnabled || parsed.Authenticated || parsed.User != nil {
+		t.Fatalf("unexpected pre-login /auth/status: %s", unauthStatus.Body.String())
+	}
+
+	unauthAdmin := httptest.NewRecorder()
+	mux.ServeHTTP(unauthAdmin, httptest.NewRequest(http.MethodGet, "https://who.example.org/api/v1/records", nil))
+	mustStatus(t, unauthAdmin, http.StatusUnauthorized, "unauthenticated RequireAdmin")
+}
+
+func mustSecureLaxCookie(t *testing.T, c *http.Cookie, label string) {
+	t.Helper()
+	if c == nil || c.Value == "" {
+		t.Fatalf("%s: expected non-empty cookie, got %+v", label, c)
+	}
+	if !c.HttpOnly || !c.Secure || c.SameSite != http.SameSiteLaxMode || c.Path != "/" {
+		t.Fatalf("%s: unexpected cookie attributes: %+v", label, c)
+	}
+}
+
+func verifyOIDCLoginAndCookie(
+	ctx context.Context,
+	t *testing.T,
+	mux *http.ServeMux,
+	idp *mockOIDCIdP,
+	db *storage.DB,
+) *http.Cookie {
+	t.Helper()
+
+	loginReq := httptest.NewRequest(http.MethodGet, "http://who.example.org/auth/oidc/login", nil)
+	loginReq.Header.Set("X-Forwarded-Proto", "https")
+	loginRec := httptest.NewRecorder()
+	mux.ServeHTTP(loginRec, loginReq)
+	mustStatus(t, loginRec, http.StatusFound, "GET /auth/oidc/login")
+
+	if idp.discoveryHits.Load() != 1 {
+		t.Fatalf("expected 1 discovery hit on first login, got %d", idp.discoveryHits.Load())
+	}
+
+	txCookie := findCookie(loginRec.Result().Cookies(), "who_oidc_tx")
+	mustSecureLaxCookie(t, txCookie, "who_oidc_tx")
+
+	authLoc := loginRec.Header().Get("Location")
+	authURLParsed, err := url.Parse(authLoc)
+	mustNoErr(t, err, "parse authorize Location")
+	if gotRedir := authURLParsed.Query().Get("redirect_uri"); gotRedir != "https://who.example.org/auth/oidc/callback" {
+		t.Fatalf("derived redirect_uri = %q, want %q", gotRedir, "https://who.example.org/auth/oidc/callback")
+	}
+
+	code, state := idp.issueCode(t, authLoc)
+	cbURL := "http://who.example.org/auth/oidc/callback?code=" + url.QueryEscape(code) + "&state=" + url.QueryEscape(state)
+	cbReq := httptest.NewRequest(http.MethodGet, cbURL, nil)
+	cbReq.Header.Set("X-Forwarded-Proto", "https")
+	cbReq.Header.Set("User-Agent", "TestBrowser/1.0")
+	cbReq.AddCookie(txCookie)
+
+	cbRec := httptest.NewRecorder()
+	mux.ServeHTTP(cbRec, cbReq)
+	mustRedirect(t, cbRec, "/", "GET /auth/oidc/callback")
+
+	sessCookie := findCookie(cbRec.Result().Cookies(), "who_session")
+	mustSecureLaxCookie(t, sessCookie, "who_session")
+	if sessCookie.MaxAge != 30*24*60*60 {
+		t.Fatalf("who_session MaxAge = %d, want %d", sessCookie.MaxAge, 30*24*60*60)
+	}
+
+	clearedTx := findCookie(cbRec.Result().Cookies(), "who_oidc_tx")
+	if clearedTx == nil || clearedTx.MaxAge >= 0 {
+		t.Fatalf("expected who_oidc_tx cookie to be cleared on callback, got %+v", clearedTx)
+	}
+
+	sessions, listErr := db.ListSessions(ctx)
+	mustNoErr(t, listErr, "ListSessions")
+	if len(sessions) != 1 || sessions[0].TokenHash == sessCookie.Value {
+		t.Fatalf("expected 1 hashed session in DB, got %+v", sessions)
+	}
+	return sessCookie
+}
+
+func verifyAuthenticatedStatusAndMiddleware(
+	t *testing.T,
+	mux *http.ServeMux,
+	sessCookie *http.Cookie,
+	capturedActor *auth.Actor,
+) {
+	t.Helper()
+
+	statusReq := httptest.NewRequest(http.MethodGet, "https://who.example.org/auth/status", nil)
+	statusReq.AddCookie(sessCookie)
+	statusRec := httptest.NewRecorder()
+	mux.ServeHTTP(statusRec, statusReq)
+	mustStatus(t, statusRec, http.StatusOK, "authenticated /auth/status")
+
+	statusPayload := decodeStatus(t, statusRec)
+	if !statusPayload.OIDCEnabled || !statusPayload.Authenticated || statusPayload.User == nil {
+		t.Fatalf("expected authenticated /auth/status, got %s", statusRec.Body.String())
+	}
+	if statusPayload.User.Sub != "sub-owner-1" || statusPayload.User.Email != "owner@example.org" || statusPayload.User.Name != "Site Owner" {
+		t.Fatalf("unexpected user in /auth/status: %+v", statusPayload.User)
+	}
+
+	getReq := httptest.NewRequest(http.MethodGet, "https://who.example.org/api/v1/records", nil)
+	getReq.AddCookie(sessCookie)
+	getRec := httptest.NewRecorder()
+	mux.ServeHTTP(getRec, getReq)
+	mustStatus(t, getRec, http.StatusOK, "GET /api/v1/records")
+	if capturedActor.Sub != "sub-owner-1" || capturedActor.Email != "owner@example.org" || capturedActor.SessionHash == "" {
+		t.Fatalf("unexpected ActorFromContext: %+v", *capturedActor)
+	}
+
+	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch} {
+		noCSRFReq := httptest.NewRequest(method, "https://who.example.org/api/v1/records", nil)
+		noCSRFReq.AddCookie(sessCookie)
+		noCSRFRec := httptest.NewRecorder()
+		mux.ServeHTTP(noCSRFRec, noCSRFReq)
+		mustStatus(t, noCSRFRec, http.StatusForbidden, method+" without CSRF")
+
+		withCSRFReq := httptest.NewRequest(method, "https://who.example.org/api/v1/records", nil)
+		withCSRFReq.AddCookie(sessCookie)
+		withCSRFReq.Header.Set(auth.CSRFHeader, "1")
+		withCSRFRec := httptest.NewRecorder()
+		mux.ServeHTTP(withCSRFRec, withCSRFReq)
+		mustStatus(t, withCSRFRec, http.StatusOK, method+" with CSRF")
+	}
+}
+
+func verifyLogoutAndAuditTrail(
+	ctx context.Context,
+	t *testing.T,
+	mux *http.ServeMux,
+	db *storage.DB,
+	sessCookie *http.Cookie,
+) {
+	t.Helper()
+
+	logoutNoCSRF := httptest.NewRequest(http.MethodPost, "https://who.example.org/auth/logout", nil)
+	logoutNoCSRF.AddCookie(sessCookie)
+	logoutNoCSRFRec := httptest.NewRecorder()
+	mux.ServeHTTP(logoutNoCSRFRec, logoutNoCSRF)
+	mustStatus(t, logoutNoCSRFRec, http.StatusForbidden, "POST /auth/logout without CSRF")
+
+	logoutReq := httptest.NewRequest(http.MethodPost, "https://who.example.org/auth/logout", nil)
+	logoutReq.AddCookie(sessCookie)
+	logoutReq.Header.Set(auth.CSRFHeader, "1")
+	logoutReq.Header.Set("User-Agent", "TestBrowser/1.0")
+	logoutRec := httptest.NewRecorder()
+	mux.ServeHTTP(logoutRec, logoutReq)
+	mustStatus(t, logoutRec, http.StatusOK, "POST /auth/logout with CSRF")
+
+	afterLogoutReq := httptest.NewRequest(http.MethodGet, "https://who.example.org/api/v1/records", nil)
+	afterLogoutReq.AddCookie(sessCookie)
+	afterLogoutRec := httptest.NewRecorder()
+	mux.ServeHTTP(afterLogoutRec, afterLogoutReq)
+	mustStatus(t, afterLogoutRec, http.StatusUnauthorized, "GET after logout")
+
+	auditItems, _, err := db.QueryAuditLogs(ctx, storage.AuditLogFilter{Category: "auth", Limit: 10})
+	mustNoErr(t, err, "QueryAuditLogs")
+	if len(auditItems) != 2 {
+		t.Fatalf("expected 2 auth audit logs (login + logout), got %d: %+v", len(auditItems), auditItems)
+	}
+	actions := map[string]storage.AuditLogEntry{}
+	for _, entry := range auditItems {
+		actions[entry.Action] = entry
+	}
+	if actions["login"].ActorEmail != "owner@example.org" || actions["logout"].ActorEmail != "owner@example.org" {
+		t.Fatalf("unexpected login/logout audit entries: %+v", actions)
+	}
+}
+
+func TestOIDCRejectsUnverifiedEmailAndDisallowedAccount(t *testing.T) {
+	ctx := context.Background()
+	db := openAuthTestDB(t)
+	idp := newMockOIDCIdP(t)
+
+	mgr, err := auth.NewManager(auth.Config{
+		Issuer:        idp.server.URL,
+		ClientID:      "who-admin",
+		ClientSecret:  "super-secret",
+		AllowedEmails: []string{"owner@example.org"},
+		AllowedSubs:   []string{"breakglass-sub"},
+		HTTPClient:    idp.server.Client(),
+	}, db, fixedClientIP)
+	mustNoErr(t, err, "NewManager")
+
+	mux := http.NewServeMux()
+	mgr.RegisterRoutes(mux)
+
+	falseVal := false
+	trueVal := true
+
+	deniedCases := []struct {
+		name string
+		spec idTokenClaimsSpec
+	}{
+		{
+			name: "allowed email with email_verified=false",
+			spec: idTokenClaimsSpec{Sub: "sub-unverified", Email: "owner@example.org", EmailVerified: &falseVal},
+		},
+		{
+			name: "allowed email with omitted email_verified",
+			spec: idTokenClaimsSpec{Sub: "sub-nil-verified", Email: "owner@example.org", EmailVerified: nil},
+		},
+		{
+			name: "verified email not in allowlist",
+			spec: idTokenClaimsSpec{Sub: "sub-intruder", Email: "intruder@example.org", EmailVerified: &trueVal},
+		},
+	}
+
+	for _, tc := range deniedCases {
+		idp.setNextClaims(tc.spec)
+		cbRec := runMockOIDCFlow(t, mux, idp, "http://who.local", false)
+		mustRedirect(t, cbRec, "/?auth_error=access_denied", tc.name)
+		if c := findCookie(cbRec.Result().Cookies(), "who_session"); c != nil && c.Value != "" {
+			t.Fatalf("%s: unexpected session cookie %+v", tc.name, c)
+		}
+	}
+
+	sessions, sessErr := db.ListSessions(ctx)
+	mustNoErr(t, sessErr, "ListSessions")
+	if len(sessions) != 0 {
+		t.Fatalf("expected 0 sessions after denied attempts, got %d", len(sessions))
+	}
+
+	audits, _, auditErr := db.QueryAuditLogs(ctx, storage.AuditLogFilter{Category: "auth", Limit: 10})
+	mustNoErr(t, auditErr, "QueryAuditLogs")
+	if len(audits) != len(deniedCases) {
+		t.Fatalf("expected %d login_denied audit rows, got %d", len(deniedCases), len(audits))
+	}
+	for _, entry := range audits {
+		if entry.Action != "login_denied" {
+			t.Fatalf("expected action=login_denied, got %+v", entry)
+		}
+	}
+
+	// AllowedSubs matches exact sub regardless of email or email_verified.
+	idp.setNextClaims(idTokenClaimsSpec{
+		Sub:           "breakglass-sub",
+		Email:         "other@example.org",
+		EmailVerified: &falseVal,
+	})
+	allowedRec := runMockOIDCFlow(t, mux, idp, "http://who.local", false)
+	mustRedirect(t, allowedRec, "/", "AllowedSubs match")
+	if c := findCookie(allowedRec.Result().Cookies(), "who_session"); c == nil || c.Value == "" {
+		t.Fatal("expected who_session cookie for AllowedSubs match")
+	}
+}
+
+func TestOIDCRejectsTamperedStateCookie(t *testing.T) {
+	ctx := context.Background()
+	db := openAuthTestDB(t)
+	idp := newMockOIDCIdP(t)
+
+	mgr, err := auth.NewManager(auth.Config{
+		Issuer:       idp.server.URL,
+		ClientID:     "who-admin",
+		ClientSecret: "super-secret",
+		HTTPClient:   idp.server.Client(),
+	}, db, fixedClientIP)
+	mustNoErr(t, err, "NewManager")
+
+	mux := http.NewServeMux()
+	mgr.RegisterRoutes(mux)
+
+	loginRec := httptest.NewRecorder()
+	mux.ServeHTTP(loginRec, httptest.NewRequest(http.MethodGet, "http://who.local/auth/oidc/login", nil))
+	txCookie := findCookie(loginRec.Result().Cookies(), "who_oidc_tx")
+	code, state := idp.issueCode(t, loginRec.Header().Get("Location"))
+
+	// (a) Mismatched state query parameter vs valid who_oidc_tx cookie.
+	mismatchReq := httptest.NewRequest(
+		http.MethodGet,
+		"http://who.local/auth/oidc/callback?code="+url.QueryEscape(code)+"&state=wrong-state",
+		nil,
+	)
+	mismatchReq.AddCookie(txCookie)
+	mismatchRec := httptest.NewRecorder()
+	mux.ServeHTTP(mismatchRec, mismatchReq)
+	mustRedirect(t, mismatchRec, "/?auth_error=invalid_state", "mismatched state")
+
+	// (b) Tampered AES-GCM cookie value with original state query parameter.
+	tamperedCookie := *txCookie
+	tamperedCookie.Value = txCookie.Value[:len(txCookie.Value)-2] + "AA"
+	tamperedReq := httptest.NewRequest(
+		http.MethodGet,
+		"http://who.local/auth/oidc/callback?code="+url.QueryEscape(code)+"&state="+url.QueryEscape(state),
+		nil,
+	)
+	tamperedReq.AddCookie(&tamperedCookie)
+	tamperedRec := httptest.NewRecorder()
+	mux.ServeHTTP(tamperedRec, tamperedReq)
+	mustRedirect(t, tamperedRec, "/?auth_error=invalid_state", "tampered cookie")
+
+	// (c) Missing cookie altogether.
+	missingCookieRec := httptest.NewRecorder()
+	mux.ServeHTTP(
+		missingCookieRec,
+		httptest.NewRequest(http.MethodGet, "http://who.local/auth/oidc/callback?code=abc&state="+url.QueryEscape(state), nil),
+	)
+	mustRedirect(t, missingCookieRec, "/?auth_error=invalid_state", "missing tx cookie")
+
+	if calls := idp.tokenCalls.Load(); calls != 0 {
+		t.Fatalf("expected /token never to be called on state/cookie mismatch, got %d calls", calls)
+	}
+
+	sessions, sessErr := db.ListSessions(ctx)
+	mustNoErr(t, sessErr, "ListSessions")
+	if len(sessions) != 0 {
+		t.Fatalf("expected 0 sessions, got %d", len(sessions))
+	}
+
+	audits, _, auditErr := db.QueryAuditLogs(ctx, storage.AuditLogFilter{Category: "auth", Limit: 10})
+	mustNoErr(t, auditErr, "QueryAuditLogs")
+	if len(audits) != 3 {
+		t.Fatalf("expected 3 login_failed audit entries, got %d", len(audits))
+	}
+	for _, entry := range audits {
+		if entry.Action != "login_failed" {
+			t.Fatalf("expected action=login_failed, got %+v", entry)
+		}
+	}
+}
+
+func TestBasePathCookieScopingNonceVerificationAndSessionTouchThrottle(t *testing.T) {
+	ctx := context.Background()
+	db := openAuthTestDB(t)
+	idp := newMockOIDCIdP(t)
+
+	mgr, err := auth.NewManager(auth.Config{
+		Issuer:       idp.server.URL,
+		ClientID:     "who-subpath",
+		ClientSecret: "secret",
+		RedirectURL:  "http://example.com/who/auth/oidc/callback",
+		BasePath:     "/who/",
+		HTTPClient:   idp.server.Client(),
+	}, db, nil)
+	mustNoErr(t, err, "NewManager")
+
+	mux := http.NewServeMux()
+	mgr.RegisterRoutes(mux)
+	mux.Handle("GET /who/api/v1/ping", mgr.RequireAdmin(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})))
+
+	verified := true
+
+	// 1. Nonce mismatch in ID token is rejected with auth_failed under /who/.
+	idp.setNextClaims(idTokenClaimsSpec{
+		Sub:           "sub-1",
+		Email:         "owner@example.org",
+		EmailVerified: &verified,
+		OverrideNonce: "forged-nonce",
+	})
+	badNonceRec := runMockOIDCFlow(t, mux, idp, "http://example.com/who", false)
+	mustRedirect(t, badNonceRec, "/who/?auth_error=auth_failed", "forged nonce")
+
+	// 2. Valid login under /who/ sets cookie Path=/who/ and redirects to /who/.
+	idp.setNextClaims(idTokenClaimsSpec{
+		Sub:           "sub-1",
+		Email:         "owner@example.org",
+		EmailVerified: &verified,
+		Name:          "Subpath Admin",
+	})
+	okRec := runMockOIDCFlow(t, mux, idp, "http://example.com/who", false)
+	mustRedirect(t, okRec, "/who/", "subpath callback")
+	sessCookie := findCookie(okRec.Result().Cookies(), "who_session")
+	if sessCookie == nil || sessCookie.Path != "/who/" || sessCookie.Secure {
+		t.Fatalf("expected who_session Path=/who/ Secure=false, got %+v", sessCookie)
+	}
+
+	// 3. Verify TouchSession advances stale LastSeenAt (>60s) and throttles within 60s.
+	verifyTouchSessionThrottle(ctx, t, mux, db)
+}
+
+func verifyTouchSessionThrottle(ctx context.Context, t *testing.T, mux *http.ServeMux, db *storage.DB) {
+	t.Helper()
+
+	rawSeed := "seeded-raw-session-token"
+	seedSum := sha256.Sum256([]byte(rawSeed))
+	tokenHash := hex.EncodeToString(seedSum[:])
+	staleTime := time.Now().Unix() - 120
+
+	mustNoErr(t, db.CreateSession(ctx, storage.Session{
+		TokenHash:  tokenHash,
+		Sub:        "sub-seed",
+		Email:      "seed@example.org",
+		CreatedAt:  staleTime,
+		LastSeenAt: staleTime,
+		ExpiresAt:  time.Now().Unix() + 3600,
+	}), "CreateSession")
+
+	seedCookie := &http.Cookie{Name: "who_session", Value: rawSeed}
+	pingReq := httptest.NewRequest(http.MethodGet, "http://example.com/who/api/v1/ping", nil)
+	pingReq.AddCookie(seedCookie)
+	pingRec := httptest.NewRecorder()
+	mux.ServeHTTP(pingRec, pingReq)
+	mustStatus(t, pingRec, http.StatusNoContent, "seeded session ping")
+
+	gotSess, getErr := db.GetValidSession(ctx, tokenHash)
+	mustNoErr(t, getErr, "GetValidSession")
+	if gotSess.LastSeenAt <= staleTime {
+		t.Fatalf("expected TouchSession to advance LastSeenAt > %d, got %d", staleTime, gotSess.LastSeenAt)
+	}
+}
+
+func TestCallbackErrorParamsAndUnreachableProvider(t *testing.T) {
+	ctx := context.Background()
+	db := openAuthTestDB(t)
+	idp := newMockOIDCIdP(t)
+
+	mgr, err := auth.NewManager(auth.Config{
+		Issuer:       idp.server.URL,
+		ClientID:     "who-err",
+		ClientSecret: "secret",
+		HTTPClient:   idp.server.Client(),
+	}, db, nil)
+	mustNoErr(t, err, "NewManager")
+
+	mux := http.NewServeMux()
+	mgr.RegisterRoutes(mux)
+
+	// Upstream IdP error parameter on callback redirects cleanly without calling /token.
+	loginRec := httptest.NewRecorder()
+	mux.ServeHTTP(loginRec, httptest.NewRequest(http.MethodGet, "http://who.local/auth/oidc/login", nil))
+	txCookie := findCookie(loginRec.Result().Cookies(), "who_oidc_tx")
+	_, state := idp.issueCode(t, loginRec.Header().Get("Location"))
+
+	errCbReq := httptest.NewRequest(
+		http.MethodGet,
+		"http://who.local/auth/oidc/callback?error=access_denied&state="+url.QueryEscape(state),
+		nil,
+	)
+	errCbReq.AddCookie(txCookie)
+	errCbRec := httptest.NewRecorder()
+	mux.ServeHTTP(errCbRec, errCbReq)
+	mustRedirect(t, errCbRec, "/?auth_error=auth_failed", "upstream IdP error")
+	if idp.tokenCalls.Load() != 0 {
+		t.Fatalf("expected 0 /token calls on upstream IdP error, got %d", idp.tokenCalls.Load())
+	}
+
+	// Unreachable IdP discovery at login time does not crash NewManager and redirects to auth_failed.
+	closedSrv := httptest.NewServer(http.NotFoundHandler())
+	closedURL := closedSrv.URL
+	closedSrv.Close()
+
+	downMgr, downErr := auth.NewManager(auth.Config{
+		Issuer:     closedURL,
+		ClientID:   "who-down",
+		BasePath:   "/adm",
+		HTTPClient: closedSrv.Client(),
+	}, db, nil)
+	mustNoErr(t, downErr, "NewManager with unreachable IdP")
+
+	downMux := http.NewServeMux()
+	downMgr.RegisterRoutes(downMux)
+	downRec := httptest.NewRecorder()
+	downMux.ServeHTTP(downRec, httptest.NewRequest(http.MethodGet, "http://who.local/adm/auth/oidc/login", nil))
+	mustRedirect(t, downRec, "/adm/?auth_error=auth_failed", "unreachable IdP discovery")
+
+	audits, _, auditErr := db.QueryAuditLogs(ctx, storage.AuditLogFilter{Category: "auth", Limit: 10})
+	mustNoErr(t, auditErr, "QueryAuditLogs")
+	if len(audits) != 2 {
+		t.Fatalf("expected 2 login_failed audit entries, got %d", len(audits))
+	}
+}
