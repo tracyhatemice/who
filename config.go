@@ -25,8 +25,10 @@ type WhoEntry struct {
 
 // TouchEntry configures a file that mirrors an iam record as JSON.
 type TouchEntry struct {
-	IAM  string `json:"iam"`
-	Path string `json:"path"`
+	ID       int64  `json:"-"`
+	IAM      string `json:"iam"`
+	Path     string `json:"path"`
+	Disabled bool   `json:"-"`
 }
 
 // DDNSEntry represents a single DDNS configuration.

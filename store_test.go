@@ -81,3 +81,53 @@ func TestGetRecordMissingName(t *testing.T) {
 		t.Error("GetRecord on missing name should return ok=false")
 	}
 }
+
+func assertSetWithPrev(t *testing.T, s *Store, name, ip, wantOld string, wantChanged bool) int64 {
+	t.Helper()
+	oldIP, ts, changed := s.SetWithPrev(name, ip)
+	if changed != wantChanged || oldIP != wantOld || ts <= 0 {
+		t.Fatalf("SetWithPrev(%q, %q) = (%q, %d, %v), want (%q, >0, %v)",
+			name, ip, oldIP, ts, changed, wantOld, wantChanged)
+	}
+	return ts
+}
+
+func TestStoreSnapshotAndDelete(t *testing.T) {
+	s := NewStore()
+
+	ts1 := assertSetWithPrev(t, s, "alice", "203.0.113.50", "", true)
+	tsSame := assertSetWithPrev(t, s, "alice", "203.0.113.50", "203.0.113.50", false)
+	if tsSame != ts1 {
+		t.Fatalf("unchanged SetWithPrev timestamp = %d, want %d", tsSame, ts1)
+	}
+	ts2 := assertSetWithPrev(t, s, "alice", "198.51.100.7", "203.0.113.50", true)
+	if ts2 < ts1 {
+		t.Fatalf("updated timestamp = %d, want >= %d", ts2, ts1)
+	}
+
+	s.Load("bob", "2001:db8::2", 999)
+
+	snap := s.Snapshot()
+	wantSnap := map[string]StoreSnapshot{
+		"alice": {IP: "198.51.100.7", LastUpdate: ts2},
+		"bob":   {IP: "2001:db8::2", LastUpdate: 999},
+	}
+	if len(snap) != len(wantSnap) || snap["alice"] != wantSnap["alice"] || snap["bob"] != wantSnap["bob"] {
+		t.Fatalf("Snapshot() = %+v, want %+v", snap, wantSnap)
+	}
+
+	// Mutating returned snapshot map must not mutate Store.
+	snap["alice"] = StoreSnapshot{IP: "0.0.0.0", LastUpdate: 0}
+	if gotIP, ok := s.Get("alice"); !ok || gotIP != "198.51.100.7" {
+		t.Errorf("Store mutated through snapshot: got %q, %v", gotIP, ok)
+	}
+
+	s.Delete("alice")
+	s.Delete("missing")
+	if _, ok := s.Get("alice"); ok {
+		t.Error("expected alice to be deleted")
+	}
+	if len(s.Snapshot()) != 1 {
+		t.Fatalf("len(Snapshot) after delete = %d, want 1", len(s.Snapshot()))
+	}
+}
