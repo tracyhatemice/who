@@ -43,7 +43,7 @@ const localFormatted = $derived(
 const resultIps = $derived(
   entry?.resultIp
     ? String(entry.resultIp)
-        .split(/\r?\n/)
+        .split(/[\r\n,]+/)
         .map((s) => s.trim())
         .filter(Boolean)
     : [],

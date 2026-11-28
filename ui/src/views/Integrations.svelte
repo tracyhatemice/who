@@ -419,8 +419,8 @@ async function handleDeleteWebhook(hook) {
   </div>
 </PageHeader>
 
-<!-- Tab Panels placed in a zero-gap stack; padding/borders live on inner wrappers so hidden="until-found" renders zero height -->
-<div class="grid">
+<!-- Tab Panels in normal block flow; padding/borders live on inner wrappers so hidden="until-found" collapses cleanly to 0px without intercepting pointer events -->
+<div class="min-w-0">
   <!-- Route53 DDNS Panel -->
   <div
     id="panel-ddns"
@@ -428,7 +428,7 @@ async function handleDeleteWebhook(hook) {
     aria-labelledby="tab-ddns"
     hidden={activeTab !== "ddns" ? "until-found" : undefined}
     onbeforematch={() => selectTab("ddns")}
-    class="col-start-1 row-start-1 min-w-0"
+    class="min-w-0 {activeTab !== 'ddns' ? 'pointer-events-none' : ''}"
   >
     <div class="px-4 pt-4 pb-8 md:px-6">
       {#if loading && ddnsItems.length === 0}
@@ -635,7 +635,7 @@ async function handleDeleteWebhook(hook) {
     aria-labelledby="tab-webhooks"
     hidden={activeTab !== "webhooks" ? "until-found" : undefined}
     onbeforematch={() => selectTab("webhooks")}
-    class="col-start-1 row-start-1 min-w-0"
+    class="min-w-0 {activeTab !== 'webhooks' ? 'pointer-events-none' : ''}"
   >
     <div class="px-4 pt-4 pb-8 md:px-6">
       {#if loading && webhookItems.length === 0}

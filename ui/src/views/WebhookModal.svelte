@@ -88,15 +88,27 @@ function removeHeaderRow(rowId) {
   }
 }
 
-function startReplaceSecret(row) {
+async function startReplaceSecret(row) {
   row.value = "";
   row.revealed = true;
+  await tick();
+  document.getElementById(`${uid}-hv-${row.id}`)?.focus();
 }
 
 function restoreStoredSecret(row) {
   row.name = row.originalKey;
   row.value = SECRET_MASK;
   row.revealed = false;
+  if (fieldErrors.headers) {
+    const msg = validateField("headers");
+    if (!msg) {
+      const next = { ...fieldErrors };
+      delete next.headers;
+      fieldErrors = next;
+    } else {
+      fieldErrors = { ...fieldErrors, headers: msg };
+    }
+  }
 }
 
 function validateField(name) {
@@ -123,8 +135,13 @@ function validateField(name) {
     const seen = new Set();
     for (const row of headerRows) {
       const k = row.name.trim();
-      if (!k && !row.value) continue;
-      if (!k) return "Every custom header must have a header name.";
+      const v = row.value.trim();
+      if (!k && !v && !row.originalKey) continue;
+      if (!k) {
+        return row.originalKey
+          ? `Enter a header name, click "Keep stored", or remove the header.`
+          : "Every custom header must have a header name.";
+      }
       if (/\s/.test(k) || k.includes(":")) {
         return `Header name "${k}" cannot contain spaces or colons.`;
       }
@@ -133,6 +150,11 @@ function validateField(name) {
         return `Duplicate header name "${k}".`;
       }
       seen.add(lower);
+      if (!v) {
+        return row.originalKey
+          ? `Enter a new value for "${k}", click "Keep stored", or remove the header.`
+          : `Enter a value for header "${k}" or remove the row.`;
+      }
       if (row.originalKey && k !== row.originalKey && row.value === SECRET_MASK) {
         return `Enter a new value when renaming stored header "${row.originalKey}" to "${k}".`;
       }
@@ -198,7 +220,7 @@ async function handleSubmit(e) {
   const headersObj = {};
   for (const row of headerRows) {
     const k = row.name.trim();
-    if (!k && !row.value) continue;
+    if (!k && !row.value.trim() && !row.originalKey) continue;
     headersObj[k] = row.value;
   }
 
@@ -387,15 +409,17 @@ async function handleSubmit(e) {
                 <input
                   id="{uid}-hv-{row.id}"
                   type={isPreserved || !row.revealed ? "password" : "text"}
+                  readonly={isPreserved}
                   autocomplete="off"
                   autocorrect="off"
                   autocapitalize="none"
                   spellcheck="false"
                   placeholder="Bearer secret-token"
                   bind:value={row.value}
-                  aria-invalid="false"
+                  aria-invalid={fieldErrors.headers && !isPreserved && !row.value.trim() ? "true" : "false"}
                   oninput={() => handleInput("headers")}
-                  class="h-8 min-w-0 flex-1 rounded-md border border-input bg-background px-2.5 font-mono text-xs text-foreground outline-none placeholder:font-sans placeholder:text-faint-foreground focus:border-ring focus:ring-2 focus:ring-ring/40"
+                  onblur={() => handleBlur("headers")}
+                  class="h-8 min-w-0 flex-1 rounded-md border border-input bg-background px-2.5 font-mono text-xs text-foreground outline-none placeholder:font-sans placeholder:text-faint-foreground read-only:cursor-default read-only:bg-muted/65 read-only:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring/40"
                 />
 
                 {#if isPreserved}

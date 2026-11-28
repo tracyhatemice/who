@@ -169,6 +169,14 @@ function statusTone(code) {
   return "success";
 }
 
+function parseResultIps(raw) {
+  if (!raw) return [];
+  return String(raw)
+    .split(/[\r\n,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
 const activeHistogramKind = $derived(
   pill === "iam"
     ? "iam"
@@ -372,10 +380,9 @@ function handleRowKeydown(e, row) {
         </thead>
         <tbody class="divide-y divide-border">
           {#each items as row (row.id)}
-            {@const firstResultIp = row.resultIp ? String(row.resultIp).split(/\r?\n/)[0] : ""}
-            {@const extraResultCount = row.resultIp
-              ? Math.max(0, String(row.resultIp).split(/\r?\n/).filter(Boolean).length - 1)
-              : 0}
+            {@const parsedResults = parseResultIps(row.resultIp)}
+            {@const firstResultIp = parsedResults[0] ?? ""}
+            {@const extraResultCount = Math.max(0, parsedResults.length - 1)}
             <tr
               tabindex="0"
               aria-label="Inspect request {row.method} {row.path} at {formatDateTime(row.createdAt)}"
