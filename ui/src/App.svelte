@@ -3,10 +3,8 @@ import { onMount } from "svelte";
 import Button from "./components/Button.svelte";
 import CopyText from "./components/CopyText.svelte";
 import Dialog from "./components/Dialog.svelte";
-import Empty from "./components/Empty.svelte";
 import Icon from "./components/Icon.svelte";
 import NotchFilter from "./components/NotchFilter.svelte";
-import PageHeader from "./components/PageHeader.svelte";
 import Sidebar from "./components/Sidebar.svelte";
 import Toasts from "./components/Toasts.svelte";
 import { listRecords } from "./lib/api.js";
@@ -15,14 +13,18 @@ import {
   CHORD_MAP,
   closeRecordDrawer,
   initApp,
-  NAV_ITEMS,
   navigate,
 } from "./lib/state.svelte.js";
+import AccessLog from "./views/AccessLog.svelte";
+import AuditLog from "./views/AuditLog.svelte";
+import Integrations from "./views/Integrations.svelte";
 import Login from "./views/Login.svelte";
 import Overview from "./views/Overview.svelte";
 import RecordDrawer from "./views/RecordDrawer.svelte";
 import RecordModal from "./views/RecordModal.svelte";
 import Records from "./views/Records.svelte";
+import Settings from "./views/Settings.svelte";
+import Touch from "./views/Touch.svelte";
 
 onMount(() => {
   initApp();
@@ -134,10 +136,6 @@ function handleWindowKeydown(e) {
   }
 }
 
-const activeNavItem = $derived(
-  NAV_ITEMS.find((item) => item.id === app.route.view) ?? NAV_ITEMS[0],
-);
-
 const tokenCurlSnippet = $derived.by(() => {
   if (!tokenReveal) return "";
   const origin =
@@ -193,26 +191,18 @@ const tokenCurlSnippet = $derived.by(() => {
             onopenmodal={openRecordModal}
             ontokenrevealed={(info) => (tokenReveal = info)}
           />
+        {:else if app.route.view === "integrations"}
+          <Integrations />
+        {:else if app.route.view === "touch"}
+          <Touch />
+        {:else if app.route.view === "access"}
+          <AccessLog />
+        {:else if app.route.view === "audit"}
+          <AuditLog />
+        {:else if app.route.view === "settings"}
+          <Settings />
         {:else}
-          <PageHeader
-            title={activeNavItem.label}
-            description={activeNavItem.description}
-          />
-          <div class="flex flex-1 items-center justify-center p-6">
-            <div class="w-full max-w-lg rounded-xl border border-border bg-card shadow-panel">
-              <Empty
-                icon={activeNavItem.icon}
-                title={activeNavItem.label}
-              >
-                {activeNavItem.description}
-                {#snippet action()}
-                  <Button onclick={() => navigate("overview")}>
-                    Back to Overview
-                  </Button>
-                {/snippet}
-              </Empty>
-            </div>
-          </div>
+          <Overview />
         {/if}
       </main>
 
