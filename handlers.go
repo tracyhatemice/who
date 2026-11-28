@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/tracyhatemice/who/ddns"
+	"github.com/tracyhatemice/who/internal/auth"
 	"github.com/tracyhatemice/who/internal/storage"
 	"github.com/tracyhatemice/who/webhook"
 )
@@ -25,6 +26,7 @@ type Server struct {
 	db           *storage.DB
 	store        *Store
 	accessLog    *AccessLogger
+	auth         *auth.Manager
 	cfgMu        sync.RWMutex
 	ddns         *ddns.Dispatcher
 	ddnsEndpoint string

@@ -1,0 +1,2863 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/tracyhatemice/who/ddns"
+	"github.com/tracyhatemice/who/internal/auth"
+	"github.com/tracyhatemice/who/internal/storage"
+	"github.com/tracyhatemice/who/webhook"
+)
+
+const (
+	maxAdminBodyBytes   = 2 << 20
+	iamTokenRandomBytes = 24
+	sessionPrefixShow   = 12
+	minSessionPrefixLen = 8
+	maxIAMNameLen       = 253
+)
+
+// DeliveryDTO is the camelCase JSON representation of a side-effect delivery outcome.
+type DeliveryDTO struct {
+	ID         int64  `json:"id"`
+	HistoryID  int64  `json:"historyId"`
+	IAM        string `json:"iam"`
+	Kind       string `json:"kind"`
+	TargetID   int64  `json:"targetId"`
+	Target     string `json:"target"`
+	Status     string `json:"status"`
+	HTTPStatus int    `json:"httpStatus"`
+	DurationMs int64  `json:"durationMs"`
+	Error      string `json:"error"`
+	CreatedAt  int64  `json:"createdAt"`
+}
+
+// IPChangeDTO is the camelCase JSON representation of an IP transition with child deliveries.
+type IPChangeDTO struct {
+	ID         int64         `json:"id"`
+	IAM        string        `json:"iam"`
+	OldIP      string        `json:"oldIp"`
+	NewIP      string        `json:"newIp"`
+	Source     string        `json:"source"`
+	ClientIP   string        `json:"clientIp"`
+	CreatedAt  int64         `json:"createdAt"`
+	Deliveries []DeliveryDTO `json:"deliveries"`
+}
+
+// HistogramBucketDTO is the camelCase JSON representation of a time-bucketed traffic count.
+type HistogramBucketDTO struct {
+	BucketStartMs int64 `json:"bucketStartMs"`
+	IAM           int64 `json:"iam"`
+	Whois         int64 `json:"whois"`
+	Whoami        int64 `json:"whoami"`
+}
+
+// OverviewDTO is the JSON response returned by GET /api/v1/overview.
+type OverviewDTO struct {
+	TotalRecords      int                  `json:"totalRecords"`
+	AliasCount        int                  `json:"aliasCount"`
+	EphemeralCount    int                  `json:"ephemeralCount"`
+	DDNSCount         int                  `json:"ddnsCount"`
+	WebhookCount      int                  `json:"webhookCount"`
+	TouchCount        int                  `json:"touchCount"`
+	Changes24h        int64                `json:"changes24h"`
+	IAMHits24h        int64                `json:"iamHits24h"`
+	WhoisHits24h      int64                `json:"whoisHits24h"`
+	WhoamiHits24h     int64                `json:"whoamiHits24h"`
+	DeliveryErrors24h int64                `json:"deliveryErrors24h"`
+	RecentChanges     []IPChangeDTO        `json:"recentChanges"`
+	RecentErrors      []DeliveryDTO        `json:"recentErrors"`
+	TrafficBuckets    []HistogramBucketDTO `json:"trafficBuckets"`
+}
+
+// RecordDTO is the JSON representation of a persisted, alias, or ephemeral IAM record.
+type RecordDTO struct {
+	IAM          string       `json:"iam"`
+	IP           string       `json:"ip"`
+	IPs          []string     `json:"ips"`
+	IsAlias      bool         `json:"isAlias"`
+	Alias        []string     `json:"alias"`
+	Ephemeral    bool         `json:"ephemeral"`
+	HasToken     bool         `json:"hasToken"`
+	LastUpdate   int64        `json:"lastUpdate"`
+	DDNSCount    int          `json:"ddnsCount"`
+	WebhookCount int          `json:"webhookCount"`
+	TouchCount   int          `json:"touchCount"`
+	LastDelivery *DeliveryDTO `json:"lastDelivery"`
+	CreatedAt    int64        `json:"createdAt"`
+	UpdatedAt    int64        `json:"updatedAt"`
+}
+
+// DDNSDTO is the JSON representation of a Route53 DDNS rule with masked secretKey.
+type DDNSDTO struct {
+	ID           int64        `json:"id"`
+	IAM          string       `json:"iam"`
+	Provider     string       `json:"provider"`
+	Domain       string       `json:"domain"`
+	IPVersion    string       `json:"ipVersion"`
+	ZoneID       string       `json:"zoneId"`
+	AccessKey    string       `json:"accessKey"`
+	SecretKey    string       `json:"secretKey"`
+	TTL          int          `json:"ttl"`
+	Enabled      bool         `json:"enabled"`
+	LastDelivery *DeliveryDTO `json:"lastDelivery"`
+	CreatedAt    int64        `json:"createdAt"`
+	UpdatedAt    int64        `json:"updatedAt"`
+}
+
+// WebhookDTO is the JSON representation of a webhook rule with masked header values.
+type WebhookDTO struct {
+	ID           int64             `json:"id"`
+	IAM          string            `json:"iam"`
+	URL          string            `json:"url"`
+	Method       string            `json:"method"`
+	Headers      map[string]string `json:"headers"`
+	Enabled      bool              `json:"enabled"`
+	LastDelivery *DeliveryDTO      `json:"lastDelivery"`
+	CreatedAt    int64             `json:"createdAt"`
+	UpdatedAt    int64             `json:"updatedAt"`
+}
+
+// TouchDTO is the JSON representation of a touch-file rule with live TouchRecord preview.
+type TouchDTO struct {
+	ID           int64        `json:"id"`
+	IAM          string       `json:"iam"`
+	Path         string       `json:"path"`
+	Enabled      bool         `json:"enabled"`
+	Preview      TouchRecord  `json:"preview"`
+	LastDelivery *DeliveryDTO `json:"lastDelivery"`
+	CreatedAt    int64        `json:"createdAt"`
+	UpdatedAt    int64        `json:"updatedAt"`
+}
+
+// DeliveryTestResultDTO is returned by synchronous DDNS, webhook, and touch test/write actions.
+type DeliveryTestResultDTO struct {
+	Kind       string       `json:"kind"`
+	TargetID   int64        `json:"targetId"`
+	IAM        string       `json:"iam"`
+	Target     string       `json:"target"`
+	IP         string       `json:"ip,omitempty"`
+	Status     string       `json:"status"`
+	HTTPStatus int          `json:"httpStatus"`
+	DurationMs int64        `json:"durationMs"`
+	Error      string       `json:"error"`
+	Preview    *TouchRecord `json:"preview,omitempty"`
+}
+
+// AccessLogDTO is the camelCase JSON representation of an HTTP access log entry.
+type AccessLogDTO struct {
+	ID         int64  `json:"id"`
+	Kind       string `json:"kind"`
+	Method     string `json:"method"`
+	Path       string `json:"path"`
+	IAM        string `json:"iam"`
+	ClientIP   string `json:"clientIp"`
+	ResultIP   string `json:"resultIp"`
+	StatusCode int    `json:"statusCode"`
+	Changed    bool   `json:"changed"`
+	DurationUs int64  `json:"durationUs"`
+	UserAgent  string `json:"userAgent"`
+	CreatedAt  int64  `json:"createdAt"`
+}
+
+// AuditLogDTO is the camelCase JSON representation of an administrative or auth audit event.
+type AuditLogDTO struct {
+	ID         int64  `json:"id"`
+	ActorSub   string `json:"actorSub"`
+	ActorEmail string `json:"actorEmail"`
+	Category   string `json:"category"`
+	Action     string `json:"action"`
+	Target     string `json:"target"`
+	Summary    string `json:"summary"`
+	IP         string `json:"ip"`
+	UserAgent  string `json:"userAgent"`
+	CreatedAt  int64  `json:"createdAt"`
+}
+
+// SessionDTO is the safe JSON representation of an active admin session without raw or full hashed tokens.
+type SessionDTO struct {
+	IDPrefix   string `json:"idPrefix"`
+	Current    bool   `json:"current"`
+	Sub        string `json:"sub"`
+	Email      string `json:"email"`
+	Name       string `json:"name"`
+	IP         string `json:"ip"`
+	UserAgent  string `json:"userAgent"`
+	CreatedAt  int64  `json:"createdAt"`
+	LastSeenAt int64  `json:"lastSeenAt"`
+	ExpiresAt  int64  `json:"expiresAt"`
+}
+
+// SettingsDTO is the JSON representation of retention settings and SQLite database size.
+type SettingsDTO struct {
+	AccessLogRetentionDays int   `json:"accessLogRetentionDays"`
+	AuditLogRetentionDays  int   `json:"auditLogRetentionDays"`
+	IPHistoryRetentionDays int   `json:"ipHistoryRetentionDays"`
+	DBSizeBytes            int64 `json:"dbSizeBytes"`
+}
+
+type recordRequest struct {
+	IAM          string   `json:"iam"`
+	IP           string   `json:"ip"`
+	IsAlias      *bool    `json:"isAlias"`
+	IsAliasSnake *bool    `json:"is_alias"`
+	Alias        []string `json:"alias"`
+}
+
+func (r *recordRequest) effectiveIsAlias() bool {
+	if r.IsAlias != nil {
+		return *r.IsAlias
+	}
+	if r.IsAliasSnake != nil {
+		return *r.IsAliasSnake
+	}
+	return len(r.Alias) > 0
+}
+
+type ddnsRequest struct {
+	IAM            string `json:"iam"`
+	Provider       string `json:"provider"`
+	Domain         string `json:"domain"`
+	IPVersion      string `json:"ipVersion"`
+	IPVersionSnake string `json:"ip_version"`
+	ZoneID         string `json:"zoneId"`
+	ZoneIDSnake    string `json:"zone_id"`
+	AccessKey      string `json:"accessKey"`
+	AccessKeySnake string `json:"access_key"`
+	SecretKey      string `json:"secretKey"`
+	SecretKeySnake string `json:"secret_key"`
+	TTL            int    `json:"ttl"`
+	Enabled        *bool  `json:"enabled"`
+}
+
+type webhookRequest struct {
+	IAM     string            `json:"iam"`
+	URL     string            `json:"url"`
+	Method  string            `json:"method"`
+	Headers map[string]string `json:"headers"`
+	Enabled *bool             `json:"enabled"`
+}
+
+type touchRequest struct {
+	IAM     string `json:"iam"`
+	Path    string `json:"path"`
+	Enabled *bool  `json:"enabled"`
+}
+
+type tokenActionRequest struct {
+	Clear bool `json:"clear"`
+}
+
+type testTriggerRequest struct {
+	IP string `json:"ip"`
+}
+
+type settingsRequest struct {
+	AccessDays       *int `json:"accessLogRetentionDays"`
+	AccessDaysSnake  *int `json:"access_log_retention_days"`
+	AuditDays        *int `json:"auditLogRetentionDays"`
+	AuditDaysSnake   *int `json:"audit_log_retention_days"`
+	HistoryDays      *int `json:"ipHistoryRetentionDays"`
+	HistoryDaysSnake *int `json:"ip_history_retention_days"`
+}
+
+type backupImportRequest struct {
+	Mode     string                       `json:"mode"`
+	Backup   *storage.BackupPayload       `json:"backup"`
+	Who      []storage.BackupWhoEntry     `json:"who"`
+	DDNS     []storage.BackupDDNSEntry    `json:"ddns"`
+	Webhooks []storage.BackupWebhookEntry `json:"webhooks"`
+	Touch    []storage.BackupTouchEntry   `json:"touch"`
+}
+
+// AdminAPIHandler mounts all /api/v1/* management, observability, session, and backup routes
+// under basePath, guarded by s.auth.RequireAdmin.
+func (s *Server) AdminAPIHandler(basePath string) http.Handler {
+	apiPrefix := normalizeAPIBasePrefix(basePath)
+	mux := s.buildAdminAPIMux()
+	stripped := http.StripPrefix(apiPrefix, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if s.db == nil {
+			writeAPIError(w, http.StatusServiceUnavailable, "database is not configured")
+			return
+		}
+		mux.ServeHTTP(w, r)
+	}))
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s == nil || s.auth == nil {
+			w.Header().Set("Cache-Control", "no-store")
+			writeAPIError(w, http.StatusServiceUnavailable, "oidc authentication is not configured")
+			return
+		}
+		s.auth.RequireAdmin(stripped).ServeHTTP(w, r)
+	})
+}
+
+func normalizeAPIBasePrefix(basePath string) string {
+	trimmed := strings.Trim(strings.TrimSpace(basePath), "/")
+	if trimmed == "" {
+		return "/api/v1"
+	}
+	return "/" + trimmed + "/api/v1"
+}
+
+func (s *Server) buildAdminAPIMux() *http.ServeMux {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /overview", s.handleAPIOverview)
+
+	mux.HandleFunc("GET /records", s.handleAPIListRecords)
+	mux.HandleFunc("POST /records", s.handleAPICreateRecord)
+	mux.HandleFunc("PUT /records/{iam}", s.handleAPIUpdateRecord)
+	mux.HandleFunc("DELETE /records/{iam}", s.handleAPIDeleteRecord)
+	mux.HandleFunc("POST /records/{iam}/persist", s.handleAPIPersistRecord)
+	mux.HandleFunc("POST /records/{iam}/token", s.handleAPIRotateOrClearToken)
+	mux.HandleFunc("DELETE /records/{iam}/token", s.handleAPIClearToken)
+	mux.HandleFunc("POST /records/{iam}/sync", s.handleAPISyncRecord)
+	mux.HandleFunc("GET /records/{iam}/history", s.handleAPIRecordHistory)
+
+	mux.HandleFunc("GET /ddns", s.handleAPIListDDNS)
+	mux.HandleFunc("POST /ddns", s.handleAPICreateDDNS)
+	mux.HandleFunc("PUT /ddns/{id}", s.handleAPIUpdateDDNS)
+	mux.HandleFunc("DELETE /ddns/{id}", s.handleAPIDeleteDDNS)
+	mux.HandleFunc("POST /ddns/{id}/test", s.handleAPITestDDNS)
+
+	mux.HandleFunc("GET /webhooks", s.handleAPIListWebhooks)
+	mux.HandleFunc("POST /webhooks", s.handleAPICreateWebhook)
+	mux.HandleFunc("PUT /webhooks/{id}", s.handleAPIUpdateWebhook)
+	mux.HandleFunc("DELETE /webhooks/{id}", s.handleAPIDeleteWebhook)
+	mux.HandleFunc("POST /webhooks/{id}/test", s.handleAPITestWebhook)
+
+	mux.HandleFunc("GET /touch", s.handleAPIListTouch)
+	mux.HandleFunc("POST /touch", s.handleAPICreateTouch)
+	mux.HandleFunc("PUT /touch/{id}", s.handleAPIUpdateTouch)
+	mux.HandleFunc("DELETE /touch/{id}", s.handleAPIDeleteTouch)
+	mux.HandleFunc("POST /touch/{id}/write", s.handleAPIWriteTouch)
+
+	mux.HandleFunc("GET /access-logs", s.handleAPIAccessLogs)
+	mux.HandleFunc("GET /ip-history", s.handleAPIIPHistory)
+	mux.HandleFunc("GET /audit-logs", s.handleAPIAuditLogs)
+
+	mux.HandleFunc("GET /settings", s.handleAPIGetSettings)
+	mux.HandleFunc("PUT /settings", s.handleAPIUpdateSettings)
+	mux.HandleFunc("POST /settings/prune", s.handleAPIPruneLogs)
+
+	mux.HandleFunc("GET /sessions", s.handleAPIListSessions)
+	mux.HandleFunc("DELETE /sessions/{prefix}", s.handleAPIDeleteSession)
+
+	mux.HandleFunc("GET /backup/export", s.handleAPIBackupExport)
+	mux.HandleFunc("POST /backup/import", s.handleAPIBackupImport)
+
+	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		writeAPIError(w, http.StatusNotFound, "endpoint not found")
+	})
+	return mux
+}
+
+func (s *Server) handleAPIOverview(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	sinceMs, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
+
+	stats, err := s.db.OverviewStats(ctx, sinceMs)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load overview")
+		return
+	}
+
+	writeAPIJSON(w, http.StatusOK, OverviewDTO{
+		TotalRecords:      stats.TotalRecords,
+		AliasCount:        stats.AliasCount,
+		EphemeralCount:    s.countEphemeralRecords(),
+		DDNSCount:         stats.DDNSCount,
+		WebhookCount:      stats.WebhookCount,
+		TouchCount:        stats.TouchCount,
+		Changes24h:        stats.Changes24h,
+		IAMHits24h:        stats.IAMHits24h,
+		WhoisHits24h:      stats.WhoisHits24h,
+		WhoamiHits24h:     stats.WhoamiHits24h,
+		DeliveryErrors24h: stats.DeliveryErrors24h,
+		RecentChanges:     toIPChangeDTOs(stats.RecentChanges),
+		RecentErrors:      toDeliveryDTOs(stats.RecentErrors),
+		TrafficBuckets:    toHistogramDTOs(stats.TrafficBuckets),
+	})
+}
+
+func (s *Server) countEphemeralRecords() int {
+	if s.store == nil {
+		return 0
+	}
+	snap := s.store.Snapshot()
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+
+	count := 0
+	for name, rec := range snap {
+		if rec.IP == "" {
+			continue
+		}
+		if s.whoNames != nil && s.whoNames[name] {
+			continue
+		}
+		if s.aliases != nil {
+			if _, isAlias := s.aliases[name]; isAlias {
+				continue
+			}
+		}
+		count++
+	}
+	return count
+}
+
+type recordMetaIndex struct {
+	ddnsCount    map[string]int
+	webhookCount map[string]int
+	touchCount   map[string]int
+	lastDelivery map[string]DeliveryDTO
+}
+
+func (s *Server) loadRecordMetaIndex(ctx context.Context) (recordMetaIndex, error) {
+	idx := recordMetaIndex{
+		ddnsCount:    make(map[string]int),
+		webhookCount: make(map[string]int),
+		touchCount:   make(map[string]int),
+		lastDelivery: make(map[string]DeliveryDTO),
+	}
+
+	ddnsRows, err := s.db.ListDDNSRecords(ctx)
+	if err != nil {
+		return idx, err
+	}
+	whRows, err := s.db.ListWebhookRecords(ctx)
+	if err != nil {
+		return idx, err
+	}
+	touchRows, err := s.db.ListTouchRecords(ctx)
+	if err != nil {
+		return idx, err
+	}
+	latest, err := s.db.LatestDeliveriesByTarget(ctx)
+	if err != nil {
+		return idx, err
+	}
+
+	for i := range ddnsRows {
+		row := &ddnsRows[i]
+		idx.ddnsCount[row.IAM]++
+		mergeLatestIAMDelivery(idx.lastDelivery, row.IAM, latest, "ddns", row.ID)
+	}
+	for i := range whRows {
+		row := &whRows[i]
+		idx.webhookCount[row.IAM]++
+		mergeLatestIAMDelivery(idx.lastDelivery, row.IAM, latest, "webhook", row.ID)
+	}
+	for i := range touchRows {
+		row := &touchRows[i]
+		idx.touchCount[row.IAM]++
+		mergeLatestIAMDelivery(idx.lastDelivery, row.IAM, latest, "touch", row.ID)
+	}
+	return idx, nil
+}
+
+func mergeLatestIAMDelivery(
+	dest map[string]DeliveryDTO,
+	iam string,
+	latest map[string]storage.DeliveryLogEntry,
+	kind string,
+	targetID int64,
+) {
+	d, ok := latest[kind+":"+strconv.FormatInt(targetID, 10)]
+	if !ok {
+		return
+	}
+	cur, exists := dest[iam]
+	if !exists || d.CreatedAt > cur.CreatedAt || (d.CreatedAt == cur.CreatedAt && d.ID > cur.ID) {
+		dest[iam] = toDeliveryDTO(&d)
+	}
+}
+
+func (s *Server) buildRecordDTO(rec *storage.WhoRecord, snap map[string]StoreSnapshot, idx *recordMetaIndex) RecordDTO {
+	dto := RecordDTO{
+		IAM:          rec.IAM,
+		IPs:          []string{},
+		IsAlias:      rec.IsAlias,
+		Alias:        []string{},
+		Ephemeral:    false,
+		HasToken:     !rec.IsAlias && rec.TokenHash != "",
+		DDNSCount:    idx.ddnsCount[rec.IAM],
+		WebhookCount: idx.webhookCount[rec.IAM],
+		TouchCount:   idx.touchCount[rec.IAM],
+		CreatedAt:    rec.CreatedAt,
+		UpdatedAt:    rec.UpdatedAt,
+	}
+	if d, ok := idx.lastDelivery[rec.IAM]; ok {
+		copyD := d
+		dto.LastDelivery = &copyD
+	}
+
+	if rec.IsAlias {
+		dto.Alias = append([]string{}, rec.Alias...)
+		for _, member := range rec.Alias {
+			if mSnap, ok := snap[member]; ok && mSnap.IP != "" {
+				dto.IPs = append(dto.IPs, mSnap.IP)
+				if mSnap.LastUpdate > dto.LastUpdate {
+					dto.LastUpdate = mSnap.LastUpdate
+				}
+			}
+		}
+		return dto
+	}
+
+	ip := rec.IP
+	lastUpdate := rec.LastUpdate
+	if sSnap, ok := snap[rec.IAM]; ok && sSnap.IP != "" {
+		ip = sSnap.IP
+		lastUpdate = sSnap.LastUpdate
+	}
+	dto.IP = ip
+	dto.LastUpdate = lastUpdate
+	if ip != "" {
+		dto.IPs = []string{ip}
+	}
+	return dto
+}
+
+func (s *Server) loadSingleRecordDTO(ctx context.Context, iam string) (RecordDTO, error) {
+	rec, err := s.db.GetWhoRecord(ctx, iam)
+	if err != nil {
+		return RecordDTO{}, err
+	}
+	idx, err := s.loadRecordMetaIndex(ctx)
+	if err != nil {
+		return RecordDTO{}, err
+	}
+	var snap map[string]StoreSnapshot
+	if s.store != nil {
+		snap = s.store.Snapshot()
+	}
+	return s.buildRecordDTO(&rec, snap, &idx), nil
+}
+
+func (s *Server) handleAPIListRecords(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	whoRows, err := s.db.ListWhoRecords(ctx)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to list records")
+		return
+	}
+	idx, err := s.loadRecordMetaIndex(ctx)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load record metadata")
+		return
+	}
+
+	var snap map[string]StoreSnapshot
+	if s.store != nil {
+		snap = s.store.Snapshot()
+	}
+
+	persistedSet := make(map[string]bool, len(whoRows))
+	items := make([]RecordDTO, 0, len(whoRows)+len(snap))
+	for i := range whoRows {
+		persistedSet[whoRows[i].IAM] = true
+		items = append(items, s.buildRecordDTO(&whoRows[i], snap, &idx))
+	}
+
+	for name, sSnap := range snap {
+		if persistedSet[name] || sSnap.IP == "" {
+			continue
+		}
+		ephem := RecordDTO{
+			IAM:          name,
+			IP:           sSnap.IP,
+			IPs:          []string{sSnap.IP},
+			Alias:        []string{},
+			Ephemeral:    true,
+			LastUpdate:   sSnap.LastUpdate,
+			DDNSCount:    idx.ddnsCount[name],
+			WebhookCount: idx.webhookCount[name],
+			TouchCount:   idx.touchCount[name],
+		}
+		if d, ok := idx.lastDelivery[name]; ok {
+			copyD := d
+			ephem.LastDelivery = &copyD
+		}
+		items = append(items, ephem)
+	}
+
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].IAM < items[j].IAM
+	})
+	writeAPIJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) handleAPICreateRecord(w http.ResponseWriter, r *http.Request) {
+	var req recordRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	iam := strings.TrimSpace(req.IAM)
+	if err := validateIAMName(iam); err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	ctx := r.Context()
+	if _, err := s.db.GetWhoRecord(ctx, iam); err == nil {
+		writeAPIError(w, http.StatusConflict, "record already exists")
+		return
+	} else if !errors.Is(err, storage.ErrNotFound) {
+		writeAPIError(w, http.StatusInternalServerError, "failed to inspect existing record")
+		return
+	}
+
+	isAlias, cleanAlias, normIP, valErr := s.validateRecordMutation(ctx, iam, &req)
+	if valErr != nil {
+		writeAPIError(w, http.StatusBadRequest, valErr.Error())
+		return
+	}
+
+	prevIP, lastUpdate, changed, upsertErr := s.applyRecordUpsert(ctx, iam, isAlias, cleanAlias, normIP, 0, false)
+	if upsertErr != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to create record")
+		return
+	}
+	if err := s.ReloadFromDB(ctx); err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to reload runtime snapshot")
+		return
+	}
+
+	s.postRecordMutationEffects(r, iam, prevIP, normIP, lastUpdate, isAlias, changed, nil)
+	s.recordAdminAudit(r, "record", "record.create", iam, summarizeRecordMutation("Created", iam, isAlias, cleanAlias, normIP))
+
+	dto, err := s.loadSingleRecordDTO(ctx, iam)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load created record")
+		return
+	}
+	writeAPIJSON(w, http.StatusCreated, dto)
+}
+
+func (s *Server) handleAPIUpdateRecord(w http.ResponseWriter, r *http.Request) {
+	iam := strings.TrimSpace(r.PathValue("iam"))
+	if err := validateIAMName(iam); err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	var req recordRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.IAM != "" && strings.TrimSpace(req.IAM) != iam {
+		writeAPIError(w, http.StatusBadRequest, "iam in path and body must match")
+		return
+	}
+
+	ctx := r.Context()
+	existing, err := s.db.GetWhoRecord(ctx, iam)
+	if errors.Is(err, storage.ErrNotFound) {
+		writeAPIError(w, http.StatusNotFound, "record not found")
+		return
+	}
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load record")
+		return
+	}
+
+	isAlias, cleanAlias, normIP, valErr := s.validateRecordMutation(ctx, iam, &req)
+	if valErr != nil {
+		writeAPIError(w, http.StatusBadRequest, valErr.Error())
+		return
+	}
+
+	preTouch := s.touchEntriesFor(iam)
+	clearToken := isAlias && existing.TokenHash != ""
+	prevIP, lastUpdate, changed, upsertErr := s.applyRecordUpsert(ctx, iam, isAlias, cleanAlias, normIP, existing.CreatedAt, clearToken)
+	if upsertErr != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to update record")
+		return
+	}
+	if reloadErr := s.ReloadFromDB(ctx); reloadErr != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to reload runtime snapshot")
+		return
+	}
+
+	s.postRecordMutationEffects(r, iam, prevIP, normIP, lastUpdate, isAlias, changed, preTouch)
+	s.recordAdminAudit(r, "record", "record.update", iam, summarizeRecordMutation("Updated", iam, isAlias, cleanAlias, normIP))
+
+	dto, err := s.loadSingleRecordDTO(ctx, iam)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load updated record")
+		return
+	}
+	writeAPIJSON(w, http.StatusOK, dto)
+}
+
+func (s *Server) applyRecordUpsert(
+	ctx context.Context,
+	iam string,
+	isAlias bool,
+	cleanAlias []string,
+	normIP string,
+	createdAt int64,
+	clearToken bool,
+) (prevIP string, lastUpdate int64, changed bool, err error) {
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+
+	if clearToken {
+		_ = s.db.SetWhoTokenHash(ctx, iam, "")
+	}
+
+	if isAlias {
+		if s.store != nil {
+			s.store.Delete(iam)
+		}
+		err = s.db.UpsertWhoRecord(ctx, storage.WhoRecord{
+			IAM:       iam,
+			IsAlias:   true,
+			Alias:     cleanAlias,
+			CreatedAt: createdAt,
+		})
+		return "", 0, false, err
+	}
+
+	if normIP == "" {
+		if s.store != nil {
+			s.store.Delete(iam)
+		}
+		err = s.db.UpsertWhoRecord(ctx, storage.WhoRecord{
+			IAM:       iam,
+			IP:        "",
+			CreatedAt: createdAt,
+		})
+		return "", 0, false, err
+	}
+
+	if s.store != nil {
+		prevIP, lastUpdate, changed = s.store.SetWithPrev(iam, normIP)
+	} else {
+		lastUpdate = time.Now().Unix()
+		changed = true
+	}
+	err = s.db.UpsertWhoRecord(ctx, storage.WhoRecord{
+		IAM:        iam,
+		IP:         normIP,
+		LastUpdate: lastUpdate,
+		CreatedAt:  createdAt,
+	})
+	return prevIP, lastUpdate, changed, err
+}
+
+func (s *Server) postRecordMutationEffects(
+	r *http.Request,
+	iam, prevIP, normIP string,
+	lastUpdate int64,
+	isAlias, changed bool,
+	preTouch []TouchEntry,
+) {
+	if !isAlias && normIP != "" && changed {
+		bgCtx := context.WithoutCancel(r.Context())
+		histID := s.recordAdminIPChange(bgCtx, iam, prevIP, normIP, "admin", getClientIP(r), lastUpdate)
+		s.dispatchSideEffects(histID, iam, normIP) //nolint:contextcheck // side-effect goroutines outlive the HTTP request.
+		return
+	}
+	s.rewriteMergedTouchAsync(preTouch, s.touchEntriesFor(iam)) //nolint:contextcheck // touch rewrite goroutines outlive the HTTP request.
+}
+
+func (s *Server) handleAPIDeleteRecord(w http.ResponseWriter, r *http.Request) {
+	iam := strings.TrimSpace(r.PathValue("iam"))
+	if iam == "" {
+		writeAPIError(w, http.StatusBadRequest, "iam is required")
+		return
+	}
+
+	ctx := r.Context()
+	preTouch := s.touchEntriesFor(iam)
+
+	s.configMu.Lock()
+	var hadStore bool
+	if s.store != nil {
+		_, hadStore = s.store.Get(iam)
+		s.store.Delete(iam)
+	}
+	delErr := s.db.DeleteWhoRecord(ctx, iam)
+	s.configMu.Unlock()
+
+	if errors.Is(delErr, storage.ErrNotFound) && !hadStore {
+		writeAPIError(w, http.StatusNotFound, "record not found")
+		return
+	}
+	if delErr != nil && !errors.Is(delErr, storage.ErrNotFound) {
+		writeAPIError(w, http.StatusInternalServerError, "failed to delete record")
+		return
+	}
+
+	if err := s.ReloadFromDB(ctx); err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to reload runtime snapshot")
+		return
+	}
+	s.rewriteMergedTouchAsync(preTouch, s.touchEntriesFor(iam)) //nolint:contextcheck // touch rewrite goroutines outlive the HTTP request.
+	s.recordAdminAudit(r, "record", "record.delete", iam, fmt.Sprintf("Deleted record %q", iam))
+
+	writeAPIJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleAPIPersistRecord(w http.ResponseWriter, r *http.Request) {
+	iam := strings.TrimSpace(r.PathValue("iam"))
+	if err := validateIAMName(iam); err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	ctx := r.Context()
+	if _, err := s.db.GetWhoRecord(ctx, iam); err == nil {
+		writeAPIError(w, http.StatusConflict, "record is already persisted")
+		return
+	} else if !errors.Is(err, storage.ErrNotFound) {
+		writeAPIError(w, http.StatusInternalServerError, "failed to inspect record")
+		return
+	}
+
+	if s.store == nil {
+		writeAPIError(w, http.StatusNotFound, "ephemeral record not found")
+		return
+	}
+
+	s.configMu.Lock()
+	ip, lastUpdate, ok := s.store.GetRecord(iam)
+	if !ok || ip == "" {
+		s.configMu.Unlock()
+		writeAPIError(w, http.StatusNotFound, "ephemeral record not found")
+		return
+	}
+	err := s.db.UpsertWhoRecord(ctx, storage.WhoRecord{
+		IAM:        iam,
+		IP:         ip,
+		LastUpdate: lastUpdate,
+	})
+	s.configMu.Unlock()
+
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to persist record")
+		return
+	}
+	if reloadErr := s.ReloadFromDB(ctx); reloadErr != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to reload runtime snapshot")
+		return
+	}
+
+	s.recordAdminAudit(r, "record", "record.persist", iam, fmt.Sprintf("Persisted ephemeral record %q (%s)", iam, ip))
+	dto, err := s.loadSingleRecordDTO(ctx, iam)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load persisted record")
+		return
+	}
+	writeAPIJSON(w, http.StatusOK, dto)
+}
+
+func (s *Server) handleAPIRotateOrClearToken(w http.ResponseWriter, r *http.Request) {
+	var req tokenActionRequest
+	if err := decodeOptionalJSONBody(w, r, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.Clear {
+		s.clearRecordToken(w, r)
+		return
+	}
+	s.rotateRecordToken(w, r)
+}
+
+func (s *Server) handleAPIClearToken(w http.ResponseWriter, r *http.Request) {
+	s.clearRecordToken(w, r)
+}
+
+func (s *Server) rotateRecordToken(w http.ResponseWriter, r *http.Request) {
+	iam := strings.TrimSpace(r.PathValue("iam"))
+	ctx := r.Context()
+
+	rec, err := s.db.GetWhoRecord(ctx, iam)
+	if errors.Is(err, storage.ErrNotFound) {
+		writeAPIError(w, http.StatusNotFound, "persisted record not found")
+		return
+	}
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load record")
+		return
+	}
+	if rec.IsAlias {
+		writeAPIError(w, http.StatusBadRequest, "aliases do not support update tokens")
+		return
+	}
+
+	rawBytes := make([]byte, iamTokenRandomBytes)
+	if _, randErr := rand.Read(rawBytes); randErr != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to generate token")
+		return
+	}
+	rawToken := base64.RawURLEncoding.EncodeToString(rawBytes)
+	sum := sha256.Sum256([]byte(rawToken))
+	tokenHash := hex.EncodeToString(sum[:])
+
+	if err := s.db.SetWhoTokenHash(ctx, iam, tokenHash); err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to save token")
+		return
+	}
+	if err := s.ReloadFromDB(ctx); err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to reload runtime snapshot")
+		return
+	}
+
+	s.recordAdminAudit(r, "record", "record.token_rotate", iam, fmt.Sprintf("Rotated update token for %q", iam))
+	writeAPIJSON(w, http.StatusOK, map[string]any{
+		"token":    rawToken,
+		"hasToken": true,
+	})
+}
+
+func (s *Server) clearRecordToken(w http.ResponseWriter, r *http.Request) {
+	iam := strings.TrimSpace(r.PathValue("iam"))
+	ctx := r.Context()
+
+	rec, err := s.db.GetWhoRecord(ctx, iam)
+	if errors.Is(err, storage.ErrNotFound) {
+		writeAPIError(w, http.StatusNotFound, "persisted record not found")
+		return
+	}
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load record")
+		return
+	}
+	if rec.IsAlias {
+		writeAPIError(w, http.StatusBadRequest, "aliases do not support update tokens")
+		return
+	}
+
+	if err := s.db.SetWhoTokenHash(ctx, iam, ""); err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to clear token")
+		return
+	}
+	if err := s.ReloadFromDB(ctx); err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to reload runtime snapshot")
+		return
+	}
+
+	s.recordAdminAudit(r, "record", "record.token_clear", iam, fmt.Sprintf("Cleared update token for %q", iam))
+	writeAPIJSON(w, http.StatusOK, map[string]any{"hasToken": false})
+}
+
+func (s *Server) handleAPISyncRecord(w http.ResponseWriter, r *http.Request) {
+	iam := strings.TrimSpace(r.PathValue("iam"))
+	if iam == "" {
+		writeAPIError(w, http.StatusBadRequest, "iam is required")
+		return
+	}
+
+	ip, _ := s.store.Get(iam)
+	histID, err := s.TriggerManualSync(context.WithoutCancel(r.Context()), iam, "sync", getClientIP(r))
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	s.recordAdminAudit(r, "record", "record.sync", iam, fmt.Sprintf("Triggered manual sync for %q (%s)", iam, ip))
+	writeAPIJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"historyId": histID,
+		"ip":        ip,
+	})
+}
+
+func (s *Server) handleAPIRecordHistory(w http.ResponseWriter, r *http.Request) {
+	iam := strings.TrimSpace(r.PathValue("iam"))
+	limit, cursor := parsePageParams(r)
+
+	var members []string
+	if aliasList, isAlias := s.aliasMembers(iam); isAlias {
+		members = aliasList
+	}
+
+	items, nextCursor, err := s.db.QueryIPHistory(r.Context(), iam, members, limit, cursor)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to query record history")
+		return
+	}
+
+	writeAPIJSON(w, http.StatusOK, map[string]any{
+		"items":      toIPChangeDTOs(items),
+		"nextCursor": nextCursor,
+	})
+}
+
+func (s *Server) handleAPIListDDNS(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	rows, err := s.db.ListDDNSRecords(ctx)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to list ddns rules")
+		return
+	}
+	latest, err := s.db.LatestDeliveriesByTarget(ctx)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load delivery status")
+		return
+	}
+
+	items := make([]DDNSDTO, 0, len(rows))
+	for i := range rows {
+		items = append(items, toDDNSDTO(&rows[i], latest))
+	}
+	writeAPIJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) handleAPICreateDDNS(w http.ResponseWriter, r *http.Request) {
+	var req ddnsRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	rec, err := buildDDNSRecordFromRequest(&req, true)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	ctx := r.Context()
+	created, err := s.db.CreateDDNSRecord(ctx, rec)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to create ddns rule")
+		return
+	}
+	if reloadErr := s.ReloadFromDB(ctx); reloadErr != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to reload runtime snapshot")
+		return
+	}
+
+	s.recordAdminAudit(
+		r,
+		"ddns",
+		"ddns.create",
+		created.Domain,
+		fmt.Sprintf("Created Route53 DDNS rule %q for %q", created.Domain, created.IAM),
+	)
+	writeAPIJSON(w, http.StatusCreated, toDDNSDTO(&created, nil))
+}
+
+func (s *Server) handleAPIUpdateDDNS(w http.ResponseWriter, r *http.Request) {
+	id, err := parsePathID(r, "id")
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	var req ddnsRequest
+	if decErr := decodeJSONBody(w, r, &req); decErr != nil {
+		writeAPIError(w, http.StatusBadRequest, decErr.Error())
+		return
+	}
+
+	ctx := r.Context()
+	existing, err := s.db.GetDDNSRecord(ctx, id)
+	if errors.Is(err, storage.ErrNotFound) {
+		writeAPIError(w, http.StatusNotFound, "ddns rule not found")
+		return
+	}
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load ddns rule")
+		return
+	}
+
+	rec, err := buildDDNSRecordFromRequest(&req, existing.Enabled)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	rec.ID = id
+
+	if updErr := s.db.UpdateDDNSRecord(ctx, rec); updErr != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to update ddns rule")
+		return
+	}
+	if relErr := s.ReloadFromDB(ctx); relErr != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to reload runtime snapshot")
+		return
+	}
+
+	updated, err := s.db.GetDDNSRecord(ctx, id)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to reload ddns rule")
+		return
+	}
+	latest, _ := s.db.LatestDeliveriesByTarget(ctx)
+
+	s.recordAdminAudit(
+		r,
+		"ddns",
+		"ddns.update",
+		updated.Domain,
+		fmt.Sprintf("Updated Route53 DDNS rule %q for %q", updated.Domain, updated.IAM),
+	)
+	writeAPIJSON(w, http.StatusOK, toDDNSDTO(&updated, latest))
+}
+
+func (s *Server) handleAPIDeleteDDNS(w http.ResponseWriter, r *http.Request) {
+	id, err := parsePathID(r, "id")
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	ctx := r.Context()
+	existing, err := s.db.GetDDNSRecord(ctx, id)
+	if errors.Is(err, storage.ErrNotFound) {
+		writeAPIError(w, http.StatusNotFound, "ddns rule not found")
+		return
+	}
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load ddns rule")
+		return
+	}
+
+	if err := s.db.DeleteDDNSRecord(ctx, id); err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to delete ddns rule")
+		return
+	}
+	if err := s.ReloadFromDB(ctx); err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to reload runtime snapshot")
+		return
+	}
+
+	s.recordAdminAudit(r, "ddns", "ddns.delete", existing.Domain, fmt.Sprintf("Deleted Route53 DDNS rule %q", existing.Domain))
+	writeAPIJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleAPITestDDNS(w http.ResponseWriter, r *http.Request) {
+	id, err := parsePathID(r, "id")
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	var req testTriggerRequest
+	if decErr := decodeOptionalJSONBody(w, r, &req); decErr != nil {
+		writeAPIError(w, http.StatusBadRequest, decErr.Error())
+		return
+	}
+
+	ctx := r.Context()
+	row, err := s.db.GetDDNSRecord(ctx, id)
+	if errors.Is(err, storage.ErrNotFound) {
+		writeAPIError(w, http.StatusNotFound, "ddns rule not found")
+		return
+	}
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load ddns rule")
+		return
+	}
+
+	ip, err := s.resolveTestIP(row.IAM, req.IP)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	disp := s.currentDDNS()
+	if disp == nil {
+		_ = s.ReloadFromDB(ctx)
+		disp = s.currentDDNS()
+	}
+	res, _ := disp.RunSingle(id, 0, ip)
+
+	s.recordAdminAudit(
+		r,
+		"ddns",
+		"ddns.test",
+		row.Domain,
+		fmt.Sprintf("Tested Route53 DDNS rule %q with IP %s (%s)", row.Domain, ip, res.Status),
+	)
+	writeAPIJSON(w, http.StatusOK, ddnsResultToTestDTO(&res, ip))
+}
+
+func ddnsResultToTestDTO(res *ddns.Result, ip string) DeliveryTestResultDTO {
+	return DeliveryTestResultDTO{
+		Kind:       "ddns",
+		TargetID:   res.EntryID,
+		IAM:        res.IAM,
+		Target:     res.Domain,
+		IP:         ip,
+		Status:     res.Status,
+		HTTPStatus: res.HTTPStatus,
+		DurationMs: res.DurationMs,
+		Error:      res.Error,
+	}
+}
+
+func (s *Server) handleAPIListWebhooks(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	rows, err := s.db.ListWebhookRecords(ctx)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to list webhooks")
+		return
+	}
+	latest, err := s.db.LatestDeliveriesByTarget(ctx)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load delivery status")
+		return
+	}
+
+	items := make([]WebhookDTO, 0, len(rows))
+	for i := range rows {
+		items = append(items, toWebhookDTO(&rows[i], latest))
+	}
+	writeAPIJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) handleAPICreateWebhook(w http.ResponseWriter, r *http.Request) {
+	var req webhookRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	rec, err := buildWebhookRecordFromRequest(&req, true, nil)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	ctx := r.Context()
+	created, err := s.db.CreateWebhookRecord(ctx, rec)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to create webhook")
+		return
+	}
+	if reloadErr := s.ReloadFromDB(ctx); reloadErr != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to reload runtime snapshot")
+		return
+	}
+
+	s.recordAdminAudit(
+		r,
+		"webhook",
+		"webhook.create",
+		created.URL,
+		fmt.Sprintf("Created webhook %s %q for %q", created.Method, created.URL, created.IAM),
+	)
+	writeAPIJSON(w, http.StatusCreated, toWebhookDTO(&created, nil))
+}
+
+func (s *Server) handleAPIUpdateWebhook(w http.ResponseWriter, r *http.Request) {
+	id, err := parsePathID(r, "id")
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	var req webhookRequest
+	if decErr := decodeJSONBody(w, r, &req); decErr != nil {
+		writeAPIError(w, http.StatusBadRequest, decErr.Error())
+		return
+	}
+
+	ctx := r.Context()
+	existing, err := s.db.GetWebhookRecord(ctx, id)
+	if errors.Is(err, storage.ErrNotFound) {
+		writeAPIError(w, http.StatusNotFound, "webhook not found")
+		return
+	}
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load webhook")
+		return
+	}
+
+	rec, err := buildWebhookRecordFromRequest(&req, existing.Enabled, existing.Headers)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	rec.ID = id
+
+	if updErr := s.db.UpdateWebhookRecord(ctx, rec); updErr != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to update webhook")
+		return
+	}
+	if relErr := s.ReloadFromDB(ctx); relErr != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to reload runtime snapshot")
+		return
+	}
+
+	updated, err := s.db.GetWebhookRecord(ctx, id)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to reload webhook")
+		return
+	}
+	latest, _ := s.db.LatestDeliveriesByTarget(ctx)
+
+	s.recordAdminAudit(
+		r,
+		"webhook",
+		"webhook.update",
+		updated.URL,
+		fmt.Sprintf("Updated webhook %s %q for %q", updated.Method, updated.URL, updated.IAM),
+	)
+	writeAPIJSON(w, http.StatusOK, toWebhookDTO(&updated, latest))
+}
+
+func (s *Server) handleAPIDeleteWebhook(w http.ResponseWriter, r *http.Request) {
+	id, err := parsePathID(r, "id")
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	ctx := r.Context()
+	existing, err := s.db.GetWebhookRecord(ctx, id)
+	if errors.Is(err, storage.ErrNotFound) {
+		writeAPIError(w, http.StatusNotFound, "webhook not found")
+		return
+	}
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load webhook")
+		return
+	}
+
+	if err := s.db.DeleteWebhookRecord(ctx, id); err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to delete webhook")
+		return
+	}
+	if err := s.ReloadFromDB(ctx); err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to reload runtime snapshot")
+		return
+	}
+
+	s.recordAdminAudit(r, "webhook", "webhook.delete", existing.URL, fmt.Sprintf("Deleted webhook %q", existing.URL))
+	writeAPIJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleAPITestWebhook(w http.ResponseWriter, r *http.Request) {
+	id, err := parsePathID(r, "id")
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	var req testTriggerRequest
+	if decErr := decodeOptionalJSONBody(w, r, &req); decErr != nil {
+		writeAPIError(w, http.StatusBadRequest, decErr.Error())
+		return
+	}
+
+	ctx := r.Context()
+	row, err := s.db.GetWebhookRecord(ctx, id)
+	if errors.Is(err, storage.ErrNotFound) {
+		writeAPIError(w, http.StatusNotFound, "webhook not found")
+		return
+	}
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load webhook")
+		return
+	}
+
+	ip, err := s.resolveTestIP(row.IAM, req.IP)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	disp := s.currentWebhook()
+	if disp == nil {
+		_ = s.ReloadFromDB(ctx)
+		disp = s.currentWebhook()
+	}
+	res, _ := disp.SendSingle(id, 0, row.IAM, ip)
+
+	s.recordAdminAudit(
+		r,
+		"webhook",
+		"webhook.test",
+		row.URL,
+		fmt.Sprintf("Tested webhook %q with IP %s (%s)", row.URL, ip, res.Status),
+	)
+	writeAPIJSON(w, http.StatusOK, webhookResultToTestDTO(&res, ip))
+}
+
+func webhookResultToTestDTO(res *webhook.Result, ip string) DeliveryTestResultDTO {
+	return DeliveryTestResultDTO{
+		Kind:       "webhook",
+		TargetID:   res.EntryID,
+		IAM:        res.IAM,
+		Target:     res.URL,
+		IP:         ip,
+		Status:     res.Status,
+		HTTPStatus: res.HTTPStatus,
+		DurationMs: res.DurationMs,
+		Error:      res.Error,
+	}
+}
+
+func (s *Server) handleAPIListTouch(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	rows, err := s.db.ListTouchRecords(ctx)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to list touch files")
+		return
+	}
+	latest, err := s.db.LatestDeliveriesByTarget(ctx)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load delivery status")
+		return
+	}
+
+	items := make([]TouchDTO, 0, len(rows))
+	for i := range rows {
+		items = append(items, s.toTouchDTO(&rows[i], latest))
+	}
+	writeAPIJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) handleAPICreateTouch(w http.ResponseWriter, r *http.Request) {
+	var req touchRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	rec, err := buildTouchRecordFromRequest(&req, true)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	ctx := r.Context()
+	created, err := s.db.CreateTouchRecord(ctx, rec)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to create touch file")
+		return
+	}
+	if reloadErr := s.ReloadFromDB(ctx); reloadErr != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to reload runtime snapshot")
+		return
+	}
+	if created.Enabled {
+		_ = s.WriteTouchSingle(TouchEntry{ //nolint:contextcheck // WriteTouchSingle persists delivery_logs on background context.
+			ID:       created.ID,
+			IAM:      created.IAM,
+			Path:     created.Path,
+			Disabled: false,
+		}, 0)
+	}
+	latest, _ := s.db.LatestDeliveriesByTarget(ctx)
+
+	s.recordAdminAudit(
+		r,
+		"touch",
+		"touch.create",
+		created.Path,
+		fmt.Sprintf("Created touch file %q for %q", created.Path, created.IAM),
+	)
+	writeAPIJSON(w, http.StatusCreated, s.toTouchDTO(&created, latest))
+}
+
+func (s *Server) handleAPIUpdateTouch(w http.ResponseWriter, r *http.Request) {
+	id, err := parsePathID(r, "id")
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	var req touchRequest
+	if decErr := decodeJSONBody(w, r, &req); decErr != nil {
+		writeAPIError(w, http.StatusBadRequest, decErr.Error())
+		return
+	}
+
+	ctx := r.Context()
+	existing, err := s.db.GetTouchRecord(ctx, id)
+	if errors.Is(err, storage.ErrNotFound) {
+		writeAPIError(w, http.StatusNotFound, "touch file not found")
+		return
+	}
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load touch file")
+		return
+	}
+
+	rec, err := buildTouchRecordFromRequest(&req, existing.Enabled)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	rec.ID = id
+
+	if updErr := s.db.UpdateTouchRecord(ctx, rec); updErr != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to update touch file")
+		return
+	}
+	if relErr := s.ReloadFromDB(ctx); relErr != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to reload runtime snapshot")
+		return
+	}
+	if rec.Enabled {
+		_ = s.WriteTouchSingle(TouchEntry{ //nolint:contextcheck // WriteTouchSingle persists delivery_logs on background context.
+			ID:       rec.ID,
+			IAM:      rec.IAM,
+			Path:     rec.Path,
+			Disabled: false,
+		}, 0)
+	}
+
+	updated, err := s.db.GetTouchRecord(ctx, id)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to reload touch file")
+		return
+	}
+	latest, _ := s.db.LatestDeliveriesByTarget(ctx)
+
+	s.recordAdminAudit(
+		r,
+		"touch",
+		"touch.update",
+		updated.Path,
+		fmt.Sprintf("Updated touch file %q for %q", updated.Path, updated.IAM),
+	)
+	writeAPIJSON(w, http.StatusOK, s.toTouchDTO(&updated, latest))
+}
+
+func (s *Server) handleAPIDeleteTouch(w http.ResponseWriter, r *http.Request) {
+	id, err := parsePathID(r, "id")
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	ctx := r.Context()
+	existing, err := s.db.GetTouchRecord(ctx, id)
+	if errors.Is(err, storage.ErrNotFound) {
+		writeAPIError(w, http.StatusNotFound, "touch file not found")
+		return
+	}
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load touch file")
+		return
+	}
+
+	if err := s.db.DeleteTouchRecord(ctx, id); err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to delete touch file")
+		return
+	}
+	if err := s.ReloadFromDB(ctx); err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to reload runtime snapshot")
+		return
+	}
+
+	s.recordAdminAudit(r, "touch", "touch.delete", existing.Path, fmt.Sprintf("Deleted touch file %q", existing.Path))
+	writeAPIJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleAPIWriteTouch(w http.ResponseWriter, r *http.Request) {
+	id, err := parsePathID(r, "id")
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	ctx := r.Context()
+	row, err := s.db.GetTouchRecord(ctx, id)
+	if errors.Is(err, storage.ErrNotFound) {
+		writeAPIError(w, http.StatusNotFound, "touch file not found")
+		return
+	}
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load touch file")
+		return
+	}
+
+	start := time.Now()
+	writeErr := s.WriteTouchSingle(TouchEntry{ //nolint:contextcheck // WriteTouchSingle persists delivery_logs on background context.
+		ID:       row.ID,
+		IAM:      row.IAM,
+		Path:     row.Path,
+		Disabled: !row.Enabled,
+	}, 0)
+	durationMs := time.Since(start).Milliseconds()
+
+	status := "ok"
+	errMsg := ""
+	if writeErr != nil {
+		status = "error"
+		errMsg = writeErr.Error()
+	}
+	preview := s.buildTouchRecord(row.IAM)
+
+	s.recordAdminAudit(
+		r,
+		"touch",
+		"touch.write",
+		row.Path,
+		fmt.Sprintf("Wrote touch file %q for %q (%s)", row.Path, row.IAM, status),
+	)
+	writeAPIJSON(w, http.StatusOK, DeliveryTestResultDTO{
+		Kind:       "touch",
+		TargetID:   row.ID,
+		IAM:        row.IAM,
+		Target:     row.Path,
+		Status:     status,
+		DurationMs: durationMs,
+		Error:      errMsg,
+		Preview:    &preview,
+	})
+}
+
+func (s *Server) handleAPIAccessLogs(w http.ResponseWriter, r *http.Request) {
+	filter := parseAccessLogFilter(r)
+	page, err := s.db.QueryAccessLogs(r.Context(), filter)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to query access logs")
+		return
+	}
+
+	items := make([]AccessLogDTO, 0, len(page.Items))
+	for i := range page.Items {
+		e := &page.Items[i]
+		items = append(items, AccessLogDTO{
+			ID:         e.ID,
+			Kind:       e.Kind,
+			Method:     e.Method,
+			Path:       e.Path,
+			IAM:        e.IAM,
+			ClientIP:   e.ClientIP,
+			ResultIP:   e.ResultIP,
+			StatusCode: e.StatusCode,
+			Changed:    e.Changed,
+			DurationUs: e.DurationUs,
+			UserAgent:  e.UserAgent,
+			CreatedAt:  e.CreatedAt,
+		})
+	}
+
+	writeAPIJSON(w, http.StatusOK, map[string]any{
+		"items":      items,
+		"nextCursor": page.NextCursor,
+		"histogram":  toHistogramDTOs(page.Histogram),
+	})
+}
+
+func parseAccessLogFilter(r *http.Request) storage.AccessLogFilter {
+	q := r.URL.Query()
+	limit, cursor := parsePageParams(r)
+	buckets, _ := strconv.Atoi(q.Get("buckets"))
+
+	fromMs, _ := strconv.ParseInt(coalesceStr(q.Get("from"), q.Get("fromMs")), 10, 64)
+	toMs, _ := strconv.ParseInt(coalesceStr(q.Get("to"), q.Get("toMs")), 10, 64)
+	if fromMs <= 0 {
+		fromMs = rangeParamToFromMs(q.Get("range"))
+	}
+
+	statusParam := strings.ToLower(strings.TrimSpace(q.Get("status")))
+	errorsOnly := parseBoolParam(coalesceStr(q.Get("errors"), q.Get("errorsOnly"))) ||
+		statusParam == "error" || statusParam == "errors" || statusParam == "4xx"
+
+	return storage.AccessLogFilter{
+		FromMs:      fromMs,
+		ToMs:        toMs,
+		Kind:        strings.TrimSpace(q.Get("kind")),
+		IAM:         strings.TrimSpace(q.Get("iam")),
+		ClientIP:    strings.TrimSpace(coalesceStr(q.Get("clientIp"), q.Get("client_ip"))),
+		Query:       strings.TrimSpace(coalesceStr(q.Get("q"), q.Get("query"))),
+		ChangedOnly: parseBoolParam(coalesceStr(q.Get("changed"), q.Get("changedOnly"))),
+		ErrorsOnly:  errorsOnly,
+		Limit:       limit,
+		Cursor:      cursor,
+		Buckets:     buckets,
+	}
+}
+
+func rangeParamToFromMs(raw string) int64 {
+	nowMs := time.Now().UnixMilli()
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1h":
+		return nowMs - time.Hour.Milliseconds()
+	case "24h":
+		return nowMs - 24*time.Hour.Milliseconds()
+	case "7d":
+		return nowMs - 7*24*time.Hour.Milliseconds()
+	case "30d":
+		return nowMs - 30*24*time.Hour.Milliseconds()
+	default:
+		return 0
+	}
+}
+
+func (s *Server) handleAPIIPHistory(w http.ResponseWriter, r *http.Request) {
+	iam := strings.TrimSpace(r.URL.Query().Get("iam"))
+	limit, cursor := parsePageParams(r)
+
+	var members []string
+	if iam != "" {
+		if aliasList, isAlias := s.aliasMembers(iam); isAlias {
+			members = aliasList
+		}
+	}
+
+	items, nextCursor, err := s.db.QueryIPHistory(r.Context(), iam, members, limit, cursor)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to query ip history")
+		return
+	}
+
+	writeAPIJSON(w, http.StatusOK, map[string]any{
+		"items":      toIPChangeDTOs(items),
+		"nextCursor": nextCursor,
+	})
+}
+
+func (s *Server) handleAPIAuditLogs(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit, cursor := parsePageParams(r)
+
+	entries, nextCursor, err := s.db.QueryAuditLogs(r.Context(), storage.AuditLogFilter{
+		Category: strings.TrimSpace(q.Get("category")),
+		Query:    strings.TrimSpace(coalesceStr(q.Get("q"), q.Get("query"))),
+		Limit:    limit,
+		Cursor:   cursor,
+	})
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to query audit logs")
+		return
+	}
+
+	items := make([]AuditLogDTO, 0, len(entries))
+	for i := range entries {
+		e := &entries[i]
+		items = append(items, AuditLogDTO{
+			ID:         e.ID,
+			ActorSub:   e.ActorSub,
+			ActorEmail: e.ActorEmail,
+			Category:   e.Category,
+			Action:     e.Action,
+			Target:     e.Target,
+			Summary:    e.Summary,
+			IP:         e.IP,
+			UserAgent:  e.UserAgent,
+			CreatedAt:  e.CreatedAt,
+		})
+	}
+
+	writeAPIJSON(w, http.StatusOK, map[string]any{
+		"items":      items,
+		"nextCursor": nextCursor,
+	})
+}
+
+func (s *Server) handleAPIGetSettings(w http.ResponseWriter, r *http.Request) {
+	settings, err := s.db.GetSettings(r.Context())
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load settings")
+		return
+	}
+	dbSize, _ := s.db.DBSize()
+
+	writeAPIJSON(w, http.StatusOK, SettingsDTO{
+		AccessLogRetentionDays: settings.AccessLogRetentionDays,
+		AuditLogRetentionDays:  settings.AuditLogRetentionDays,
+		IPHistoryRetentionDays: settings.IPHistoryRetentionDays,
+		DBSizeBytes:            dbSize,
+	})
+}
+
+func (s *Server) handleAPIUpdateSettings(w http.ResponseWriter, r *http.Request) {
+	var req settingsRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	ctx := r.Context()
+	cur, err := s.db.GetSettings(ctx)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load current settings")
+		return
+	}
+
+	next := storage.Settings{
+		AccessLogRetentionDays: coalesceIntPtr(req.AccessDays, req.AccessDaysSnake, cur.AccessLogRetentionDays),
+		AuditLogRetentionDays:  coalesceIntPtr(req.AuditDays, req.AuditDaysSnake, cur.AuditLogRetentionDays),
+		IPHistoryRetentionDays: coalesceIntPtr(req.HistoryDays, req.HistoryDaysSnake, cur.IPHistoryRetentionDays),
+	}
+	if next.AccessLogRetentionDays < 0 || next.AuditLogRetentionDays < 0 || next.IPHistoryRetentionDays < 0 {
+		writeAPIError(w, http.StatusBadRequest, "retention days must be >= 0")
+		return
+	}
+
+	if err := s.db.UpdateSettings(ctx, next); err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to save settings")
+		return
+	}
+	dbSize, _ := s.db.DBSize()
+
+	s.recordAdminAudit(
+		r,
+		"settings",
+		"settings.update",
+		"retention",
+		fmt.Sprintf(
+			"Updated log retention (access=%dd, audit=%dd, history=%dd)",
+			next.AccessLogRetentionDays,
+			next.AuditLogRetentionDays,
+			next.IPHistoryRetentionDays,
+		),
+	)
+	writeAPIJSON(w, http.StatusOK, SettingsDTO{
+		AccessLogRetentionDays: next.AccessLogRetentionDays,
+		AuditLogRetentionDays:  next.AuditLogRetentionDays,
+		IPHistoryRetentionDays: next.IPHistoryRetentionDays,
+		DBSizeBytes:            dbSize,
+	})
+}
+
+func (s *Server) handleAPIPruneLogs(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	settings, err := s.db.GetSettings(ctx)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load settings")
+		return
+	}
+
+	res, err := s.db.PruneLogs(ctx, settings)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to prune logs")
+		return
+	}
+	sessionsDeleted, _ := s.db.PruneExpiredSessions(ctx)
+	dbSize, _ := s.db.DBSize()
+
+	s.recordAdminAudit(
+		r,
+		"settings",
+		"settings.prune",
+		"logs",
+		fmt.Sprintf(
+			"Pruned logs (access=%d, audit=%d, history=%d)",
+			res.AccessDeleted,
+			res.AuditDeleted,
+			res.HistoryDeleted,
+		),
+	)
+	writeAPIJSON(w, http.StatusOK, map[string]any{
+		"accessDeleted":   res.AccessDeleted,
+		"auditDeleted":    res.AuditDeleted,
+		"historyDeleted":  res.HistoryDeleted,
+		"sessionsDeleted": sessionsDeleted,
+		"dbSizeBytes":     dbSize,
+	})
+}
+
+func (s *Server) handleAPIListSessions(w http.ResponseWriter, r *http.Request) {
+	sessions, err := s.db.ListSessions(r.Context())
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to list sessions")
+		return
+	}
+
+	actor, _ := auth.ActorFromContext(r.Context())
+	items := make([]SessionDTO, 0, len(sessions))
+	for i := range sessions {
+		sess := &sessions[i]
+		prefix := sess.TokenHash
+		if len(prefix) > sessionPrefixShow {
+			prefix = prefix[:sessionPrefixShow]
+		}
+		items = append(items, SessionDTO{
+			IDPrefix:   prefix,
+			Current:    actor.SessionHash != "" && sess.TokenHash == actor.SessionHash,
+			Sub:        sess.Sub,
+			Email:      sess.Email,
+			Name:       sess.Name,
+			IP:         sess.IP,
+			UserAgent:  sess.UserAgent,
+			CreatedAt:  sess.CreatedAt,
+			LastSeenAt: sess.LastSeenAt,
+			ExpiresAt:  sess.ExpiresAt,
+		})
+	}
+	writeAPIJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) handleAPIDeleteSession(w http.ResponseWriter, r *http.Request) {
+	prefix := strings.ToLower(strings.TrimSpace(r.PathValue("prefix")))
+	if !isValidSessionHexPrefix(prefix) {
+		writeAPIError(w, http.StatusBadRequest, "session prefix must be at least 8 hexadecimal characters")
+		return
+	}
+
+	err := s.db.DeleteSessionByPrefix(r.Context(), prefix)
+	if errors.Is(err, storage.ErrNotFound) {
+		writeAPIError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to revoke session")
+		return
+	}
+
+	s.recordAdminAudit(r, "auth", "session.revoke", prefix, "Revoked session "+prefix)
+	writeAPIJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func isValidSessionHexPrefix(prefix string) bool {
+	if len(prefix) < minSessionPrefixLen || len(prefix) > 64 {
+		return false
+	}
+	for i := range len(prefix) {
+		ch := prefix[i]
+		isDigit := ch >= '0' && ch <= '9'
+		isHexLower := ch >= 'a' && ch <= 'f'
+		if !isDigit && !isHexLower {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) handleAPIBackupExport(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	includeSecrets := parseBoolParam(coalesceStr(q.Get("include_secrets"), q.Get("includeSecrets")))
+
+	payload, err := s.db.ExportBackup(r.Context(), includeSecrets)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to export backup")
+		return
+	}
+
+	if includeSecrets {
+		s.recordAdminAudit(r, "settings", "backup.export", "secrets", "Exported configuration backup including secrets")
+	}
+
+	w.Header().Set("Content-Disposition", `attachment; filename="who-backup.json"`)
+	writeAPIJSON(w, http.StatusOK, payload)
+}
+
+func (s *Server) handleAPIBackupImport(w http.ResponseWriter, r *http.Request) {
+	var req backupImportRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(coalesceStr(req.Mode, r.URL.Query().Get("mode"))))
+	if mode == "" {
+		mode = "merge"
+	}
+	if mode != "merge" && mode != "replace" {
+		writeAPIError(w, http.StatusBadRequest, "mode must be \"merge\" or \"replace\"")
+		return
+	}
+
+	payload := storage.BackupPayload{
+		Who:      req.Who,
+		DDNS:     req.DDNS,
+		Webhooks: req.Webhooks,
+		Touch:    req.Touch,
+	}
+	if req.Backup != nil {
+		payload = *req.Backup
+	}
+
+	ctx := r.Context()
+	normalized, err := s.validateAndNormalizeBackup(ctx, payload, mode)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if err := s.applyBackupImport(ctx, normalized, mode, getClientIP(r)); err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to import backup")
+		return
+	}
+
+	s.recordAdminAudit(
+		r,
+		"settings",
+		"backup.import",
+		mode,
+		fmt.Sprintf(
+			"Imported backup (%s: %d records, %d ddns, %d webhooks, %d touch)",
+			mode,
+			len(normalized.Who),
+			len(normalized.DDNS),
+			len(normalized.Webhooks),
+			len(normalized.Touch),
+		),
+	)
+	writeAPIJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"mode":         mode,
+		"whoCount":     len(normalized.Who),
+		"ddnsCount":    len(normalized.DDNS),
+		"webhookCount": len(normalized.Webhooks),
+		"touchCount":   len(normalized.Touch),
+	})
+}
+
+type importedIPDiff struct {
+	iam   string
+	oldIP string
+	newIP string
+	ts    int64
+}
+
+func (s *Server) applyBackupImport(
+	ctx context.Context,
+	payload storage.BackupPayload,
+	mode, clientIP string,
+) error {
+	prevWho, err := s.db.ListWhoRecords(ctx)
+	if err != nil {
+		return err
+	}
+
+	s.configMu.Lock()
+	var prevSnap map[string]StoreSnapshot
+	if s.store != nil {
+		prevSnap = s.store.Snapshot()
+	}
+
+	if impErr := s.db.ImportBackup(ctx, payload, mode); impErr != nil {
+		s.configMu.Unlock()
+		return impErr
+	}
+	afterWho, err := s.db.ListWhoRecords(ctx)
+	if err != nil {
+		s.configMu.Unlock()
+		return err
+	}
+
+	diffs := s.syncStoreAfterImportLocked(prevWho, afterWho, payload.Who, prevSnap, mode)
+	s.configMu.Unlock()
+
+	for _, diff := range diffs {
+		_ = s.recordAdminIPChange(ctx, diff.iam, diff.oldIP, diff.newIP, "import", clientIP, diff.ts)
+	}
+	if err := s.ReloadFromDB(ctx); err != nil {
+		return err
+	}
+	s.writeAllTouchFiles()
+	return nil
+}
+
+func (s *Server) syncStoreAfterImportLocked(
+	prevWho, afterWho []storage.WhoRecord,
+	imported []storage.BackupWhoEntry,
+	prevSnap map[string]StoreSnapshot,
+	mode string,
+) []importedIPDiff {
+	if s.store == nil {
+		return nil
+	}
+	if mode == "replace" {
+		for i := range prevWho {
+			s.store.Delete(prevWho[i].IAM)
+		}
+	}
+
+	afterByIAM := make(map[string]storage.WhoRecord, len(afterWho))
+	for i := range afterWho {
+		afterByIAM[afterWho[i].IAM] = afterWho[i]
+	}
+
+	var diffs []importedIPDiff
+	now := time.Now().Unix()
+	for _, entry := range imported {
+		if entry.IAM == "" {
+			continue
+		}
+		if len(entry.Alias) > 0 {
+			s.store.Delete(entry.IAM)
+			continue
+		}
+		if entry.IP == "" {
+			continue
+		}
+		ts := entry.LastUpdate
+		if stored, ok := afterByIAM[entry.IAM]; ok && stored.LastUpdate > 0 {
+			ts = stored.LastUpdate
+		}
+		if ts <= 0 {
+			ts = now
+		}
+		s.store.Load(entry.IAM, entry.IP, ts)
+		if prevSnap[entry.IAM].IP != entry.IP {
+			diffs = append(diffs, importedIPDiff{
+				iam:   entry.IAM,
+				oldIP: prevSnap[entry.IAM].IP,
+				newIP: entry.IP,
+				ts:    ts,
+			})
+		}
+	}
+	return diffs
+}
+
+func (s *Server) validateRecordMutation(
+	ctx context.Context,
+	iam string,
+	req *recordRequest,
+) (isAlias bool, cleanAlias []string, normIP string, err error) {
+	isAlias = req.effectiveIsAlias()
+	rawIP := strings.TrimSpace(req.IP)
+
+	if !isAlias {
+		if rawIP == "" {
+			return false, nil, "", nil
+		}
+		parsed := net.ParseIP(rawIP)
+		if parsed == nil {
+			return false, nil, "", errors.New("ip must be a valid IPv4 or IPv6 address")
+		}
+		return false, nil, parsed.String(), nil
+	}
+
+	if rawIP != "" {
+		return false, nil, "", errors.New("alias record cannot specify an ip")
+	}
+
+	cleanAlias, err = sanitizeAliasMembers(iam, req.Alias)
+	if err != nil {
+		return false, nil, "", err
+	}
+
+	existingWho, err := s.db.ListWhoRecords(ctx)
+	if err != nil {
+		return false, nil, "", errors.New("failed to inspect existing aliases")
+	}
+
+	aliasSet := make(map[string]bool)
+	for i := range existingWho {
+		row := &existingWho[i]
+		if row.IAM == iam {
+			continue
+		}
+		if row.IsAlias {
+			aliasSet[row.IAM] = true
+			for _, member := range row.Alias {
+				if member == iam {
+					return false, nil, "", fmt.Errorf("record %q is referenced by alias %q and cannot become an alias", iam, row.IAM)
+				}
+			}
+		}
+	}
+	for _, member := range cleanAlias {
+		if aliasSet[member] {
+			return false, nil, "", fmt.Errorf("alias member %q cannot be another alias", member)
+		}
+	}
+	return true, cleanAlias, "", nil
+}
+
+func sanitizeAliasMembers(selfIAM string, rawMembers []string) ([]string, error) {
+	seen := make(map[string]bool, len(rawMembers))
+	clean := make([]string, 0, len(rawMembers))
+	for _, raw := range rawMembers {
+		m := strings.TrimSpace(raw)
+		if err := validateIAMName(m); err != nil {
+			return nil, fmt.Errorf("invalid alias member: %w", err)
+		}
+		if m == selfIAM {
+			return nil, errors.New("alias cannot reference itself")
+		}
+		if !seen[m] {
+			seen[m] = true
+			clean = append(clean, m)
+		}
+	}
+	if len(clean) == 0 {
+		return nil, errors.New("alias must include at least one member")
+	}
+	return clean, nil
+}
+
+func validateIAMName(iam string) error {
+	if iam == "" {
+		return errors.New("iam is required")
+	}
+	if len(iam) > maxIAMNameLen {
+		return errors.New("iam exceeds maximum length")
+	}
+	if strings.ContainsAny(iam, " \t\r\n/?#") {
+		return errors.New("iam contains invalid URL characters")
+	}
+	return nil
+}
+
+func buildDDNSRecordFromRequest(req *ddnsRequest, defaultEnabled bool) (storage.DDNSRecord, error) {
+	iam := strings.TrimSpace(req.IAM)
+	if err := validateIAMName(iam); err != nil {
+		return storage.DDNSRecord{}, err
+	}
+
+	provider := strings.ToLower(strings.TrimSpace(req.Provider))
+	if provider == "" {
+		provider = "route53"
+	}
+	if provider != "route53" {
+		return storage.DDNSRecord{}, fmt.Errorf("unsupported ddns provider %q", provider)
+	}
+
+	domain := strings.TrimSpace(req.Domain)
+	if domain == "" {
+		return storage.DDNSRecord{}, errors.New("domain is required")
+	}
+
+	ipVersion := strings.ToLower(strings.TrimSpace(coalesceStr(req.IPVersion, req.IPVersionSnake)))
+	if ipVersion != "" && ipVersion != "ipv4" && ipVersion != "ipv6" {
+		return storage.DDNSRecord{}, errors.New("ipVersion must be \"\", \"ipv4\", or \"ipv6\"")
+	}
+
+	zoneID := strings.TrimSpace(coalesceStr(req.ZoneID, req.ZoneIDSnake))
+	if zoneID == "" {
+		return storage.DDNSRecord{}, errors.New("zoneId is required")
+	}
+	if req.TTL < 0 {
+		return storage.DDNSRecord{}, errors.New("ttl must be >= 0")
+	}
+	ttl := req.TTL
+	if ttl == 0 {
+		ttl = 300
+	}
+
+	enabled := defaultEnabled
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+
+	return storage.DDNSRecord{
+		IAM:       iam,
+		Provider:  provider,
+		Domain:    domain,
+		IPVersion: ipVersion,
+		ZoneID:    zoneID,
+		AccessKey: strings.TrimSpace(coalesceStr(req.AccessKey, req.AccessKeySnake)),
+		SecretKey: coalesceStr(req.SecretKey, req.SecretKeySnake),
+		TTL:       ttl,
+		Enabled:   enabled,
+	}, nil
+}
+
+func buildWebhookRecordFromRequest(
+	req *webhookRequest,
+	defaultEnabled bool,
+	existingHeaders map[string]string,
+) (storage.WebhookRecord, error) {
+	iam := strings.TrimSpace(req.IAM)
+	if err := validateIAMName(iam); err != nil {
+		return storage.WebhookRecord{}, err
+	}
+
+	cleanURL, err := validateWebhookURL(req.URL)
+	if err != nil {
+		return storage.WebhookRecord{}, err
+	}
+
+	method, err := normalizeWebhookMethod(req.Method)
+	if err != nil {
+		return storage.WebhookRecord{}, err
+	}
+
+	headers, err := normalizeWebhookHeaders(req.Headers, existingHeaders)
+	if err != nil {
+		return storage.WebhookRecord{}, err
+	}
+
+	enabled := defaultEnabled
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+
+	return storage.WebhookRecord{
+		IAM:     iam,
+		URL:     cleanURL,
+		Method:  method,
+		Headers: headers,
+		Enabled: enabled,
+	}, nil
+}
+
+func validateWebhookURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("url is required")
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return "", errors.New("url must be a valid http or https URL")
+	}
+	return trimmed, nil
+}
+
+func normalizeWebhookMethod(raw string) (string, error) {
+	method := strings.ToUpper(strings.TrimSpace(raw))
+	if method == "" {
+		return http.MethodPost, nil
+	}
+	switch method {
+	case http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodHead:
+		return method, nil
+	default:
+		return "", fmt.Errorf("unsupported webhook method %q", method)
+	}
+}
+
+func normalizeWebhookHeaders(incoming, existing map[string]string) (map[string]string, error) {
+	if incoming == nil {
+		if existing == nil {
+			return map[string]string{}, nil
+		}
+		preserved := make(map[string]string, len(existing))
+		for k := range existing {
+			preserved[k] = storage.SecretMask
+		}
+		return preserved, nil
+	}
+
+	clean := make(map[string]string, len(incoming))
+	for k, v := range incoming {
+		trimmedKey := strings.TrimSpace(k)
+		if trimmedKey == "" {
+			return nil, errors.New("webhook header name must not be empty")
+		}
+		clean[trimmedKey] = v
+	}
+	return clean, nil
+}
+
+func buildTouchRecordFromRequest(req *touchRequest, defaultEnabled bool) (storage.TouchRecordRow, error) {
+	iam := strings.TrimSpace(req.IAM)
+	if err := validateIAMName(iam); err != nil {
+		return storage.TouchRecordRow{}, err
+	}
+	path := strings.TrimSpace(req.Path)
+	if path == "" {
+		return storage.TouchRecordRow{}, errors.New("path is required")
+	}
+
+	enabled := defaultEnabled
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+	return storage.TouchRecordRow{
+		IAM:     iam,
+		Path:    path,
+		Enabled: enabled,
+	}, nil
+}
+
+func (s *Server) validateAndNormalizeBackup(
+	ctx context.Context,
+	payload storage.BackupPayload,
+	mode string,
+) (storage.BackupPayload, error) {
+	out := storage.BackupPayload{
+		Who:      make([]storage.BackupWhoEntry, 0, len(payload.Who)),
+		DDNS:     make([]storage.BackupDDNSEntry, 0, len(payload.DDNS)),
+		Webhooks: make([]storage.BackupWebhookEntry, 0, len(payload.Webhooks)),
+		Touch:    make([]storage.BackupTouchEntry, 0, len(payload.Touch)),
+	}
+
+	aliasMap, err := s.loadMergeAliasMap(ctx, mode)
+	if err != nil {
+		return out, err
+	}
+
+	for _, e := range payload.Who {
+		norm, keep, normErr := normalizeBackupWhoEntry(e, aliasMap)
+		if normErr != nil {
+			return out, normErr
+		}
+		if keep {
+			out.Who = append(out.Who, norm)
+		}
+	}
+	if nestErr := verifyNoNestedBackupAliases(aliasMap); nestErr != nil {
+		return out, nestErr
+	}
+
+	if intErr := normalizeBackupIntegrations(&payload, &out); intErr != nil {
+		return out, intErr
+	}
+	return out, nil
+}
+
+func (s *Server) loadMergeAliasMap(ctx context.Context, mode string) (map[string][]string, error) {
+	aliasMap := make(map[string][]string)
+	if mode != "merge" {
+		return aliasMap, nil
+	}
+	existing, err := s.db.ListWhoRecords(ctx)
+	if err != nil {
+		return nil, errors.New("failed to inspect existing records")
+	}
+	for i := range existing {
+		if existing[i].IsAlias {
+			aliasMap[existing[i].IAM] = existing[i].Alias
+		}
+	}
+	return aliasMap, nil
+}
+
+func normalizeBackupIntegrations(src, dst *storage.BackupPayload) error {
+	for i := range src.DDNS {
+		norm, keep, err := normalizeBackupDDNSEntry(&src.DDNS[i])
+		if err != nil {
+			return err
+		}
+		if keep {
+			dst.DDNS = append(dst.DDNS, norm)
+		}
+	}
+	for i := range src.Webhooks {
+		norm, keep, err := normalizeBackupWebhookEntry(&src.Webhooks[i])
+		if err != nil {
+			return err
+		}
+		if keep {
+			dst.Webhooks = append(dst.Webhooks, norm)
+		}
+	}
+	for _, e := range src.Touch {
+		e.IAM = strings.TrimSpace(e.IAM)
+		e.Path = strings.TrimSpace(e.Path)
+		if e.IAM == "" || e.Path == "" {
+			continue
+		}
+		if err := validateIAMName(e.IAM); err != nil {
+			return err
+		}
+		dst.Touch = append(dst.Touch, e)
+	}
+	return nil
+}
+
+func normalizeBackupWhoEntry(
+	entry storage.BackupWhoEntry,
+	aliasMap map[string][]string,
+) (storage.BackupWhoEntry, bool, error) {
+	entry.IAM = strings.TrimSpace(entry.IAM)
+	if entry.IAM == "" {
+		return entry, false, nil
+	}
+	if err := validateIAMName(entry.IAM); err != nil {
+		return entry, false, err
+	}
+
+	if len(entry.Alias) > 0 {
+		if strings.TrimSpace(entry.IP) != "" {
+			return entry, false, fmt.Errorf("alias %q cannot specify ip", entry.IAM)
+		}
+		members, err := sanitizeAliasMembers(entry.IAM, entry.Alias)
+		if err != nil {
+			return entry, false, err
+		}
+		entry.Alias = members
+		aliasMap[entry.IAM] = members
+		return entry, true, nil
+	}
+
+	delete(aliasMap, entry.IAM)
+	rawIP := strings.TrimSpace(entry.IP)
+	if rawIP != "" {
+		parsed := net.ParseIP(rawIP)
+		if parsed == nil {
+			return entry, false, fmt.Errorf("invalid ip %q for %q", rawIP, entry.IAM)
+		}
+		entry.IP = parsed.String()
+	}
+	return entry, true, nil
+}
+
+func verifyNoNestedBackupAliases(aliasMap map[string][]string) error {
+	for aliasName, members := range aliasMap {
+		for _, member := range members {
+			if _, isAlias := aliasMap[member]; isAlias {
+				return fmt.Errorf("alias %q cannot reference alias %q", aliasName, member)
+			}
+		}
+	}
+	return nil
+}
+
+func normalizeBackupDDNSEntry(entry *storage.BackupDDNSEntry) (storage.BackupDDNSEntry, bool, error) {
+	out := *entry
+	out.IAM = strings.TrimSpace(out.IAM)
+	out.Domain = strings.TrimSpace(out.Domain)
+	if out.IAM == "" || out.Domain == "" {
+		return out, false, nil
+	}
+	if err := validateIAMName(out.IAM); err != nil {
+		return out, false, err
+	}
+	out.Provider = strings.ToLower(strings.TrimSpace(out.Provider))
+	if out.Provider != "" && out.Provider != "route53" {
+		return out, false, fmt.Errorf("unsupported ddns provider %q", out.Provider)
+	}
+	out.IPVersion = strings.ToLower(strings.TrimSpace(out.IPVersion))
+	if out.IPVersion != "" && out.IPVersion != "ipv4" && out.IPVersion != "ipv6" {
+		return out, false, fmt.Errorf("invalid ddns ip_version %q", out.IPVersion)
+	}
+	if out.TTL < 0 {
+		return out, false, errors.New("ddns ttl must be >= 0")
+	}
+	return out, true, nil
+}
+
+func normalizeBackupWebhookEntry(entry *storage.BackupWebhookEntry) (storage.BackupWebhookEntry, bool, error) {
+	out := *entry
+	out.IAM = strings.TrimSpace(out.IAM)
+	out.URL = strings.TrimSpace(out.URL)
+	if out.IAM == "" || out.URL == "" {
+		return out, false, nil
+	}
+	if err := validateIAMName(out.IAM); err != nil {
+		return out, false, err
+	}
+	cleanURL, err := validateWebhookURL(out.URL)
+	if err != nil {
+		return out, false, err
+	}
+	method, err := normalizeWebhookMethod(out.Method)
+	if err != nil {
+		return out, false, err
+	}
+	out.URL = cleanURL
+	out.Method = method
+	return out, true, nil
+}
+
+func (s *Server) resolveTestIP(iam, overrideIP string) (string, error) {
+	if raw := strings.TrimSpace(overrideIP); raw != "" {
+		parsed := net.ParseIP(raw)
+		if parsed == nil {
+			return "", errors.New("override ip must be a valid IPv4 or IPv6 address")
+		}
+		return parsed.String(), nil
+	}
+	if s.store == nil {
+		return "", errors.New("store is not initialized")
+	}
+	ip, ok := s.store.Get(iam)
+	if !ok || ip == "" {
+		return "", fmt.Errorf("no current IP registered for %q", iam)
+	}
+	return ip, nil
+}
+
+func (s *Server) recordAdminIPChange(
+	ctx context.Context,
+	iam, oldIP, newIP, source, clientIP string,
+	ts int64,
+) int64 {
+	if s.db == nil {
+		return 0
+	}
+	histID, err := s.db.RecordIPChange(ctx, storage.IPHistoryEntry{
+		IAM:       iam,
+		OldIP:     oldIP,
+		NewIP:     newIP,
+		Source:    source,
+		ClientIP:  clientIP,
+		CreatedAt: ts,
+	})
+	if err != nil {
+		log.Printf("API: failed to record IP history for %s: %v", iam, err)
+	}
+	return histID
+}
+
+func (s *Server) rewriteMergedTouchAsync(a, b []TouchEntry) {
+	seen := make(map[int64]bool, len(a)+len(b))
+	for _, list := range [][]TouchEntry{a, b} {
+		for _, entry := range list {
+			if entry.Disabled || entry.IAM == "" || entry.Path == "" {
+				continue
+			}
+			if entry.ID != 0 && seen[entry.ID] {
+				continue
+			}
+			if entry.ID != 0 {
+				seen[entry.ID] = true
+			}
+			go func(e TouchEntry) {
+				_ = s.WriteTouchSingle(e, 0)
+			}(entry)
+		}
+	}
+}
+
+func (s *Server) recordAdminAudit(r *http.Request, category, action, target, summary string) {
+	if s.db == nil {
+		return
+	}
+	actor, _ := auth.ActorFromContext(r.Context())
+	if err := s.db.InsertAuditLog(r.Context(), storage.AuditLogEntry{
+		ActorSub:   actor.Sub,
+		ActorEmail: actor.Email,
+		Category:   category,
+		Action:     action,
+		Target:     target,
+		Summary:    summary,
+		IP:         getClientIP(r),
+		UserAgent:  r.UserAgent(),
+	}); err != nil {
+		log.Printf("API: failed to write audit log (%s): %v", action, err)
+	}
+}
+
+func summarizeRecordMutation(verb, iam string, isAlias bool, members []string, ip string) string {
+	if isAlias {
+		return fmt.Sprintf("%s alias %q -> [%s]", verb, iam, strings.Join(members, ", "))
+	}
+	if ip != "" {
+		return fmt.Sprintf("%s record %q (%s)", verb, iam, ip)
+	}
+	return fmt.Sprintf("%s record %q", verb, iam)
+}
+
+func toDeliveryDTO(d *storage.DeliveryLogEntry) DeliveryDTO {
+	return DeliveryDTO{
+		ID:         d.ID,
+		HistoryID:  d.HistoryID,
+		IAM:        d.IAM,
+		Kind:       d.Kind,
+		TargetID:   d.TargetID,
+		Target:     d.Target,
+		Status:     d.Status,
+		HTTPStatus: d.HTTPStatus,
+		DurationMs: d.DurationMs,
+		Error:      d.Error,
+		CreatedAt:  d.CreatedAt,
+	}
+}
+
+func toDeliveryDTOs(items []storage.DeliveryLogEntry) []DeliveryDTO {
+	out := make([]DeliveryDTO, 0, len(items))
+	for i := range items {
+		out = append(out, toDeliveryDTO(&items[i]))
+	}
+	return out
+}
+
+func toIPChangeDTOs(items []storage.IPHistoryWithDeliveries) []IPChangeDTO {
+	out := make([]IPChangeDTO, 0, len(items))
+	for i := range items {
+		it := &items[i]
+		out = append(out, IPChangeDTO{
+			ID:         it.ID,
+			IAM:        it.IAM,
+			OldIP:      it.OldIP,
+			NewIP:      it.NewIP,
+			Source:     it.Source,
+			ClientIP:   it.ClientIP,
+			CreatedAt:  it.CreatedAt,
+			Deliveries: toDeliveryDTOs(it.Deliveries),
+		})
+	}
+	return out
+}
+
+func toHistogramDTOs(buckets []storage.HistogramBucket) []HistogramBucketDTO {
+	out := make([]HistogramBucketDTO, 0, len(buckets))
+	for i := range buckets {
+		b := &buckets[i]
+		out = append(out, HistogramBucketDTO{
+			BucketStartMs: b.BucketStartMs,
+			IAM:           b.IAM,
+			Whois:         b.Whois,
+			Whoami:        b.Whoami,
+		})
+	}
+	return out
+}
+
+func toDDNSDTO(row *storage.DDNSRecord, latest map[string]storage.DeliveryLogEntry) DDNSDTO {
+	secret := ""
+	if row.SecretKey != "" {
+		secret = storage.SecretMask
+	}
+	dto := DDNSDTO{
+		ID:        row.ID,
+		IAM:       row.IAM,
+		Provider:  row.Provider,
+		Domain:    row.Domain,
+		IPVersion: row.IPVersion,
+		ZoneID:    row.ZoneID,
+		AccessKey: row.AccessKey,
+		SecretKey: secret,
+		TTL:       row.TTL,
+		Enabled:   row.Enabled,
+		CreatedAt: row.CreatedAt,
+		UpdatedAt: row.UpdatedAt,
+	}
+	if latest != nil {
+		if d, ok := latest["ddns:"+strconv.FormatInt(row.ID, 10)]; ok {
+			mapped := toDeliveryDTO(&d)
+			dto.LastDelivery = &mapped
+		}
+	}
+	return dto
+}
+
+func toWebhookDTO(row *storage.WebhookRecord, latest map[string]storage.DeliveryLogEntry) WebhookDTO {
+	maskedHeaders := make(map[string]string, len(row.Headers))
+	for k := range row.Headers {
+		maskedHeaders[k] = storage.SecretMask
+	}
+	dto := WebhookDTO{
+		ID:        row.ID,
+		IAM:       row.IAM,
+		URL:       row.URL,
+		Method:    row.Method,
+		Headers:   maskedHeaders,
+		Enabled:   row.Enabled,
+		CreatedAt: row.CreatedAt,
+		UpdatedAt: row.UpdatedAt,
+	}
+	if latest != nil {
+		if d, ok := latest["webhook:"+strconv.FormatInt(row.ID, 10)]; ok {
+			mapped := toDeliveryDTO(&d)
+			dto.LastDelivery = &mapped
+		}
+	}
+	return dto
+}
+
+func (s *Server) toTouchDTO(row *storage.TouchRecordRow, latest map[string]storage.DeliveryLogEntry) TouchDTO {
+	dto := TouchDTO{
+		ID:        row.ID,
+		IAM:       row.IAM,
+		Path:      row.Path,
+		Enabled:   row.Enabled,
+		Preview:   s.buildTouchRecord(row.IAM),
+		CreatedAt: row.CreatedAt,
+		UpdatedAt: row.UpdatedAt,
+	}
+	if latest != nil {
+		if d, ok := latest["touch:"+strconv.FormatInt(row.ID, 10)]; ok {
+			mapped := toDeliveryDTO(&d)
+			dto.LastDelivery = &mapped
+		}
+	}
+	return dto
+}
+
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
+	if r.Body == nil {
+		return errors.New("request body is required")
+	}
+	reader := http.MaxBytesReader(w, r.Body, maxAdminBodyBytes)
+	dec := json.NewDecoder(reader)
+	if err := dec.Decode(dst); err != nil {
+		return errors.New("invalid JSON request body")
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected trailing data in JSON request body")
+	}
+	return nil
+}
+
+func decodeOptionalJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
+	if r.Body == nil {
+		return nil
+	}
+	reader := http.MaxBytesReader(w, r.Body, maxAdminBodyBytes)
+	dec := json.NewDecoder(reader)
+	if err := dec.Decode(dst); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return errors.New("invalid JSON request body")
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected trailing data in JSON request body")
+	}
+	return nil
+}
+
+func parsePathID(r *http.Request, param string) (int64, error) {
+	raw := strings.TrimSpace(r.PathValue(param))
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || id <= 0 {
+		return 0, fmt.Errorf("invalid %s", param)
+	}
+	return id, nil
+}
+
+func parsePageParams(r *http.Request) (limit int, cursor int64) {
+	q := r.URL.Query()
+	limit, _ = strconv.Atoi(q.Get("limit"))
+	cursor, _ = strconv.ParseInt(q.Get("cursor"), 10, 64)
+	return limit, cursor
+}
+
+func parseBoolParam(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
+func coalesceStr(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}
+
+func coalesceIntPtr(a, b *int, fallback int) int {
+	if a != nil {
+		return *a
+	}
+	if b != nil {
+		return *b
+	}
+	return fallback
+}
+
+func writeAPIJSON(w http.ResponseWriter, status int, payload any) {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		log.Printf("API: failed to marshal JSON response: %v", err)
+		http.Error(w, `{"error":"internal server error"}`, http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write(append(data, '\n'))
+}
+
+func writeAPIError(w http.ResponseWriter, status int, message string) {
+	writeAPIJSON(w, status, map[string]string{"error": message})
+}

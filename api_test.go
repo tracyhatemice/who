@@ -1,0 +1,1130 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/tracyhatemice/who/internal/auth"
+	"github.com/tracyhatemice/who/internal/storage"
+)
+
+const (
+	testAdminSub   = "sub-owner-1"
+	testAdminEmail = "owner@example.org"
+	testAdminName  = "Site Owner"
+	testSessionRaw = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+)
+
+type apiTestHarness struct {
+	t          *testing.T
+	db         *storage.DB
+	srv        *Server
+	logger     *AccessLogger
+	mux        *http.ServeMux
+	sessCookie *http.Cookie
+	sessHash   string
+}
+
+func newAPITestHarness(t *testing.T, basePath, ddnsEndpoint string) *apiTestHarness {
+	t.Helper()
+	ctx := context.Background()
+	db, _ := openAccessLogTestDB(t)
+	logger := NewAccessLogger(db)
+	t.Cleanup(func() {
+		_ = logger.Close(ctx)
+	})
+
+	mgr, err := auth.NewManager(auth.Config{
+		Issuer:        "https://idp.example.org",
+		ClientID:      "who-admin",
+		BasePath:      basePath,
+		AllowedEmails: []string{testAdminEmail},
+	}, db, getClientIP)
+	if err != nil {
+		t.Fatalf("auth.NewManager: %v", err)
+	}
+
+	sessHash := sha256Hex(testSessionRaw)
+	now := time.Now().Unix()
+	if sessErr := db.CreateSession(ctx, storage.Session{
+		TokenHash:  sessHash,
+		Sub:        testAdminSub,
+		Email:      testAdminEmail,
+		Name:       testAdminName,
+		IP:         "198.51.100.42",
+		UserAgent:  "who-api-test/1.0",
+		CreatedAt:  now - 120,
+		LastSeenAt: now - 10,
+		ExpiresAt:  now + 86400,
+	}); sessErr != nil {
+		t.Fatalf("CreateSession: %v", sessErr)
+	}
+
+	srv := &Server{
+		db:           db,
+		store:        NewStore(),
+		accessLog:    logger,
+		auth:         mgr,
+		ddnsEndpoint: ddnsEndpoint,
+	}
+	if reloadErr := srv.ReloadFromDB(ctx); reloadErr != nil {
+		t.Fatalf("ReloadFromDB: %v", reloadErr)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /whoami", srv.WrapPublic("whoami", srv.whoamiHandler))
+	mux.HandleFunc("GET /whoami/headers", srv.WrapPublic("whoami_headers", srv.whoamiHeadersHandler))
+	mux.HandleFunc("GET /iam/{name}", srv.WrapPublic("iam", srv.iamHandler))
+	mux.HandleFunc("GET /iam/{name}/{ip}", srv.WrapPublic("iam", srv.iamHandler))
+	mux.HandleFunc("GET /whois/{name}", srv.WrapPublic("whois", srv.whoisHandler))
+
+	apiPrefix := "/api/v1/"
+	if basePath != "" && basePath != "/" {
+		apiPrefix = strings.TrimRight(basePath, "/") + "/api/v1/"
+	}
+	mux.Handle(apiPrefix, srv.AdminAPIHandler(basePath))
+
+	return &apiTestHarness{
+		t:      t,
+		db:     db,
+		srv:    srv,
+		logger: logger,
+		mux:    mux,
+		sessCookie: &http.Cookie{
+			Name:  "who_session",
+			Value: testSessionRaw,
+		},
+		sessHash: sessHash,
+	}
+}
+
+func (h *apiTestHarness) doJSON(method, target string, body any) *httptest.ResponseRecorder {
+	h.t.Helper()
+	var reader io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			h.t.Fatalf("marshal request body: %v", err)
+		}
+		reader = bytes.NewReader(raw)
+	}
+
+	req := httptest.NewRequest(method, target, reader)
+	req.AddCookie(h.sessCookie)
+	req.Header.Set("X-Forwarded-For", "198.51.100.42")
+	req.Header.Set("User-Agent", "who-api-test/1.0")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if method != http.MethodGet && method != http.MethodHead {
+		req.Header.Set(auth.CSRFHeader, "1")
+	}
+
+	rec := httptest.NewRecorder()
+	h.mux.ServeHTTP(rec, req)
+	return rec
+}
+
+func assertAPIStatus(t *testing.T, rec *httptest.ResponseRecorder, want int, label string) {
+	t.Helper()
+	if rec.Code != want {
+		t.Fatalf("%s: status = %d, want %d (body: %s)", label, rec.Code, want, rec.Body.String())
+	}
+}
+
+func decodeAPIJSON(t *testing.T, rec *httptest.ResponseRecorder, dst any, label string) {
+	t.Helper()
+	if err := json.Unmarshal(rec.Body.Bytes(), dst); err != nil {
+		t.Fatalf("%s: decode JSON: %v (body: %s)", label, err, rec.Body.String())
+	}
+}
+
+func verifyRoute53SigV4(r *http.Request, payload []byte, wantAccessKey, wantSecretKey string) bool {
+	amzDate := r.Header.Get("X-Amz-Date")
+	if len(amzDate) < 8 {
+		return false
+	}
+	dateStamp := amzDate[:8]
+	sumPayload := sha256.Sum256(payload)
+	payloadHash := hex.EncodeToString(sumPayload[:])
+
+	canonicalHeaders := fmt.Sprintf("content-type:%s\nhost:%s\nx-amz-date:%s\n",
+		r.Header.Get("Content-Type"), r.Host, amzDate)
+	const signedHeaders = "content-type;host;x-amz-date"
+	canonicalReq := fmt.Sprintf("%s\n%s\n\n%s\n%s\n%s",
+		r.Method, r.URL.Path, canonicalHeaders, signedHeaders, payloadHash)
+	sumCanon := sha256.Sum256([]byte(canonicalReq))
+
+	scope := dateStamp + "/us-east-1/route53/aws4_request"
+	stringToSign := "AWS4-HMAC-SHA256\n" + amzDate + "\n" + scope + "\n" + hex.EncodeToString(sumCanon[:])
+
+	hmacBytes := func(key, data []byte) []byte {
+		mac := hmac.New(sha256.New, key)
+		mac.Write(data)
+		return mac.Sum(nil)
+	}
+	kDate := hmacBytes([]byte("AWS4"+wantSecretKey), []byte(dateStamp))
+	kRegion := hmacBytes(kDate, []byte("us-east-1"))
+	kService := hmacBytes(kRegion, []byte("route53"))
+	kSigning := hmacBytes(kService, []byte("aws4_request"))
+	sig := hex.EncodeToString(hmacBytes(kSigning, []byte(stringToSign)))
+
+	wantAuth := fmt.Sprintf("AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s",
+		wantAccessKey, scope, signedHeaders, sig)
+	return r.Header.Get("Authorization") == wantAuth
+}
+
+type recordItemResp struct {
+	IAM          string   `json:"iam"`
+	IP           string   `json:"ip"`
+	IPs          []string `json:"ips"`
+	IsAlias      bool     `json:"isAlias"`
+	Alias        []string `json:"alias"`
+	Ephemeral    bool     `json:"ephemeral"`
+	HasToken     bool     `json:"hasToken"`
+	LastUpdate   int64    `json:"lastUpdate"`
+	DDNSCount    int      `json:"ddnsCount"`
+	WebhookCount int      `json:"webhookCount"`
+	TouchCount   int      `json:"touchCount"`
+}
+
+type recordListResp struct {
+	Items []recordItemResp `json:"items"`
+}
+
+func findRecordByIAM(items []recordItemResp, iam string) (recordItemResp, bool) {
+	for _, it := range items {
+		if it.IAM == iam {
+			return it, true
+		}
+	}
+	return recordItemResp{}, false
+}
+
+func TestRecordsCRUDPersistTokenRotateAndSync(t *testing.T) {
+	r53Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprintln(w, `<ChangeResourceRecordSetsResponse/>`)
+	}))
+	defer r53Srv.Close()
+
+	whSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer whSrv.Close()
+
+	h := newAPITestHarness(t, "", r53Srv.URL)
+
+	// Validation errors on POST /records.
+	assertAPIStatus(t, h.doJSON(http.MethodPost, "/api/v1/records", map[string]any{"iam": ""}), http.StatusBadRequest, "empty iam")
+	assertAPIStatus(t, h.doJSON(http.MethodPost, "/api/v1/records", map[string]any{"iam": "alice", "ip": "not-an-ip"}), http.StatusBadRequest, "invalid ip")
+	assertAPIStatus(t, h.doJSON(http.MethodPost, "/api/v1/records", map[string]any{"iam": "selfalias", "alias": []string{"selfalias"}}), http.StatusBadRequest, "self alias")
+
+	// Create plain record alice + alias cluster referencing alice + ephemeral ephem1.
+	createAlice := h.doJSON(http.MethodPost, "/api/v1/records", map[string]any{
+		"iam": "alice",
+		"ip":  "203.0.113.10",
+	})
+	assertAPIStatus(t, createAlice, http.StatusCreated, "create alice")
+	assertAPIStatus(t, h.doJSON(http.MethodPost, "/api/v1/records", map[string]any{"iam": "alice"}), http.StatusConflict, "duplicate alice")
+
+	createCluster := h.doJSON(http.MethodPost, "/api/v1/records", map[string]any{
+		"iam":   "cluster",
+		"alias": []string{"alice", "ephem1"},
+	})
+	assertAPIStatus(t, createCluster, http.StatusCreated, "create cluster alias")
+
+	// Alias referencing another alias or converting referenced member to alias must fail with 400.
+	assertAPIStatus(t, h.doJSON(http.MethodPost, "/api/v1/records", map[string]any{
+		"iam":   "nested",
+		"alias": []string{"cluster"},
+	}), http.StatusBadRequest, "alias referencing alias")
+	assertAPIStatus(t, h.doJSON(http.MethodPut, "/api/v1/records/alice", map[string]any{
+		"alias": []string{"ephem1"},
+	}), http.StatusBadRequest, "member referenced by alias cannot become alias")
+
+	// Register an ephemeral record via public /iam/ephem1/198.51.100.88.
+	ephemRec := httptest.NewRecorder()
+	h.mux.ServeHTTP(ephemRec, httptest.NewRequest(http.MethodGet, "/iam/ephem1/198.51.100.88", nil))
+	assertAPIStatus(t, ephemRec, http.StatusOK, "public /iam/ephem1")
+
+	verifyMergedAndPromoteEphemeral(t, h)
+	verifyPutStoreSyncAndDelete(t, h)
+	verifyTokenRotateAndClear(t, h)
+	verifyManualSyncAndHistory(t, h, whSrv.URL)
+}
+
+func verifyMergedAndPromoteEphemeral(t *testing.T, h *apiTestHarness) {
+	t.Helper()
+
+	listRec := h.doJSON(http.MethodGet, "/api/v1/records", nil)
+	assertAPIStatus(t, listRec, http.StatusOK, "GET /records")
+	var list recordListResp
+	decodeAPIJSON(t, listRec, &list, "decode records")
+
+	ephem, ok := findRecordByIAM(list.Items, "ephem1")
+	if !ok || !ephem.Ephemeral || ephem.IP != "198.51.100.88" {
+		t.Fatalf("expected ephemeral ephem1 in GET /records, got %+v (ok=%v)", ephem, ok)
+	}
+	cluster, ok := findRecordByIAM(list.Items, "cluster")
+	if !ok || !cluster.IsAlias || len(cluster.IPs) != 2 || cluster.IPs[0] != "203.0.113.10" || cluster.IPs[1] != "198.51.100.88" {
+		t.Fatalf("expected resolved alias IPs on cluster, got %+v", cluster)
+	}
+
+	// Promote ephem1 via POST /records/ephem1/persist.
+	persistRec := h.doJSON(http.MethodPost, "/api/v1/records/ephem1/persist", nil)
+	assertAPIStatus(t, persistRec, http.StatusOK, "persist ephem1")
+	var persisted recordItemResp
+	decodeAPIJSON(t, persistRec, &persisted, "decode persisted ephem1")
+	if persisted.Ephemeral || persisted.IP != "198.51.100.88" {
+		t.Fatalf("expected ephem1 promoted to persisted record, got %+v", persisted)
+	}
+	if _, err := h.db.GetWhoRecord(context.Background(), "ephem1"); err != nil {
+		t.Fatalf("expected ephem1 in who_entries after persist: %v", err)
+	}
+}
+
+func verifyPutStoreSyncAndDelete(t *testing.T, h *apiTestHarness) {
+	t.Helper()
+
+	// PUT /records/alice updates in-memory Store immediately (even though ReloadFromDB uses LoadIfAbsent).
+	putAlice := h.doJSON(http.MethodPut, "/api/v1/records/alice", map[string]any{
+		"ip": "203.0.113.11",
+	})
+	assertAPIStatus(t, putAlice, http.StatusOK, "PUT /records/alice")
+	if gotIP, ok := h.srv.store.Get("alice"); !ok || gotIP != "203.0.113.11" {
+		t.Fatalf("Store.Get(alice) after PUT = (%q, %v), want (203.0.113.11, true)", gotIP, ok)
+	}
+
+	// Create temporary record tempdel, verify PUT ip="" clears Store, and DELETE removes from DB + Store.
+	assertAPIStatus(t, h.doJSON(http.MethodPost, "/api/v1/records", map[string]any{
+		"iam": "tempdel",
+		"ip":  "192.0.2.50",
+	}), http.StatusCreated, "create tempdel")
+	assertAPIStatus(t, h.doJSON(http.MethodPut, "/api/v1/records/tempdel", map[string]any{
+		"ip": "",
+	}), http.StatusOK, "clear tempdel ip")
+	if _, ok := h.srv.store.Get("tempdel"); ok {
+		t.Fatal("expected tempdel removed from Store when PUT sets ip=\"\"")
+	}
+
+	assertAPIStatus(t, h.doJSON(http.MethodPut, "/api/v1/records/tempdel", map[string]any{
+		"ip": "192.0.2.51",
+	}), http.StatusOK, "re-set tempdel ip")
+	assertAPIStatus(t, h.doJSON(http.MethodDelete, "/api/v1/records/tempdel", nil), http.StatusOK, "delete tempdel")
+	if _, ok := h.srv.store.Get("tempdel"); ok {
+		t.Fatal("expected tempdel removed from Store after DELETE /records/tempdel")
+	}
+}
+
+func verifyTokenRotateAndClear(t *testing.T, h *apiTestHarness) {
+	t.Helper()
+
+	rotRec := h.doJSON(http.MethodPost, "/api/v1/records/alice/token", nil)
+	assertAPIStatus(t, rotRec, http.StatusOK, "rotate alice token")
+	var tokResp struct {
+		Token    string `json:"token"`
+		HasToken bool   `json:"hasToken"`
+	}
+	decodeAPIJSON(t, rotRec, &tokResp, "decode token rotate")
+	if tokResp.Token == "" || !tokResp.HasToken {
+		t.Fatalf("expected non-empty one-time token and hasToken=true, got %+v", tokResp)
+	}
+
+	// Subsequent GET /records returns hasToken=true and never leaks raw token.
+	listRec := h.doJSON(http.MethodGet, "/api/v1/records", nil)
+	assertAPIStatus(t, listRec, http.StatusOK, "GET /records after token rotate")
+	if strings.Contains(listRec.Body.String(), tokResp.Token) {
+		t.Fatalf("GET /records leaked raw token %q", tokResp.Token)
+	}
+	var list recordListResp
+	decodeAPIJSON(t, listRec, &list, "decode records after token")
+	alice, ok := findRecordByIAM(list.Items, "alice")
+	if !ok || !alice.HasToken {
+		t.Fatalf("expected alice.HasToken == true, got %+v", alice)
+	}
+
+	// Public /iam/alice rejects unauthenticated updates and accepts rotated token.
+	unauthIam := httptest.NewRecorder()
+	h.mux.ServeHTTP(unauthIam, httptest.NewRequest(http.MethodGet, "/iam/alice/203.0.113.12", nil))
+	assertAPIStatus(t, unauthIam, http.StatusUnauthorized, "/iam/alice without token")
+
+	authReq := httptest.NewRequest(http.MethodGet, "/iam/alice/203.0.113.12", nil)
+	authReq.Header.Set("X-Who-Token", tokResp.Token)
+	authIam := httptest.NewRecorder()
+	h.mux.ServeHTTP(authIam, authReq)
+	assertAPIStatus(t, authIam, http.StatusOK, "/iam/alice with rotated token")
+
+	// Clear token via {"clear": true}, re-rotate, and clear via DELETE /records/alice/token.
+	clearRec := h.doJSON(http.MethodPost, "/api/v1/records/alice/token", map[string]any{"clear": true})
+	assertAPIStatus(t, clearRec, http.StatusOK, "clear alice token via POST")
+	var clearBody map[string]any
+	decodeAPIJSON(t, clearRec, &clearBody, "decode clear token")
+	if clearBody["hasToken"] != false {
+		t.Fatalf("expected hasToken=false after clear, got %+v", clearBody)
+	}
+
+	assertAPIStatus(t, h.doJSON(http.MethodPost, "/api/v1/records/alice/token", nil), http.StatusOK, "re-rotate alice token")
+	assertAPIStatus(t, h.doJSON(http.MethodDelete, "/api/v1/records/alice/token", nil), http.StatusOK, "DELETE /records/alice/token")
+}
+
+func verifyManualSyncAndHistory(t *testing.T, h *apiTestHarness, whURL string) {
+	t.Helper()
+
+	touchPath := filepath.Join(t.TempDir(), "alice-sync.json")
+	assertAPIStatus(t, h.doJSON(http.MethodPost, "/api/v1/ddns", map[string]any{
+		"iam":        "alice",
+		"provider":   "route53",
+		"domain":     "alice.example.com",
+		"ip_version": "ipv4",
+		"zone_id":    "ZSYNC1",
+		"access_key": "AKIASYNCTEST",
+		"secret_key": "secretsync",
+		"ttl":        120,
+	}), http.StatusCreated, "create ddns for sync")
+	assertAPIStatus(t, h.doJSON(http.MethodPost, "/api/v1/webhooks", map[string]any{
+		"iam":    "alice",
+		"url":    whURL,
+		"method": "POST",
+	}), http.StatusCreated, "create webhook for sync")
+	assertAPIStatus(t, h.doJSON(http.MethodPost, "/api/v1/touch", map[string]any{
+		"iam":  "alice",
+		"path": touchPath,
+	}), http.StatusCreated, "create touch for sync")
+
+	syncRec := h.doJSON(http.MethodPost, "/api/v1/records/alice/sync", nil)
+	assertAPIStatus(t, syncRec, http.StatusOK, "POST /records/alice/sync")
+
+	type histItem struct {
+		ID         int64  `json:"id"`
+		IAM        string `json:"iam"`
+		OldIP      string `json:"oldIp"`
+		NewIP      string `json:"newIp"`
+		Source     string `json:"source"`
+		Deliveries []struct {
+			Kind   string `json:"kind"`
+			Status string `json:"status"`
+		} `json:"deliveries"`
+	}
+	type histPage struct {
+		Items      []histItem `json:"items"`
+		NextCursor int64      `json:"nextCursor"`
+	}
+
+	var aliceHist histPage
+	ok := waitFor(t, 3*time.Second, func() bool {
+		rec := h.doJSON(http.MethodGet, "/api/v1/records/alice/history", nil)
+		if rec.Code != http.StatusOK {
+			return false
+		}
+		decodeAPIJSON(t, rec, &aliceHist, "decode alice history")
+		return len(aliceHist.Items) >= 3 && len(aliceHist.Items[0].Deliveries) == 3
+	})
+	if !ok {
+		t.Fatalf("timed out waiting for alice sync deliveries, got %+v", aliceHist)
+	}
+	if aliceHist.Items[0].Source != "sync" {
+		t.Fatalf("expected newest history source=sync, got %+v", aliceHist.Items[0])
+	}
+
+	// Alias history aggregates member transitions (alice + ephem1).
+	clusterHistRec := h.doJSON(http.MethodGet, "/api/v1/records/cluster/history", nil)
+	assertAPIStatus(t, clusterHistRec, http.StatusOK, "GET /records/cluster/history")
+	var clusterHist histPage
+	decodeAPIJSON(t, clusterHistRec, &clusterHist, "decode cluster history")
+	seenMembers := map[string]bool{}
+	for _, item := range clusterHist.Items {
+		seenMembers[item.IAM] = true
+	}
+	if !seenMembers["alice"] || !seenMembers["ephem1"] {
+		t.Fatalf("expected alias history to include both alice and ephem1, got %+v", seenMembers)
+	}
+}
+
+func TestDDNSAndWebhooksMaskSecretsAndPreserveOnPut(t *testing.T) {
+	var r53Mu sync.Mutex
+	var lastR53Body string
+	r53Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if !verifyRoute53SigV4(r, body, "AKIATESTKEY", "topsecret") {
+			http.Error(w, "SignatureDoesNotMatch", http.StatusForbidden)
+			return
+		}
+		r53Mu.Lock()
+		lastR53Body = string(body)
+		r53Mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprintln(w, `<ChangeResourceRecordSetsResponse/>`)
+	}))
+	defer r53Srv.Close()
+
+	var whMu sync.Mutex
+	gotWHHeaders := map[string]string{}
+	whSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		whMu.Lock()
+		gotWHHeaders["Authorization"] = r.Header.Get("Authorization")
+		gotWHHeaders["X-Env"] = r.Header.Get("X-Env")
+		whMu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer whSrv.Close()
+
+	h := newAPITestHarness(t, "", r53Srv.URL)
+	assertAPIStatus(t, h.doJSON(http.MethodPost, "/api/v1/records", map[string]any{
+		"iam": "alice",
+		"ip":  "198.51.100.25",
+	}), http.StatusCreated, "seed alice")
+
+	verifyDDNSMaskAndSecretPreserve(t, h, &r53Mu, &lastR53Body)
+	verifyWebhookMaskAndHeaderPreserve(t, h, whSrv.URL, &whMu, gotWHHeaders)
+}
+
+func verifyDDNSMaskAndSecretPreserve(t *testing.T, h *apiTestHarness, r53Mu *sync.Mutex, lastR53Body *string) {
+	t.Helper()
+
+	assertAPIStatus(t, h.doJSON(http.MethodPost, "/api/v1/ddns", map[string]any{
+		"iam":      "alice",
+		"provider": "cloudflare",
+		"domain":   "alice.example.com",
+		"zone_id":  "Z123",
+	}), http.StatusBadRequest, "invalid ddns provider")
+
+	createRec := h.doJSON(http.MethodPost, "/api/v1/ddns", map[string]any{
+		"iam":        "alice",
+		"provider":   "route53",
+		"domain":     "alice.example.com",
+		"ip_version": "ipv4",
+		"zone_id":    "Z123456",
+		"access_key": "AKIATESTKEY",
+		"secret_key": "topsecret",
+		"ttl":        300,
+	})
+	assertAPIStatus(t, createRec, http.StatusCreated, "POST /ddns")
+	if strings.Contains(createRec.Body.String(), "topsecret") {
+		t.Fatalf("POST /ddns leaked secret_key: %s", createRec.Body.String())
+	}
+
+	type ddnsDTO struct {
+		ID           int64  `json:"id"`
+		SecretKey    string `json:"secretKey"`
+		TTL          int    `json:"ttl"`
+		LastDelivery *struct {
+			Status string `json:"status"`
+		} `json:"lastDelivery"`
+	}
+	var created ddnsDTO
+	decodeAPIJSON(t, createRec, &created, "decode created ddns")
+	if created.SecretKey != storage.SecretMask {
+		t.Fatalf("created ddns secretKey = %q, want %q", created.SecretKey, storage.SecretMask)
+	}
+
+	getRec := h.doJSON(http.MethodGet, "/api/v1/ddns", nil)
+	assertAPIStatus(t, getRec, http.StatusOK, "GET /ddns")
+	if strings.Contains(getRec.Body.String(), "topsecret") {
+		t.Fatalf("GET /ddns leaked secret_key: %s", getRec.Body.String())
+	}
+	var list struct {
+		Items []ddnsDTO `json:"items"`
+	}
+	decodeAPIJSON(t, getRec, &list, "decode GET /ddns")
+	if len(list.Items) != 1 || list.Items[0].SecretKey != storage.SecretMask {
+		t.Fatalf("unexpected GET /ddns items: %+v", list.Items)
+	}
+
+	putRec := h.doJSON(http.MethodPut, fmt.Sprintf("/api/v1/ddns/%d", created.ID), map[string]any{
+		"iam":        "alice",
+		"provider":   "route53",
+		"domain":     "alice.example.com",
+		"ip_version": "ipv4",
+		"zone_id":    "Z123456",
+		"access_key": "AKIATESTKEY",
+		"secret_key": storage.SecretMask,
+		"ttl":        60,
+		"enabled":    true,
+	})
+	assertAPIStatus(t, putRec, http.StatusOK, "PUT /ddns/{id}")
+
+	testRec := h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/ddns/%d/test", created.ID), nil)
+	assertAPIStatus(t, testRec, http.StatusOK, "POST /ddns/{id}/test")
+	var testRes map[string]any
+	decodeAPIJSON(t, testRec, &testRes, "decode ddns test")
+	if testRes["status"] != "ok" {
+		t.Fatalf("expected ddns test status=ok using preserved topsecret, got %+v", testRes)
+	}
+
+	r53Mu.Lock()
+	gotXML := *lastR53Body
+	r53Mu.Unlock()
+	if !strings.Contains(gotXML, "<TTL>60</TTL>") {
+		t.Fatalf("expected updated TTL=60 in Route53 XML, got %s", gotXML)
+	}
+
+	afterRec := h.doJSON(http.MethodGet, "/api/v1/ddns", nil)
+	var afterList struct {
+		Items []ddnsDTO `json:"items"`
+	}
+	decodeAPIJSON(t, afterRec, &afterList, "decode GET /ddns after test")
+	if afterList.Items[0].LastDelivery == nil || afterList.Items[0].LastDelivery.Status != "ok" {
+		t.Fatalf("expected lastDelivery.status=ok on GET /ddns, got %+v", afterList.Items[0])
+	}
+
+	assertAPIStatus(t, h.doJSON(http.MethodDelete, fmt.Sprintf("/api/v1/ddns/%d", created.ID), nil), http.StatusOK, "DELETE /ddns/{id}")
+}
+
+func verifyWebhookMaskAndHeaderPreserve(
+	t *testing.T,
+	h *apiTestHarness,
+	whURL string,
+	whMu *sync.Mutex,
+	gotWHHeaders map[string]string,
+) {
+	t.Helper()
+
+	assertAPIStatus(t, h.doJSON(http.MethodPost, "/api/v1/webhooks", map[string]any{
+		"iam": "alice",
+		"url": "ftp://invalid.example.com/hook",
+	}), http.StatusBadRequest, "invalid webhook scheme")
+
+	createRec := h.doJSON(http.MethodPost, "/api/v1/webhooks", map[string]any{
+		"iam":    "alice",
+		"url":    whURL,
+		"method": "POST",
+		"headers": map[string]string{
+			"Authorization": "Bearer super-wh-secret",
+			"X-Env":         "prod",
+		},
+	})
+	assertAPIStatus(t, createRec, http.StatusCreated, "POST /webhooks")
+	if strings.Contains(createRec.Body.String(), "super-wh-secret") {
+		t.Fatalf("POST /webhooks leaked secret header: %s", createRec.Body.String())
+	}
+
+	type webhookDTO struct {
+		ID           int64             `json:"id"`
+		Headers      map[string]string `json:"headers"`
+		LastDelivery *struct {
+			Status string `json:"status"`
+		} `json:"lastDelivery"`
+	}
+	var created webhookDTO
+	decodeAPIJSON(t, createRec, &created, "decode created webhook")
+
+	getRec := h.doJSON(http.MethodGet, "/api/v1/webhooks", nil)
+	assertAPIStatus(t, getRec, http.StatusOK, "GET /webhooks")
+	if strings.Contains(getRec.Body.String(), "super-wh-secret") || strings.Contains(getRec.Body.String(), "prod") {
+		t.Fatalf("GET /webhooks leaked header values: %s", getRec.Body.String())
+	}
+	var list struct {
+		Items []webhookDTO `json:"items"`
+	}
+	decodeAPIJSON(t, getRec, &list, "decode GET /webhooks")
+	if len(list.Items) != 1 || list.Items[0].Headers["Authorization"] != storage.SecretMask || list.Items[0].Headers["X-Env"] != storage.SecretMask {
+		t.Fatalf("expected masked headers in GET /webhooks, got %+v", list.Items)
+	}
+
+	putRec := h.doJSON(http.MethodPut, fmt.Sprintf("/api/v1/webhooks/%d", created.ID), map[string]any{
+		"iam":    "alice",
+		"url":    whURL,
+		"method": "POST",
+		"headers": map[string]string{
+			"Authorization": storage.SecretMask,
+			"X-Env":         "staging",
+		},
+		"enabled": true,
+	})
+	assertAPIStatus(t, putRec, http.StatusOK, "PUT /webhooks/{id}")
+
+	// Omitting headers on PUT preserves existing headers without wiping them.
+	assertAPIStatus(t, h.doJSON(http.MethodPut, fmt.Sprintf("/api/v1/webhooks/%d", created.ID), map[string]any{
+		"iam":     "alice",
+		"url":     whURL,
+		"method":  "POST",
+		"enabled": false,
+	}), http.StatusOK, "PUT /webhooks/{id} without headers")
+
+	testRec := h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/webhooks/%d/test", created.ID), map[string]any{
+		"ip": "198.51.100.99",
+	})
+	assertAPIStatus(t, testRec, http.StatusOK, "POST /webhooks/{id}/test")
+	var testRes map[string]any
+	decodeAPIJSON(t, testRec, &testRes, "decode webhook test")
+	if testRes["status"] != "ok" {
+		t.Fatalf("expected webhook test status=ok, got %+v", testRes)
+	}
+
+	whMu.Lock()
+	gotAuth := gotWHHeaders["Authorization"]
+	gotEnv := gotWHHeaders["X-Env"]
+	whMu.Unlock()
+	if gotAuth != "Bearer super-wh-secret" || gotEnv != "staging" {
+		t.Fatalf("webhook headers sent = (%q, %q), want (\"Bearer super-wh-secret\", \"staging\")", gotAuth, gotEnv)
+	}
+
+	assertAPIStatus(t, h.doJSON(http.MethodDelete, fmt.Sprintf("/api/v1/webhooks/%d", created.ID), nil), http.StatusOK, "DELETE /webhooks/{id}")
+}
+
+func TestTouchCRUDPreviewAndWriteNow(t *testing.T) {
+	h := newAPITestHarness(t, "", "")
+
+	assertAPIStatus(t, h.doJSON(http.MethodPost, "/api/v1/records", map[string]any{
+		"iam": "alice",
+		"ip":  "203.0.113.77",
+	}), http.StatusCreated, "seed alice")
+
+	dir := t.TempDir()
+	path1 := filepath.Join(dir, "alice-1.json")
+	path2 := filepath.Join(dir, "alice-2.json")
+
+	createRec := h.doJSON(http.MethodPost, "/api/v1/touch", map[string]any{
+		"iam":  "alice",
+		"path": path1,
+	})
+	assertAPIStatus(t, createRec, http.StatusCreated, "POST /touch")
+
+	// POST /touch writes file immediately.
+	onDisk := readTouchRecord(t, path1)
+	if onDisk.IAM != "alice" || len(onDisk.IP) != 1 || onDisk.IP[0] != "203.0.113.77" {
+		t.Fatalf("unexpected touch file after POST /touch: %+v", onDisk)
+	}
+
+	type touchDTO struct {
+		ID           int64       `json:"id"`
+		IAM          string      `json:"iam"`
+		Path         string      `json:"path"`
+		Enabled      bool        `json:"enabled"`
+		Preview      TouchRecord `json:"preview"`
+		LastDelivery *struct {
+			Status string `json:"status"`
+		} `json:"lastDelivery"`
+	}
+	getRec := h.doJSON(http.MethodGet, "/api/v1/touch", nil)
+	assertAPIStatus(t, getRec, http.StatusOK, "GET /touch")
+	var list struct {
+		Items []touchDTO `json:"items"`
+	}
+	decodeAPIJSON(t, getRec, &list, "decode GET /touch")
+	if len(list.Items) != 1 || list.Items[0].Preview.IAM != "alice" || len(list.Items[0].Preview.IP) != 1 || list.Items[0].Preview.IP[0] != "203.0.113.77" {
+		t.Fatalf("expected live TouchRecord preview in GET /touch, got %+v", list.Items)
+	}
+	if list.Items[0].LastDelivery == nil || list.Items[0].LastDelivery.Status != "ok" {
+		t.Fatalf("expected lastDelivery.status=ok in GET /touch, got %+v", list.Items[0])
+	}
+
+	id := list.Items[0].ID
+	putRec := h.doJSON(http.MethodPut, fmt.Sprintf("/api/v1/touch/%d", id), map[string]any{
+		"iam":     "ghost",
+		"path":    path2,
+		"enabled": false,
+	})
+	assertAPIStatus(t, putRec, http.StatusOK, "PUT /touch/{id}")
+
+	// POST /touch/{id}/write works even when disabled and when IAM has no IP.
+	writeRec := h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/touch/%d/write", id), nil)
+	assertAPIStatus(t, writeRec, http.StatusOK, "POST /touch/{id}/write")
+	ghostDisk := readTouchRecord(t, path2)
+	if ghostDisk.IAM != "ghost" || len(ghostDisk.IP) != 0 {
+		t.Fatalf("expected empty IP array written for ghost, got %+v", ghostDisk)
+	}
+
+	assertAPIStatus(t, h.doJSON(http.MethodDelete, fmt.Sprintf("/api/v1/touch/%d", id), nil), http.StatusOK, "DELETE /touch/{id}")
+}
+
+func TestLogsSettingsSessionsAndBackupEndpoints(t *testing.T) {
+	r53Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprintln(w, `<ChangeResourceRecordSetsResponse/>`)
+	}))
+	defer r53Srv.Close()
+
+	whSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "upstream failure", http.StatusBadGateway)
+	}))
+	defer whSrv.Close()
+
+	h := newAPITestHarness(t, "", r53Srv.URL)
+	dir := t.TempDir()
+	touchPath := filepath.Join(dir, "backup-touch.json")
+
+	// Seed records, integrations, and public endpoint traffic.
+	assertAPIStatus(t, h.doJSON(http.MethodPost, "/api/v1/records", map[string]any{
+		"iam": "router",
+		"ip":  "198.51.100.1",
+	}), http.StatusCreated, "create router")
+	assertAPIStatus(t, h.doJSON(http.MethodPost, "/api/v1/records", map[string]any{
+		"iam":   "home",
+		"alias": []string{"router"},
+	}), http.StatusCreated, "create home alias")
+	assertAPIStatus(t, h.doJSON(http.MethodPost, "/api/v1/ddns", map[string]any{
+		"iam":        "router",
+		"provider":   "route53",
+		"domain":     "router.example.com",
+		"ip_version": "ipv4",
+		"zone_id":    "ZBK1",
+		"access_key": "AKIABK",
+		"secret_key": "bk-secret-key",
+		"ttl":        300,
+	}), http.StatusCreated, "create ddns")
+	assertAPIStatus(t, h.doJSON(http.MethodPost, "/api/v1/webhooks", map[string]any{
+		"iam":    "router",
+		"url":    whSrv.URL + "/notify",
+		"method": "POST",
+		"headers": map[string]string{
+			"X-Webhook-Key": "wh-secret-val",
+		},
+	}), http.StatusCreated, "create webhook")
+	assertAPIStatus(t, h.doJSON(http.MethodPost, "/api/v1/touch", map[string]any{
+		"iam":  "router",
+		"path": touchPath,
+	}), http.StatusCreated, "create touch")
+
+	// Generate public access logs and wait for async deliveries + flush AccessLogger.
+	for _, target := range []string{"/whoami", "/whois/router", "/iam/router/198.51.100.2"} {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.Header.Set("X-Forwarded-For", "203.0.113.99")
+		rec := httptest.NewRecorder()
+		h.mux.ServeHTTP(rec, req)
+		assertAPIStatus(t, rec, http.StatusOK, "public "+target)
+	}
+	if err := h.logger.Close(context.Background()); err != nil {
+		t.Fatalf("logger.Close: %v", err)
+	}
+	waitFor(t, 2*time.Second, func() bool {
+		latest, err := h.db.LatestDeliveriesByTarget(context.Background())
+		return err == nil && len(latest) >= 3
+	})
+
+	verifyOverviewAccessAndIPHistory(t, h)
+	verifySettingsPruneAndSessions(t, h)
+	verifyBackupExport(t, h)
+	verifyBackupImport(t, h, dir)
+	verifyAuditTrail(t, h)
+}
+
+func verifyOverviewAccessAndIPHistory(t *testing.T, h *apiTestHarness) {
+	t.Helper()
+
+	ovRec := h.doJSON(http.MethodGet, "/api/v1/overview", nil)
+	assertAPIStatus(t, ovRec, http.StatusOK, "GET /overview")
+	var ov struct {
+		TotalRecords      int   `json:"totalRecords"`
+		AliasCount        int   `json:"aliasCount"`
+		DDNSCount         int   `json:"ddnsCount"`
+		WebhookCount      int   `json:"webhookCount"`
+		TouchCount        int   `json:"touchCount"`
+		IAMHits24h        int64 `json:"iamHits24h"`
+		WhoisHits24h      int64 `json:"whoisHits24h"`
+		WhoamiHits24h     int64 `json:"whoamiHits24h"`
+		Changes24h        int64 `json:"changes24h"`
+		DeliveryErrors24h int64 `json:"deliveryErrors24h"`
+	}
+	decodeAPIJSON(t, ovRec, &ov, "decode overview")
+	if ov.TotalRecords != 2 || ov.AliasCount != 1 || ov.DDNSCount != 1 || ov.WebhookCount != 1 || ov.TouchCount != 1 {
+		t.Fatalf("unexpected overview counts: %+v", ov)
+	}
+	if ov.IAMHits24h < 1 || ov.WhoisHits24h < 1 || ov.WhoamiHits24h < 1 || ov.Changes24h < 2 || ov.DeliveryErrors24h < 1 {
+		t.Fatalf("unexpected overview traffic/change/error stats: %+v", ov)
+	}
+
+	accRec := h.doJSON(http.MethodGet, "/api/v1/access-logs?range=24h&changed=1", nil)
+	assertAPIStatus(t, accRec, http.StatusOK, "GET /access-logs")
+	var accPage struct {
+		Items []struct {
+			IAM     string `json:"iam"`
+			Changed bool   `json:"changed"`
+		} `json:"items"`
+		Histogram []struct {
+			BucketStartMs int64 `json:"bucketStartMs"`
+			IAM           int64 `json:"iam"`
+		} `json:"histogram"`
+	}
+	decodeAPIJSON(t, accRec, &accPage, "decode access-logs")
+	if len(accPage.Items) != 1 || accPage.Items[0].IAM != "router" || !accPage.Items[0].Changed || len(accPage.Histogram) == 0 {
+		t.Fatalf("unexpected filtered access-logs: %+v", accPage)
+	}
+
+	histRec := h.doJSON(http.MethodGet, "/api/v1/ip-history?iam=home&limit=10", nil)
+	assertAPIStatus(t, histRec, http.StatusOK, "GET /ip-history")
+	var histPage struct {
+		Items []struct {
+			IAM    string `json:"iam"`
+			NewIP  string `json:"newIp"`
+			Source string `json:"source"`
+		} `json:"items"`
+	}
+	decodeAPIJSON(t, histRec, &histPage, "decode ip-history")
+	if len(histPage.Items) < 2 {
+		t.Fatalf("expected >= 2 ip-history entries, got %+v", histPage.Items)
+	}
+}
+
+func verifySettingsPruneAndSessions(t *testing.T, h *apiTestHarness) {
+	t.Helper()
+	ctx := context.Background()
+
+	getSetRec := h.doJSON(http.MethodGet, "/api/v1/settings", nil)
+	assertAPIStatus(t, getSetRec, http.StatusOK, "GET /settings")
+	var initialSet struct {
+		AccessLogRetentionDays int   `json:"accessLogRetentionDays"`
+		AuditLogRetentionDays  int   `json:"auditLogRetentionDays"`
+		IPHistoryRetentionDays int   `json:"ipHistoryRetentionDays"`
+		DBSizeBytes            int64 `json:"dbSizeBytes"`
+	}
+	decodeAPIJSON(t, getSetRec, &initialSet, "decode GET /settings")
+	if initialSet.AccessLogRetentionDays != 30 || initialSet.AuditLogRetentionDays != 90 || initialSet.DBSizeBytes <= 0 {
+		t.Fatalf("unexpected default settings: %+v", initialSet)
+	}
+
+	putSetRec := h.doJSON(http.MethodPut, "/api/v1/settings", map[string]any{
+		"accessLogRetentionDays": 14,
+		"auditLogRetentionDays":  60,
+		"ipHistoryRetentionDays": 365,
+	})
+	assertAPIStatus(t, putSetRec, http.StatusOK, "PUT /settings")
+
+	// Insert an old access log and prune via POST /settings/prune.
+	oldMs := time.Now().Add(-30 * 24 * time.Hour).UnixMilli()
+	if err := h.db.BatchInsertAccessLogs(ctx, []storage.AccessLogEntry{{
+		Kind:       "whoami",
+		Method:     http.MethodGet,
+		Path:       "/whoami",
+		StatusCode: http.StatusOK,
+		CreatedAt:  oldMs,
+	}}); err != nil {
+		t.Fatalf("BatchInsertAccessLogs old row: %v", err)
+	}
+
+	pruneRec := h.doJSON(http.MethodPost, "/api/v1/settings/prune", nil)
+	assertAPIStatus(t, pruneRec, http.StatusOK, "POST /settings/prune")
+	var pruneBody struct {
+		AccessDeleted int64 `json:"accessDeleted"`
+	}
+	decodeAPIJSON(t, pruneRec, &pruneBody, "decode prune result")
+	if pruneBody.AccessDeleted < 1 {
+		t.Fatalf("expected >= 1 old access log deleted by prune, got %+v", pruneBody)
+	}
+
+	// Create a second session and test GET /sessions + DELETE /sessions/{prefix} validation.
+	otherHash := sha256Hex("other-admin-session-token")
+	if err := h.db.CreateSession(ctx, storage.Session{
+		TokenHash: otherHash,
+		Sub:       testAdminSub,
+		Email:     testAdminEmail,
+		ExpiresAt: time.Now().Add(time.Hour).Unix(),
+	}); err != nil {
+		t.Fatalf("CreateSession second: %v", err)
+	}
+
+	sessRec := h.doJSON(http.MethodGet, "/api/v1/sessions", nil)
+	assertAPIStatus(t, sessRec, http.StatusOK, "GET /sessions")
+	if strings.Contains(sessRec.Body.String(), h.sessHash) || strings.Contains(sessRec.Body.String(), otherHash) {
+		t.Fatalf("GET /sessions leaked full tokenHash: %s", sessRec.Body.String())
+	}
+	var sessList struct {
+		Items []struct {
+			IDPrefix string `json:"idPrefix"`
+			Current  bool   `json:"current"`
+		} `json:"items"`
+	}
+	decodeAPIJSON(t, sessRec, &sessList, "decode GET /sessions")
+	if len(sessList.Items) != 2 || len(sessList.Items[0].IDPrefix) != 12 {
+		t.Fatalf("unexpected sessions list: %+v", sessList.Items)
+	}
+
+	// Prefix validation: < 8 chars or non-hex returns 400.
+	assertAPIStatus(t, h.doJSON(http.MethodDelete, "/api/v1/sessions/abcd", nil), http.StatusBadRequest, "short session prefix")
+	assertAPIStatus(t, h.doJSON(http.MethodDelete, "/api/v1/sessions/zzzzzzzzzzzz", nil), http.StatusBadRequest, "non-hex session prefix")
+	assertAPIStatus(t, h.doJSON(http.MethodDelete, "/api/v1/sessions/"+otherHash[:12], nil), http.StatusOK, "revoke second session")
+}
+
+func verifyBackupExport(t *testing.T, h *apiTestHarness) {
+	t.Helper()
+
+	// Export without secrets masks secret_key and webhook headers and does NOT audit secret export.
+	expMasked := h.doJSON(http.MethodGet, "/api/v1/backup/export", nil)
+	assertAPIStatus(t, expMasked, http.StatusOK, "GET /backup/export masked")
+	if strings.Contains(expMasked.Body.String(), "bk-secret-key") || strings.Contains(expMasked.Body.String(), "wh-secret-val") {
+		t.Fatalf("masked export leaked secrets: %s", expMasked.Body.String())
+	}
+
+	// Export with include_secrets=true reveals secrets AND writes an audit log entry.
+	expFull := h.doJSON(http.MethodGet, "/api/v1/backup/export?include_secrets=true", nil)
+	assertAPIStatus(t, expFull, http.StatusOK, "GET /backup/export include_secrets=true")
+	var fullBackup storage.BackupPayload
+	decodeAPIJSON(t, expFull, &fullBackup, "decode full backup")
+	if len(fullBackup.DDNS) != 1 || fullBackup.DDNS[0].SecretKey != "bk-secret-key" {
+		t.Fatalf("expected plaintext secret_key in include_secrets export, got %+v", fullBackup.DDNS)
+	}
+	if len(fullBackup.Webhooks) != 1 || fullBackup.Webhooks[0].Headers["X-Webhook-Key"] != "wh-secret-val" {
+		t.Fatalf("expected plaintext webhook header in include_secrets export, got %+v", fullBackup.Webhooks)
+	}
+}
+
+func verifyBackupImport(t *testing.T, h *apiTestHarness, dir string) {
+	t.Helper()
+
+	// Import in "merge" mode keeps router while adding mergedhost.
+	assertAPIStatus(t, h.doJSON(http.MethodPost, "/api/v1/backup/import?mode=merge", map[string]any{
+		"who": []map[string]any{
+			{"iam": "mergedhost", "ip": "198.51.100.150"},
+		},
+	}), http.StatusOK, "POST /backup/import merge")
+	if _, ok := h.srv.store.Get("router"); !ok {
+		t.Fatal("expected merge import to preserve router in Store")
+	}
+
+	// Import in "replace" mode: clears router/mergedhost, loads nas into Store, writes touch file, and records ip_history source="import".
+	importedTouch := filepath.Join(dir, "nas-imported.json")
+	impRec := h.doJSON(http.MethodPost, "/api/v1/backup/import", map[string]any{
+		"mode": "replace",
+		"who": []map[string]any{
+			{"iam": "nas", "ip": "198.51.100.200", "last_update": 1700000500},
+		},
+		"touch": []map[string]any{
+			{"iam": "nas", "path": importedTouch},
+		},
+	})
+	assertAPIStatus(t, impRec, http.StatusOK, "POST /backup/import replace")
+
+	if _, stillHasRouter := h.srv.store.Get("router"); stillHasRouter {
+		t.Fatal("expected replace import to clear previously persisted router from Store")
+	}
+	if nasIP, ok := h.srv.store.Get("nas"); !ok || nasIP != "198.51.100.200" {
+		t.Fatalf("Store.Get(nas) after import = (%q, %v), want (198.51.100.200, true)", nasIP, ok)
+	}
+	nasTouch := readTouchRecord(t, importedTouch)
+	if len(nasTouch.IP) != 1 || nasTouch.IP[0] != "198.51.100.200" {
+		t.Fatalf("expected imported touch file written immediately, got %+v", nasTouch)
+	}
+
+	nasHist, _, err := h.db.QueryIPHistory(context.Background(), "nas", nil, 10, 0)
+	if err != nil || len(nasHist) != 1 || nasHist[0].Source != "import" || nasHist[0].NewIP != "198.51.100.200" {
+		t.Fatalf("expected import ip_history row for nas, got %+v (err=%v)", nasHist, err)
+	}
+}
+
+func verifyAuditTrail(t *testing.T, h *apiTestHarness) {
+	t.Helper()
+
+	auditRec := h.doJSON(http.MethodGet, "/api/v1/audit-logs?limit=100", nil)
+	assertAPIStatus(t, auditRec, http.StatusOK, "GET /audit-logs")
+	var audits struct {
+		Items []struct {
+			ActorEmail string `json:"actorEmail"`
+			Category   string `json:"category"`
+			Action     string `json:"action"`
+		} `json:"items"`
+	}
+	decodeAPIJSON(t, auditRec, &audits, "decode audit-logs")
+
+	seenActions := map[string]bool{}
+	for _, entry := range audits.Items {
+		if entry.ActorEmail != testAdminEmail {
+			t.Fatalf("expected actorEmail=%q on audit entry, got %+v", testAdminEmail, entry)
+		}
+		seenActions[entry.Action] = true
+	}
+	for _, wantAction := range []string{
+		"record.create",
+		"ddns.create",
+		"webhook.create",
+		"touch.create",
+		"settings.update",
+		"settings.prune",
+		"session.revoke",
+		"backup.export",
+		"backup.import",
+	} {
+		if !seenActions[wantAction] {
+			t.Errorf("missing expected audit action %q in %v", wantAction, seenActions)
+		}
+	}
+}
+
+func TestAdminAPIAuthAndBasePathGuards(t *testing.T) {
+	// 1. Nil auth manager returns 503 JSON.
+	nilAuthSrv := &Server{store: NewStore()}
+	nilRec := httptest.NewRecorder()
+	nilAuthSrv.AdminAPIHandler("").ServeHTTP(nilRec, httptest.NewRequest(http.MethodGet, "/api/v1/overview", nil))
+	assertAPIStatus(t, nilRec, http.StatusServiceUnavailable, "nil Server.auth")
+
+	// 2. BasePath "/who" strips "/who/api/v1" and enforces RequireAdmin + CSRF + 404 JSON.
+	h := newAPITestHarness(t, "/who", "")
+
+	unauthRec := httptest.NewRecorder()
+	h.mux.ServeHTTP(unauthRec, httptest.NewRequest(http.MethodGet, "/who/api/v1/overview", nil))
+	assertAPIStatus(t, unauthRec, http.StatusUnauthorized, "unauthenticated /who/api/v1/overview")
+
+	noCSRFReq := httptest.NewRequest(http.MethodPost, "/who/api/v1/records", strings.NewReader(`{"iam":"x"}`))
+	noCSRFReq.AddCookie(h.sessCookie)
+	noCSRFRec := httptest.NewRecorder()
+	h.mux.ServeHTTP(noCSRFRec, noCSRFReq)
+	assertAPIStatus(t, noCSRFRec, http.StatusForbidden, "missing CSRF on /who/api/v1/records")
+
+	okRec := h.doJSON(http.MethodGet, "/who/api/v1/overview", nil)
+	assertAPIStatus(t, okRec, http.StatusOK, "authenticated /who/api/v1/overview")
+
+	assertAPIStatus(t, h.doJSON(http.MethodGet, "/who/api/v1/nonexistent", nil), http.StatusNotFound, "unknown endpoint 404")
+	assertAPIStatus(t, h.doJSON(http.MethodDelete, "/who/api/v1/records/missing", nil), http.StatusNotFound, "missing record 404")
+	assertAPIStatus(t, h.doJSON(http.MethodDelete, "/who/api/v1/ddns/999", nil), http.StatusNotFound, "missing ddns 404")
+	assertAPIStatus(t, h.doJSON(http.MethodDelete, "/who/api/v1/webhooks/999", nil), http.StatusNotFound, "missing webhook 404")
+	assertAPIStatus(t, h.doJSON(http.MethodDelete, "/who/api/v1/touch/999", nil), http.StatusNotFound, "missing touch 404")
+	assertAPIStatus(t, h.doJSON(http.MethodDelete, "/who/api/v1/sessions/deadbeef1234", nil), http.StatusNotFound, "missing session 404")
+
+	verifyAPIValidationCases(t, h)
+}
+
+func verifyAPIValidationCases(t *testing.T, h *apiTestHarness) {
+	t.Helper()
+
+	badRequests := []struct {
+		name   string
+		method string
+		path   string
+		body   any
+	}{
+		{"iam with slash", http.MethodPost, "/who/api/v1/records", map[string]any{"iam": "bad/name"}},
+		{"alias with ip", http.MethodPost, "/who/api/v1/records", map[string]any{"iam": "al", "ip": "1.2.3.4", "alias": []string{"m1"}}},
+		{"empty alias slice", http.MethodPost, "/who/api/v1/records", map[string]any{"iam": "al", "isAlias": true, "alias": []string{}}},
+		{"ddns bad ipVersion", http.MethodPost, "/who/api/v1/ddns", map[string]any{"iam": "a", "domain": "d.com", "zoneId": "Z1", "ipVersion": "ipv5"}},
+		{"ddns missing zoneId", http.MethodPost, "/who/api/v1/ddns", map[string]any{"iam": "a", "domain": "d.com"}},
+		{"ddns negative ttl", http.MethodPost, "/who/api/v1/ddns", map[string]any{"iam": "a", "domain": "d.com", "zoneId": "Z1", "ttl": -5}},
+		{"ddns bad path id", http.MethodPut, "/who/api/v1/ddns/abc", map[string]any{"iam": "a", "domain": "d.com", "zoneId": "Z1"}},
+		{"webhook bad method", http.MethodPost, "/who/api/v1/webhooks", map[string]any{"iam": "a", "url": "https://x.com", "method": "TRACE"}},
+		{"webhook empty header key", http.MethodPost, "/who/api/v1/webhooks", map[string]any{"iam": "a", "url": "https://x.com", "headers": map[string]string{"": "v"}}},
+		{"touch empty path", http.MethodPost, "/who/api/v1/touch", map[string]any{"iam": "a", "path": ""}},
+		{"settings negative retention", http.MethodPut, "/who/api/v1/settings", map[string]any{"accessLogRetentionDays": -1}},
+		{"backup bad mode", http.MethodPost, "/who/api/v1/backup/import", map[string]any{"mode": "invalid"}},
+		{"backup nested alias", http.MethodPost, "/who/api/v1/backup/import", map[string]any{
+			"mode": "replace",
+			"who": []map[string]any{
+				{"iam": "a1", "alias": []string{"m1"}},
+				{"iam": "a2", "alias": []string{"a1"}},
+			},
+		}},
+		{"backup invalid plain ip", http.MethodPost, "/who/api/v1/backup/import", map[string]any{
+			"mode": "replace",
+			"who":  []map[string]any{{"iam": "badip", "ip": "999.999.999.999"}},
+		}},
+	}
+
+	for _, tc := range badRequests {
+		assertAPIStatus(t, h.doJSON(tc.method, tc.path, tc.body), http.StatusBadRequest, tc.name)
+	}
+
+	for _, rng := range []string{"1h", "7d", "30d", "all"} {
+		assertAPIStatus(t, h.doJSON(http.MethodGet, "/who/api/v1/access-logs?range="+rng+"&status=errors", nil), http.StatusOK, "access-logs range "+rng)
+	}
+}
