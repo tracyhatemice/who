@@ -254,26 +254,6 @@ func (s *Server) whoisHandler(w http.ResponseWriter, r *http.Request) {
 	_, _ = fmt.Fprintln(w, ip)
 }
 
-// withLogging wraps a handler with verbose logging if enabled.
-func (s *Server) withLogging(next http.HandlerFunc) http.HandlerFunc {
-	if !s.verbose {
-		return next
-	}
-
-	return func(w http.ResponseWriter, r *http.Request) {
-		rc := &responseCapture{ResponseWriter: w}
-		next(rc, r)
-		clientIP := getClientIP(r)
-		cleanPath := sanitizeLogPath(r.URL.Path)
-		responseIP := strings.TrimSpace(string(rc.body))
-		log.Printf("HTTP: %s - - [%s] \"%s %s %s\" - - [ClientIP:%s] [Response:%s]",
-			r.RemoteAddr,
-			time.Now().Format("02/Jan/2006:15:04:05 -0700"),
-			r.Method, cleanPath, r.Proto,
-			clientIP, responseIP)
-	}
-}
-
 // getClientIP extracts the client IP from the request.
 // Priority: X-Forwarded-For (last) > X-Real-IP > RemoteAddr.
 func getClientIP(r *http.Request) string {
