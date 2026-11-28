@@ -1,0 +1,486 @@
+<script>
+import Button from "../components/Button.svelte";
+import CopyText from "../components/CopyText.svelte";
+import Drawer from "../components/Drawer.svelte";
+import Empty from "../components/Empty.svelte";
+import Icon from "../components/Icon.svelte";
+import Tag from "../components/Tag.svelte";
+import {
+  clearRecordToken,
+  getRecordHistory,
+  listRecords,
+  persistRecord,
+  rotateRecordToken,
+  syncRecord,
+} from "../lib/api.js";
+import {
+  deliveryKindLabel,
+  deliveryStatusLabel,
+  formatDateTime,
+  formatRelative,
+  recordBadges,
+} from "../lib/format.js";
+import { app, bumpDataVersion, openRecordDrawer } from "../lib/state.svelte.js";
+import { confirmDialog, toast } from "../lib/toast.svelte.js";
+
+let {
+  iam = null,
+  onclose = undefined,
+  onedit = undefined,
+  ontokenrevealed = undefined,
+} = $props();
+
+let drawerOpen = $state(false);
+let record = $state(null);
+let history = $state([]);
+let nextCursor = $state(0);
+let loading = $state(false);
+let loadingMore = $state(false);
+let syncing = $state(false);
+let persisting = $state(false);
+let rotating = $state(false);
+let loadError = $state("");
+
+let fetchSeq = 0;
+
+$effect(() => {
+  drawerOpen = Boolean(iam);
+});
+
+$effect(() => {
+  const target = iam;
+  app.dataVersion;
+  if (!target) {
+    record = null;
+    history = [];
+    nextCursor = 0;
+    loadError = "";
+    return;
+  }
+  loadDrawerData(target);
+});
+
+async function loadDrawerData(targetIam) {
+  const seq = ++fetchSeq;
+  loading = true;
+  loadError = "";
+
+  try {
+    const [recordsRes, historyRes] = await Promise.all([
+      listRecords(),
+      getRecordHistory(targetIam, { limit: 50, cursor: 0 }),
+    ]);
+    if (seq !== fetchSeq) return;
+    record = (recordsRes?.items ?? []).find((r) => r.iam === targetIam) ?? null;
+    history = historyRes?.items ?? [];
+    nextCursor = historyRes?.nextCursor ?? 0;
+  } catch (err) {
+    if (seq !== fetchSeq) return;
+    loadError = err?.message || "Failed to load record history.";
+  } finally {
+    if (seq === fetchSeq) loading = false;
+  }
+}
+
+async function loadMore() {
+  if (!iam || !nextCursor || loadingMore) return;
+  loadingMore = true;
+  try {
+    const res = await getRecordHistory(iam, { limit: 50, cursor: nextCursor });
+    history = [...history, ...(res?.items ?? [])];
+    nextCursor = res?.nextCursor ?? 0;
+  } catch (err) {
+    toast.error("Couldn't load older history", err?.message);
+  } finally {
+    loadingMore = false;
+  }
+}
+
+async function handlePersist() {
+  if (!iam || persisting) return;
+  persisting = true;
+  try {
+    await persistRecord(iam);
+    toast.success(`Persisted ${iam} to SQLite`);
+    bumpDataVersion();
+  } catch (err) {
+    toast.error(`Failed to persist ${iam}`, err?.message);
+  } finally {
+    persisting = false;
+  }
+}
+
+async function handleSync() {
+  if (!iam || syncing) return;
+  syncing = true;
+  try {
+    const res = await syncRecord(iam);
+    toast.success(
+      `Triggered side effects for ${iam}`,
+      res?.ip ? `Dispatched with IP ${res.ip}` : "",
+    );
+    // Allow async Route53/Webhook/Touch goroutines a brief moment to settle in SQLite
+    setTimeout(() => {
+      bumpDataVersion();
+    }, 350);
+  } catch (err) {
+    toast.error(`Sync failed for ${iam}`, err?.message);
+  } finally {
+    syncing = false;
+  }
+}
+
+async function handleRotateToken() {
+  if (!iam || rotating) return;
+  if (record?.hasToken) {
+    const ok = await confirmDialog({
+      title: `Rotate bearer token for ${iam}?`,
+      description:
+        "Any scripts or routers currently authenticating with the existing token will be rejected until updated.",
+      confirmText: "Rotate Token",
+      danger: true,
+    });
+    if (!ok) return;
+  }
+  rotating = true;
+  try {
+    const res = await rotateRecordToken(iam);
+    bumpDataVersion();
+    ontokenrevealed?.({ iam, token: res.token });
+  } catch (err) {
+    toast.error("Failed to rotate token", err?.message);
+  } finally {
+    rotating = false;
+  }
+}
+
+async function handleClearToken() {
+  if (!iam || rotating) return;
+  const ok = await confirmDialog({
+    title: `Remove token protection from ${iam}?`,
+    description:
+      "Public /iam/" +
+      iam +
+      " updates will no longer require a bearer token.",
+    confirmText: "Clear Token",
+    danger: true,
+  });
+  if (!ok) return;
+  rotating = true;
+  try {
+    await clearRecordToken(iam);
+    toast.success(`Cleared token on ${iam}`);
+    bumpDataVersion();
+  } catch (err) {
+    toast.error("Failed to clear token", err?.message);
+  } finally {
+    rotating = false;
+  }
+}
+
+const subtitle = $derived.by(() => {
+  if (!record) return "DNS / IP Change & Delivery History";
+  if (record.isAlias) {
+    const n = record.alias?.length ?? 0;
+    return `Alias group · ${n} ${n === 1 ? "member" : "members"}`;
+  }
+  if (record.ephemeral) return "Ephemeral in-memory record";
+  return "Persisted IAM record";
+});
+</script>
+
+<Drawer
+  bind:open={drawerOpen}
+  title={iam || "Record"}
+  description={subtitle}
+  onclose={() => onclose?.()}
+>
+  {#snippet lead()}
+    <span
+      class="grid size-8 shrink-0 place-items-center rounded-lg bg-sidebar text-muted-foreground ring-1 ring-border"
+    >
+      <Icon name={record?.isAlias ? "layers" : "globe"} size={16} />
+    </span>
+  {/snippet}
+
+  {#snippet actions()}
+    {#if record?.ephemeral}
+      <Button
+        variant="primary"
+        size="xs"
+        loading={persisting}
+        onclick={handlePersist}
+      >
+        <Icon name="persist" size={13} />
+        Persist
+      </Button>
+    {:else if record}
+      {#if !record.isAlias && record.ip}
+        <Button
+          variant="secondary"
+          size="xs"
+          loading={syncing}
+          onclick={handleSync}
+          title="Re-trigger Route53, webhook, and touch-file side effects"
+        >
+          <Icon name="bolt" size={13} />
+          Sync Now
+        </Button>
+      {/if}
+      <Button
+        variant="secondary"
+        size="xs"
+        onclick={() => onedit?.(record)}
+      >
+        <Icon name="edit" size={13} />
+        Edit
+      </Button>
+    {/if}
+  {/snippet}
+
+  <div class="flex flex-col gap-5">
+    <!-- Record Summary Card -->
+    {#if record}
+      <section class="rounded-xl border border-border bg-card p-4 shadow-panel">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-1.5">
+            {#each recordBadges(record) as b (b.label)}
+              <Tag tone={b.tone}>{b.label}</Tag>
+            {/each}
+            {#if !record.isAlias && !record.ephemeral}
+              {#if record.hasToken}
+                <Tag tone="brand" dot>Token Protected</Tag>
+              {:else}
+                <Tag tone="neutral">Open /iam</Tag>
+              {/if}
+            {/if}
+          </div>
+
+          <span
+            class="text-xs tabular-nums text-muted-foreground"
+            title={formatDateTime(record.lastUpdate)}
+          >
+            Updated {formatRelative(record.lastUpdate)}
+          </span>
+        </div>
+
+        <!-- Current IPs -->
+        <div class="mt-3 flex flex-col gap-1.5">
+          <div class="text-[11px] font-medium tracking-wide text-faint-foreground uppercase">
+            {record.isAlias ? "Resolved Member IPs" : "Current IP"}
+          </div>
+          {#if record.ips?.length}
+            <div class="flex flex-col gap-1.5">
+              {#each record.ips as addr (addr)}
+                <CopyText value={addr} label="Copy IP" />
+              {/each}
+            </div>
+          {:else}
+            <div class="rounded-lg border border-dashed border-border px-3 py-2 text-xs text-muted-foreground">
+              No IP address currently assigned.
+            </div>
+          {/if}
+        </div>
+
+        <!-- Alias Members -->
+        {#if record.isAlias && record.alias?.length}
+          <div class="mt-3 border-t border-border pt-3">
+            <div class="pb-1.5 text-[11px] font-medium tracking-wide text-faint-foreground uppercase">
+              Alias Members
+            </div>
+            <div class="flex flex-wrap gap-1.5">
+              {#each record.alias as member (member)}
+                <button
+                  type="button"
+                  onclick={() => openRecordDrawer(member)}
+                  class="inline-flex items-center gap-1 rounded-md border border-border bg-sidebar px-2 py-0.5 font-mono text-xs text-foreground transition-colors hover:bg-muted"
+                >
+                  {member}
+                  <Icon name="arrow-right" size={11} class="text-faint-foreground" />
+                </button>
+              {/each}
+            </div>
+          </div>
+        {/if}
+
+        <!-- Side Effects & Token Controls -->
+        <div class="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3 text-xs text-muted-foreground tabular-nums">
+          <div class="flex flex-wrap items-center gap-2.5">
+            <span>{record.ddnsCount ?? 0} Route53</span>
+            <span>·</span>
+            <span>{record.webhookCount ?? 0} Webhooks</span>
+            <span>·</span>
+            <span>{record.touchCount ?? 0} Touch</span>
+          </div>
+
+          {#if !record.isAlias && !record.ephemeral}
+            <div class="flex items-center gap-1.5">
+              <Button
+                variant="ghost"
+                size="xs"
+                loading={rotating}
+                onclick={handleRotateToken}
+              >
+                <Icon name="key" size={12.5} />
+                {record.hasToken ? "Rotate Token" : "Add Token"}
+              </Button>
+              {#if record.hasToken}
+                <Button
+                  variant="danger-ghost"
+                  size="xs"
+                  disabled={rotating}
+                  onclick={handleClearToken}
+                >
+                  Clear
+                </Button>
+              {/if}
+            </div>
+          {/if}
+        </div>
+      </section>
+    {/if}
+
+    <!-- Chronological DNS / IP Change & Delivery History -->
+    <section class="flex flex-col gap-3">
+      <div class="flex items-center justify-between gap-2">
+        <h2 class="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
+          DNS / IP Change &amp; Delivery History
+        </h2>
+        <Button
+          variant="ghost"
+          size="xs"
+          disabled={loading}
+          onclick={() => iam && loadDrawerData(iam)}
+        >
+          <Icon name="refresh" size={12.5} />
+          Refresh
+        </Button>
+      </div>
+
+      {#if loading && history.length === 0}
+        <div class="flex flex-col gap-2.5" aria-busy="true">
+          {#each [1, 2, 3] as k (k)}
+            <div class="h-24 rounded-xl border border-border bg-card p-4">
+              <div class="h-3.5 w-40 rounded bg-muted"></div>
+              <div class="mt-3 h-3 w-56 rounded bg-muted"></div>
+            </div>
+          {/each}
+        </div>
+      {:else if loadError}
+        <div class="rounded-xl border border-border bg-card">
+          <Empty icon="alert" title="Couldn't load history">
+            {loadError}
+          </Empty>
+        </div>
+      {:else if history.length === 0}
+        <div class="rounded-xl border border-border bg-card">
+          <Empty icon="history" title="No IP transitions recorded">
+            Changes from <code class="font-mono text-xs">/iam/{iam}</code>, admin edits, manual syncs, and backup imports appear here with their side-effect outcomes.
+          </Empty>
+        </div>
+      {:else}
+        <ol class="relative flex flex-col gap-3">
+          {#each history as item (item.id)}
+            <li class="rounded-xl border border-border bg-card p-3.5 shadow-panel">
+              <!-- Transition Header -->
+              <div class="flex flex-wrap items-start justify-between gap-2">
+                <div class="flex min-w-0 flex-wrap items-center gap-1.5 font-mono text-xs tabular-nums">
+                  {#if item.iam !== iam}
+                    <Tag tone="warning">{item.iam}</Tag>
+                  {/if}
+                  <span class="rounded bg-muted px-1.5 py-0.5 text-muted-foreground">
+                    {item.oldIp || "unset"}
+                  </span>
+                  <Icon name="arrow-right" size={12.5} class="text-faint-foreground" />
+                  {#if item.newIp}
+                    <CopyText inline value={item.newIp} label="Copy new IP" class="bg-sidebar font-semibold" />
+                  {:else}
+                    <span class="rounded bg-muted px-1.5 py-0.5 text-muted-foreground">
+                      cleared
+                    </span>
+                  {/if}
+                </div>
+
+                <div
+                  class="shrink-0 text-right text-xs tabular-nums text-muted-foreground"
+                  title={formatDateTime(item.createdAt)}
+                >
+                  <div>{formatRelative(item.createdAt)}</div>
+                  <div class="font-mono text-[10.5px] text-faint-foreground">
+                    {formatDateTime(item.createdAt)}
+                  </div>
+                </div>
+              </div>
+
+              <!-- Source & Client IP -->
+              <div class="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                <Tag tone="outline">{item.source}</Tag>
+                {#if item.clientIp}
+                  <span class="font-mono text-[11.5px] tabular-nums">
+                    Client: {item.clientIp}
+                  </span>
+                {/if}
+              </div>
+
+              <!-- Nested Side-Effect Deliveries -->
+              {#if item.deliveries?.length}
+                <div class="mt-3 flex flex-col gap-1.5 border-t border-border pt-2.5">
+                  {#each item.deliveries as d (d.id)}
+                    <div class="flex flex-col gap-1 rounded-lg border border-border bg-sidebar/60 px-2.5 py-2">
+                      <div class="flex flex-wrap items-center justify-between gap-2">
+                        <div class="flex min-w-0 items-center gap-1.5">
+                          <Icon
+                            name={d.kind === "ddns"
+                              ? "globe"
+                              : d.kind === "webhook"
+                                ? "webhook"
+                                : "file"}
+                            size={13}
+                            class="text-muted-foreground"
+                          />
+                          <span class="text-xs font-medium text-foreground">
+                            {deliveryKindLabel(d.kind)}
+                          </span>
+                          <span class="truncate font-mono text-xs text-muted-foreground">
+                            {d.target}
+                          </span>
+                        </div>
+
+                        <Tag
+                          tone={d.status === "ok" ? "success" : "danger"}
+                          dot
+                          class="tabular-nums"
+                        >
+                          {deliveryStatusLabel(d)}
+                        </Tag>
+                      </div>
+
+                      {#if d.error}
+                        <div class="rounded bg-[var(--badge-red-bg)] px-2 py-1 font-mono text-[11px] break-words text-[var(--badge-red-fg)]">
+                          {d.error}
+                        </div>
+                      {/if}
+                    </div>
+                  {/each}
+                </div>
+              {/if}
+            </li>
+          {/each}
+        </ol>
+
+        {#if nextCursor > 0}
+          <div class="pt-1 text-center">
+            <Button
+              variant="secondary"
+              size="sm"
+              loading={loadingMore}
+              onclick={loadMore}
+            >
+              Load older changes
+            </Button>
+          </div>
+        {/if}
+      {/if}
+    </section>
+  </div>
+</Drawer>
