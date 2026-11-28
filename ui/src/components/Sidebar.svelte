@@ -33,6 +33,23 @@ $effect(() => {
   }
 });
 
+// Close the mobile modal <dialog> whenever the viewport reaches >= 48rem (`md:`),
+// because `md:hidden` hides the element visually without removing top-layer modal inertness.
+$effect(() => {
+  if (typeof window === "undefined") return;
+  const mql = window.matchMedia("(min-width: 48rem)");
+  const handleViewportChange = (e) => {
+    if (e.matches) {
+      app.mobileMenuOpen = false;
+    }
+  };
+  if (mql.matches) {
+    app.mobileMenuOpen = false;
+  }
+  mql.addEventListener("change", handleViewportChange);
+  return () => mql.removeEventListener("change", handleViewportChange);
+});
+
 function handleMobileBackdropClick(e) {
   if (e.target === mobileDialog) {
     app.mobileMenuOpen = false;

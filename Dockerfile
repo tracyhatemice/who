@@ -1,4 +1,4 @@
-FROM node:24-alpine AS ui
+FROM --platform=$BUILDPLATFORM node:24-alpine AS ui
 
 ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 RUN corepack enable && corepack prepare pnpm@10.33.0 --activate

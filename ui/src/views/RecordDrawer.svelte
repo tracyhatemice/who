@@ -271,7 +271,7 @@ const subtitle = $derived.by(() => {
           </div>
           {#if record.ips?.length}
             <div class="flex flex-col gap-1.5">
-              {#each record.ips as addr (addr)}
+              {#each record.ips as addr, idx (`${idx}:${addr}`)}
                 <CopyText value={addr} label="Copy IP" />
               {/each}
             </div>

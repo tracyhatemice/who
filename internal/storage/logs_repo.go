@@ -168,6 +168,7 @@ func (db *DB) QueryIPHistory(
 	if rowsErr := rows.Err(); rowsErr != nil {
 		return nil, 0, rowsErr
 	}
+	_ = rows.Close()
 
 	var nextCursor int64
 	if len(items) > limit {
@@ -326,6 +327,7 @@ func (db *DB) QueryAccessLogs(ctx context.Context, filter AccessLogFilter) (Acce
 	if rowsErr := rows.Err(); rowsErr != nil {
 		return AccessLogPage{}, rowsErr
 	}
+	_ = rows.Close()
 
 	var nextCursor int64
 	if len(items) > limit {
@@ -578,6 +580,7 @@ func (db *DB) QueryAuditLogs(ctx context.Context, filter AuditLogFilter) ([]Audi
 	if rowsErr := rows.Err(); rowsErr != nil {
 		return nil, 0, rowsErr
 	}
+	_ = rows.Close()
 
 	var nextCursor int64
 	if len(items) > limit {

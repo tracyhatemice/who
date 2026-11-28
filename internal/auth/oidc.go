@@ -195,6 +195,7 @@ func (m *Manager) RegisterRoutes(mux *http.ServeMux) {
 // RequireAdmin enforces OIDC enablement, a valid session cookie, and X-Who-CSRF: 1 on mutating requests.
 func (m *Manager) RequireAdmin(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
 		if !m.Enabled() {
 			writeJSONError(w, http.StatusServiceUnavailable, "oidc authentication is not configured")
 			return

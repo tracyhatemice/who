@@ -434,8 +434,7 @@ async function handleSubmit(e) {
                 {:else}
                   <button
                     type="button"
-                    aria-pressed={row.revealed}
-                    aria-label="Show value for header {row.name || idx + 1}"
+                    aria-label="{row.revealed ? 'Hide' : 'Show'} value for header {row.name || idx + 1}"
                     onclick={() => (row.revealed = !row.revealed)}
                     class="rounded px-1.5 py-1 text-[11px] font-medium text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60"
                   >

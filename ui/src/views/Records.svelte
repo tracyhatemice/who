@@ -404,7 +404,7 @@ function handleRowKeydown(e, iam) {
               <td data-col="Current IP(s)" class="px-3 py-3">
                 {#if r.ips?.length}
                   <div class="flex flex-wrap items-center gap-1">
-                    {#each r.ips.slice(0, 2) as addr (addr)}
+                    {#each r.ips.slice(0, 2) as addr, idx (`${idx}:${addr}`)}
                       <CopyText inline value={addr} label="Copy IP" />
                     {/each}
                     {#if r.ips.length > 2}
@@ -530,7 +530,9 @@ function handleRowKeydown(e, iam) {
                         <Button
                           variant="ghost"
                           size="xs"
+                          icon
                           disabled={busy}
+                          aria-label="Clear token for {r.iam}"
                           title="Remove token requirement"
                           onclick={(e) => handleClearToken(e, r)}
                         >

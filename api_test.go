@@ -1015,6 +1015,74 @@ func verifyBackupImport(t *testing.T, h *apiTestHarness, dir string) {
 	}
 }
 
+func TestBackupImportStoreSyncAndHistoryDiffs(t *testing.T) {
+	ctx := context.Background()
+	h := newAPITestHarness(t, "", "")
+
+	verifyMergeImportEmptyIPAndDuplicateDiffs(ctx, t, h)
+	verifyReplaceImportWipesEphemerals(t, h)
+}
+
+func verifyMergeImportEmptyIPAndDuplicateDiffs(ctx context.Context, t *testing.T, h *apiTestHarness) {
+	t.Helper()
+
+	// Seed ephemeral entries in Store only (not in SQLite who_entries).
+	h.srv.store.Set("foo", "203.0.113.99")
+	h.srv.store.Set("ephemeral-survivor", "203.0.113.77")
+
+	mergeRec := h.doJSON(http.MethodPost, "/api/v1/backup/import?mode=merge", map[string]any{
+		"who": []map[string]any{
+			{"iam": "foo"},
+			{"iam": "dup", "ip": "198.51.100.10", "last_update": 1700000100},
+			{"iam": "dup", "ip": "198.51.100.20", "last_update": 1700000200},
+		},
+	})
+	assertAPIStatus(t, mergeRec, http.StatusOK, "POST /backup/import merge edge cases")
+
+	if fooIP, ok := h.srv.store.Get("foo"); ok {
+		t.Fatalf("expected empty-IP import to clear stale ephemeral Store entry for foo, got (%q, true)", fooIP)
+	}
+	if fooRow, err := h.db.GetWhoRecord(ctx, "foo"); err != nil || fooRow.IP != "" {
+		t.Fatalf("expected persisted empty-IP who_entries row for foo, got %+v (err=%v)", fooRow, err)
+	}
+	if fooHist, _, err := h.db.QueryIPHistory(ctx, "foo", nil, 10, 0); err != nil || len(fooHist) != 0 {
+		t.Fatalf("expected 0 ip_history rows for empty-IP foo import, got %+v (err=%v)", fooHist, err)
+	}
+
+	if dupIP, dupTS, ok := h.srv.store.GetRecord("dup"); !ok || dupIP != "198.51.100.20" || dupTS != 1700000200 {
+		t.Fatalf("Store.GetRecord(dup) = (%q, %d, %v), want (198.51.100.20, 1700000200, true)", dupIP, dupTS, ok)
+	}
+	dupHist, _, err := h.db.QueryIPHistory(ctx, "dup", nil, 10, 0)
+	if err != nil || len(dupHist) != 1 || dupHist[0].NewIP != "198.51.100.20" || dupHist[0].OldIP != "" {
+		t.Fatalf("expected exactly 1 ip_history diff for duplicate imported iam dup, got %+v (err=%v)", dupHist, err)
+	}
+	if survIP, ok := h.srv.store.Get("ephemeral-survivor"); !ok || survIP != "203.0.113.77" {
+		t.Fatalf("expected merge import to preserve unrelated ephemeral entry, got (%q, %v)", survIP, ok)
+	}
+}
+
+func verifyReplaceImportWipesEphemerals(t *testing.T, h *apiTestHarness) {
+	t.Helper()
+
+	h.srv.store.Set("ephemeral-temp", "203.0.113.88")
+	replaceRec := h.doJSON(http.MethodPost, "/api/v1/backup/import", map[string]any{
+		"mode": "replace",
+		"who": []map[string]any{
+			{"iam": "fresh", "ip": "198.51.100.250", "last_update": 1700000900},
+		},
+	})
+	assertAPIStatus(t, replaceRec, http.StatusOK, "POST /backup/import replace wipes ephemerals")
+
+	for _, gone := range []string{"ephemeral-survivor", "ephemeral-temp", "dup", "foo"} {
+		if gotIP, ok := h.srv.store.Get(gone); ok {
+			t.Fatalf("expected replace import to wipe %q from Store, still got (%q, true)", gone, gotIP)
+		}
+	}
+	if freshIP, ok := h.srv.store.Get("fresh"); !ok || freshIP != "198.51.100.250" {
+		t.Fatalf("Store.Get(fresh) = (%q, %v), want (198.51.100.250, true)", freshIP, ok)
+	}
+}
+
 func verifyAuditTrail(t *testing.T, h *apiTestHarness) {
 	t.Helper()
 
@@ -1066,12 +1134,18 @@ func TestAdminAPIAuthAndBasePathGuards(t *testing.T) {
 	unauthRec := httptest.NewRecorder()
 	h.mux.ServeHTTP(unauthRec, httptest.NewRequest(http.MethodGet, "/who/api/v1/overview", nil))
 	assertAPIStatus(t, unauthRec, http.StatusUnauthorized, "unauthenticated /who/api/v1/overview")
+	if gotCC := unauthRec.Header().Get("Cache-Control"); gotCC != "no-store" {
+		t.Fatalf("expected Cache-Control=no-store on 401 response, got %q", gotCC)
+	}
 
 	noCSRFReq := httptest.NewRequest(http.MethodPost, "/who/api/v1/records", strings.NewReader(`{"iam":"x"}`))
 	noCSRFReq.AddCookie(h.sessCookie)
 	noCSRFRec := httptest.NewRecorder()
 	h.mux.ServeHTTP(noCSRFRec, noCSRFReq)
 	assertAPIStatus(t, noCSRFRec, http.StatusForbidden, "missing CSRF on /who/api/v1/records")
+	if gotCC := noCSRFRec.Header().Get("Cache-Control"); gotCC != "no-store" {
+		t.Fatalf("expected Cache-Control=no-store on 403 response, got %q", gotCC)
+	}
 
 	okRec := h.doJSON(http.MethodGet, "/who/api/v1/overview", nil)
 	assertAPIStatus(t, okRec, http.StatusOK, "authenticated /who/api/v1/overview")

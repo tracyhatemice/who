@@ -420,8 +420,20 @@ func verifyImportMergeAndReplace(ctx context.Context, t *testing.T, db *storage.
 	}
 
 	mergePayload := maskedBackup
+	mergePayload.Who = append([]storage.BackupWhoEntry(nil), maskedBackup.Who...)
+	for i := range mergePayload.Who {
+		if mergePayload.Who[i].IAM == "alice" {
+			mergePayload.Who[i].LastUpdate = 0
+		}
+	}
 	mergePayload.Who = append(mergePayload.Who, storage.BackupWhoEntry{IAM: "bob", IP: "203.0.113.8"})
 	mustNoErr(t, db.ImportBackup(ctx, mergePayload, "merge"), "ImportBackup(merge)")
+
+	aliceAfterMerge, aliceErr := db.GetWhoRecord(ctx, "alice")
+	mustNoErr(t, aliceErr, "GetWhoRecord(alice) after merge")
+	if aliceAfterMerge.LastUpdate != 1700000111 {
+		t.Fatalf("expected merge with unchanged IP and LastUpdate=0 to preserve LastUpdate=1700000111, got %d", aliceAfterMerge.LastUpdate)
+	}
 
 	ddnsAfterMerge, err := db.ListDDNSRecords(ctx)
 	mustNoErr(t, err, "ListDDNSRecords after merge")
@@ -433,8 +445,11 @@ func verifyImportMergeAndReplace(ctx context.Context, t *testing.T, db *storage.
 	if len(whAfterMerge) != 1 || whAfterMerge[0].Headers["Authorization"] != "Bearer secret-tok" {
 		t.Fatalf("expected 1 webhook with preserved header after merge, got %+v", whAfterMerge)
 	}
-	_, bobErr := db.GetWhoRecord(ctx, "bob")
+	bobRec, bobErr := db.GetWhoRecord(ctx, "bob")
 	mustNoErr(t, bobErr, "GetWhoRecord(bob)")
+	if bobRec.LastUpdate <= 0 {
+		t.Fatalf("expected fresh merge insert with IP and LastUpdate=0 to set LastUpdate > 0, got %d", bobRec.LastUpdate)
+	}
 
 	replacePayload := storage.BackupPayload{
 		Who: []storage.BackupWhoEntry{{IAM: "charlie", IP: "192.0.2.55"}},

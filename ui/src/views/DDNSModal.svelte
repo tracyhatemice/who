@@ -413,8 +413,7 @@ async function handleSubmit(e) {
           {#if secretKey}
             <button
               type="button"
-              aria-pressed={showSecret}
-              aria-label="Show AWS secret key"
+              aria-label="{showSecret ? 'Hide' : 'Show'} AWS secret key"
               onclick={() => (showSecret = !showSecret)}
               class="text-xs font-medium text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60"
             >

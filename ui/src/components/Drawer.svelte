@@ -19,11 +19,13 @@ const descId = $derived(`${uid}-drawer-desc`);
 let dialogEl = $state(null);
 let sheetEl = $state(null);
 let closing = $state(false);
+let pressedOutside = false;
 
 $effect(() => {
   if (!dialogEl) return;
   if (open) {
     closing = false;
+    pressedOutside = false;
     if (!dialogEl.open) {
       dialogEl.showModal();
     }
@@ -58,10 +60,23 @@ function animateAndClose() {
     });
 }
 
+function isOutsideSheet(target) {
+  return Boolean(sheetEl && target instanceof Node && !sheetEl.contains(target));
+}
+
+function handlePointerDown(e) {
+  pressedOutside = isOutsideSheet(e.target);
+}
+
+function handlePointerUp(e) {
+  pressedOutside = pressedOutside && isOutsideSheet(e.target);
+}
+
 function handleBackdropClick(e) {
-  if (sheetEl && !sheetEl.contains(e.target)) {
+  if (pressedOutside && isOutsideSheet(e.target)) {
     animateAndClose();
   }
+  pressedOutside = false;
 }
 
 function handleCancel(e) {
@@ -74,6 +89,7 @@ function handleCancel(e) {
 function handleNativeClose() {
   if (dialogEl) dialogEl.returnValue = "";
   closing = false;
+  pressedOutside = false;
   const wasOpen = open;
   open = false;
   if (wasOpen) onclose?.();
@@ -84,6 +100,11 @@ function handleNativeClose() {
   bind:this={dialogEl}
   aria-labelledby={titleId}
   aria-describedby={description ? descId : undefined}
+  onpointerdown={handlePointerDown}
+  onpointerup={handlePointerUp}
+  onpointercancel={() => {
+    pressedOutside = false;
+  }}
   onclick={handleBackdropClick}
   oncancel={handleCancel}
   onclose={handleNativeClose}

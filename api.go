@@ -974,7 +974,10 @@ func (s *Server) handleAPISyncRecord(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ip, _ := s.store.Get(iam)
+	var ip string
+	if s.store != nil {
+		ip, _ = s.store.Get(iam)
+	}
 	histID, err := s.TriggerManualSync(context.WithoutCancel(r.Context()), iam, "sync", getClientIP(r))
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, err.Error())
@@ -1187,7 +1190,11 @@ func (s *Server) handleAPITestDDNS(w http.ResponseWriter, r *http.Request) {
 		_ = s.ReloadFromDB(ctx)
 		disp = s.currentDDNS()
 	}
-	res, _ := disp.RunSingle(id, 0, ip)
+	res, runErr := disp.RunSingle(id, 0, ip)
+	if runErr != nil && res.Status == "" {
+		res.Status = "error"
+		res.Error = runErr.Error()
+	}
 
 	s.recordAdminAudit(
 		r,
@@ -1390,7 +1397,11 @@ func (s *Server) handleAPITestWebhook(w http.ResponseWriter, r *http.Request) {
 		_ = s.ReloadFromDB(ctx)
 		disp = s.currentWebhook()
 	}
-	res, _ := disp.SendSingle(id, 0, row.IAM, ip)
+	res, runErr := disp.SendSingle(id, 0, row.IAM, ip)
+	if runErr != nil && res.Status == "" {
+		res.Status = "error"
+		res.Error = runErr.Error()
+	}
 
 	s.recordAdminAudit(
 		r,
@@ -2032,11 +2043,6 @@ func (s *Server) applyBackupImport(
 	payload storage.BackupPayload,
 	mode, clientIP string,
 ) error {
-	prevWho, err := s.db.ListWhoRecords(ctx)
-	if err != nil {
-		return err
-	}
-
 	s.configMu.Lock()
 	var prevSnap map[string]StoreSnapshot
 	if s.store != nil {
@@ -2053,7 +2059,7 @@ func (s *Server) applyBackupImport(
 		return err
 	}
 
-	diffs := s.syncStoreAfterImportLocked(prevWho, afterWho, payload.Who, prevSnap, mode)
+	diffs := s.syncStoreAfterImportLocked(afterWho, payload.Who, prevSnap, mode)
 	s.configMu.Unlock()
 
 	for _, diff := range diffs {
@@ -2067,7 +2073,7 @@ func (s *Server) applyBackupImport(
 }
 
 func (s *Server) syncStoreAfterImportLocked(
-	prevWho, afterWho []storage.WhoRecord,
+	afterWho []storage.WhoRecord,
 	imported []storage.BackupWhoEntry,
 	prevSnap map[string]StoreSnapshot,
 	mode string,
@@ -2076,45 +2082,56 @@ func (s *Server) syncStoreAfterImportLocked(
 		return nil
 	}
 	if mode == "replace" {
-		for i := range prevWho {
-			s.store.Delete(prevWho[i].IAM)
+		for name := range prevSnap {
+			s.store.Delete(name)
 		}
 	}
 
 	afterByIAM := make(map[string]storage.WhoRecord, len(afterWho))
 	for i := range afterWho {
-		afterByIAM[afterWho[i].IAM] = afterWho[i]
+		rec := afterWho[i]
+		afterByIAM[rec.IAM] = rec
+		if rec.IsAlias || rec.IP == "" {
+			s.store.Delete(rec.IAM)
+			continue
+		}
+		s.store.Load(rec.IAM, rec.IP, rec.LastUpdate)
 	}
 
+	return collectImportedIPDiffs(afterByIAM, imported, prevSnap)
+}
+
+func collectImportedIPDiffs(
+	afterByIAM map[string]storage.WhoRecord,
+	imported []storage.BackupWhoEntry,
+	prevSnap map[string]StoreSnapshot,
+) []importedIPDiff {
+	seen := make(map[string]struct{}, len(imported))
 	var diffs []importedIPDiff
 	now := time.Now().Unix()
 	for _, entry := range imported {
 		if entry.IAM == "" {
 			continue
 		}
-		if len(entry.Alias) > 0 {
-			s.store.Delete(entry.IAM)
+		if _, dup := seen[entry.IAM]; dup {
 			continue
 		}
-		if entry.IP == "" {
+		seen[entry.IAM] = struct{}{}
+
+		stored, ok := afterByIAM[entry.IAM]
+		if !ok || stored.IsAlias || stored.IP == "" || stored.IP == prevSnap[entry.IAM].IP {
 			continue
 		}
-		ts := entry.LastUpdate
-		if stored, ok := afterByIAM[entry.IAM]; ok && stored.LastUpdate > 0 {
-			ts = stored.LastUpdate
-		}
+		ts := stored.LastUpdate
 		if ts <= 0 {
 			ts = now
 		}
-		s.store.Load(entry.IAM, entry.IP, ts)
-		if prevSnap[entry.IAM].IP != entry.IP {
-			diffs = append(diffs, importedIPDiff{
-				iam:   entry.IAM,
-				oldIP: prevSnap[entry.IAM].IP,
-				newIP: entry.IP,
-				ts:    ts,
-			})
-		}
+		diffs = append(diffs, importedIPDiff{
+			iam:   entry.IAM,
+			oldIP: prevSnap[entry.IAM].IP,
+			newIP: stored.IP,
+			ts:    ts,
+		})
 	}
 	return diffs
 }

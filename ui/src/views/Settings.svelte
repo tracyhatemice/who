@@ -52,7 +52,7 @@ let retentionFormEl = $state(null);
 let savedSettings = $state(null);
 let accessDays = $state("30");
 let auditDays = $state("90");
-let historyDays = $state("90");
+let historyDays = $state("0");
 let retentionTouched = $state({});
 let retentionErrors = $state({});
 let loadingSettings = $state(true);
@@ -101,7 +101,7 @@ async function loadAll(preserveDirty = false) {
     if (!wasDirty) {
       accessDays = String(s.accessLogRetentionDays ?? 30);
       auditDays = String(s.auditLogRetentionDays ?? 90);
-      historyDays = String(s.ipHistoryRetentionDays ?? 90);
+      historyDays = String(s.ipHistoryRetentionDays ?? 0);
       retentionTouched = {};
       retentionErrors = {};
     }
@@ -344,7 +344,27 @@ async function handleFileChange(e) {
     if (!json || typeof json !== "object" || Array.isArray(json)) {
       throw new Error("Backup file must be a JSON object.");
     }
-    const root = json.backup && typeof json.backup === "object" ? json.backup : json;
+    const arrayKeys = ["who", "ddns", "webhooks", "touch"];
+    const hasBackupObj =
+      "backup" in json &&
+      json.backup !== null &&
+      typeof json.backup === "object" &&
+      !Array.isArray(json.backup);
+    if ("backup" in json && !hasBackupObj) {
+      throw new Error('Backup "backup" field must be a JSON object.');
+    }
+    const root = hasBackupObj ? json.backup : json;
+    for (const key of arrayKeys) {
+      if (root[key] !== undefined && root[key] !== null && !Array.isArray(root[key])) {
+        throw new Error(`Backup "${key}" field must be an array.`);
+      }
+    }
+    const hasRecognizedArrayKey = arrayKeys.some((key) => Array.isArray(root[key]));
+    if (Object.keys(json).length > 0 && !hasRecognizedArrayKey && !(hasBackupObj && Object.keys(root).length === 0)) {
+      throw new Error(
+        'Unrecognized backup JSON: expected at least one of "who", "ddns", "webhooks", or "touch" arrays.',
+      );
+    }
     parsedBackup = {
       who: Array.isArray(root.who) ? root.who : [],
       ddns: Array.isArray(root.ddns) ? root.ddns : [],

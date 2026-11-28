@@ -778,12 +778,15 @@ func importWhoTx(ctx context.Context, tx *sql.Tx, entries []BackupWhoEntry, now 
 		}
 
 		ip := e.IP
-		lastUpdate := e.LastUpdate
-		if isAlias {
+		insertLastUpdate := e.LastUpdate
+		switch {
+		case isAlias:
 			ip = ""
-			lastUpdate = 0
-		} else if ip != "" && lastUpdate <= 0 {
-			lastUpdate = now
+			insertLastUpdate = 0
+		case ip != "" && insertLastUpdate <= 0:
+			insertLastUpdate = now
+		case insertLastUpdate < 0:
+			insertLastUpdate = 0
 		}
 
 		if _, execErr := tx.ExecContext(
@@ -796,7 +799,8 @@ func importWhoTx(ctx context.Context, tx *sql.Tx, entries []BackupWhoEntry, now 
 				alias_json = excluded.alias_json,
 				last_update = CASE
 					WHEN excluded.is_alias = 1 THEN 0
-					WHEN excluded.last_update > 0 THEN excluded.last_update
+					WHEN ? > 0 THEN ?
+					WHEN excluded.ip != who_entries.ip AND excluded.ip != '' THEN ?
 					ELSE who_entries.last_update
 				END,
 				updated_at = excluded.updated_at`,
@@ -804,8 +808,11 @@ func importWhoTx(ctx context.Context, tx *sql.Tx, entries []BackupWhoEntry, now 
 			ip,
 			boolToInt(isAlias),
 			string(aliasBytes),
-			lastUpdate,
+			insertLastUpdate,
 			now,
+			now,
+			e.LastUpdate,
+			e.LastUpdate,
 			now,
 		); execErr != nil {
 			return execErr
