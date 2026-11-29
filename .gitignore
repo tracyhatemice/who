@@ -2,7 +2,11 @@
 vendor/
 /whoami
 /who
-dist/
+/dist/
 config.json
+/data/
+*.db
+*.db-shm
+*.db-wal
 .claude
 docs/

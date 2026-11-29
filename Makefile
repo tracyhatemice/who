@@ -1,11 +1,14 @@
-.PHONY: default check test build image
+.PHONY: default ui check test build image
 
 IMAGE_NAME := ghcr.io/tracyhatemice/who
 
 default: check test build
 
-build:
-	CGO_ENABLED=0 go build -a --trimpath --installsuffix cgo --ldflags="-s" -o who
+ui:
+	pnpm --dir ui install --frozen-lockfile && pnpm --dir ui run build
+
+build: ui
+	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o who .
 
 test:
 	go test -v -cover ./...

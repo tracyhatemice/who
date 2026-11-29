@@ -15,7 +15,7 @@ import (
 
 const route53Host = "route53.amazonaws.com"
 
-// XML structures for Route53 API
+// XML structures for Route53 API.
 type changeRequest struct {
 	XMLName     xml.Name    `xml:"ChangeResourceRecordSetsRequest"`
 	XMLNS       string      `xml:"xmlns,attr"`
@@ -42,11 +42,12 @@ type resourceRecord struct {
 	Value string `xml:"Value"`
 }
 
-// Route53 implements the Provider interface for AWS Route53.
+// Route53 implements Provider and StatusProvider for AWS Route53.
 type Route53 struct {
 	accessKey string
 	secretKey string
 	zoneID    string
+	endpoint  string
 	client    *http.Client
 }
 
@@ -60,8 +61,20 @@ func NewRoute53(accessKey, secretKey, zoneID string) *Route53 {
 	}
 }
 
+// SetEndpoint overrides the base URL (default "https://route53.amazonaws.com"),
+// primarily for testing against a local httptest.Server.
+func (r *Route53) SetEndpoint(baseURL string) {
+	r.endpoint = strings.TrimRight(baseURL, "/")
+}
+
 // Update implements Provider.Update for Route53.
 func (r *Route53) Update(domain, ip string, ttl int) error {
+	_, err := r.UpdateWithStatus(domain, ip, ttl)
+	return err
+}
+
+// UpdateWithStatus executes the Route53 UPSERT request and returns the HTTP status code.
+func (r *Route53) UpdateWithStatus(domain, ip string, ttl int) (int, error) {
 	// Determine record type based on IP format
 	recordType := "A"
 	if strings.Contains(ip, ":") {
@@ -71,14 +84,19 @@ func (r *Route53) Update(domain, ip string, ttl int) error {
 	// Build the XML payload for UPSERT
 	body, err := r.buildChangeXML(domain, ip, recordType, ttl)
 	if err != nil {
-		return fmt.Errorf("building XML: %w", err)
+		return 0, fmt.Errorf("building XML: %w", err)
+	}
+
+	base := r.endpoint
+	if base == "" {
+		base = "https://" + route53Host
 	}
 
 	// Build the request
-	url := fmt.Sprintf("https://%s/2013-04-01/hostedzone/%s/rrset", route53Host, r.zoneID)
-	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
+	reqURL := fmt.Sprintf("%s/2013-04-01/hostedzone/%s/rrset", base, r.zoneID)
+	req, err := http.NewRequest(http.MethodPost, reqURL, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("creating request: %w", err)
+		return 0, fmt.Errorf("creating request: %w", err)
 	}
 
 	// Sign the request with AWS v4 signature
@@ -87,22 +105,23 @@ func (r *Route53) Update(domain, ip string, ttl int) error {
 	// Execute request
 	resp, err := r.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("executing request: %w", err)
+		return 0, fmt.Errorf("executing request: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode >= 300 {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		respBody, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("route53 returned %d: %s", resp.StatusCode, string(respBody))
+		return resp.StatusCode, fmt.Errorf("route53 returned %d: %s", resp.StatusCode, string(respBody))
 	}
 
-	return nil
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return resp.StatusCode, nil
 }
 
 func (r *Route53) buildChangeXML(domain, ip, recordType string, ttl int) ([]byte, error) {
 	// Ensure domain ends with a dot (FQDN)
 	if !strings.HasSuffix(domain, ".") {
-		domain = domain + "."
+		domain += "."
 	}
 
 	req := changeRequest{
@@ -131,9 +150,15 @@ func (r *Route53) signRequest(req *http.Request, payload []byte) {
 	dateStamp := now.Format("20060102")
 	amzDate := now.Format("20060102T150405Z")
 
+	host := req.URL.Host
+	if host == "" {
+		host = route53Host
+	}
+
 	// Required headers
+	req.Host = host
 	req.Header.Set("Content-Type", "text/xml")
-	req.Header.Set("Host", route53Host)
+	req.Header.Set("Host", host)
 	req.Header.Set("X-Amz-Date", amzDate)
 
 	// AWS v4 signature calculation

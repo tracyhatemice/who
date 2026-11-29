@@ -1,0 +1,271 @@
+import {
+  fetchAuthStatus,
+  logoutRequest,
+  setUnauthorizedHandler,
+} from "./api.js";
+
+export const NAV_ITEMS = [
+  {
+    id: "overview",
+    label: "Overview",
+    icon: "dashboard",
+    chord: "o",
+    group: "monitor",
+    description: "Real-time record status, 24-hour request volume, and side-effect health.",
+  },
+  {
+    id: "records",
+    label: "Records & Aliases",
+    icon: "globe",
+    chord: "r",
+    group: "monitor",
+    description: "Manage persisted IAM hosts, multi-record aliases, ephemeral entries, and bearer tokens.",
+  },
+  {
+    id: "integrations",
+    label: "DDNS & Webhooks",
+    icon: "share",
+    chord: "i",
+    group: "automate",
+    description: "Route53 DNS zones and outbound HTTP webhooks triggered on IP changes.",
+  },
+  {
+    id: "touch",
+    label: "Touch Files",
+    icon: "file",
+    chord: "t",
+    group: "automate",
+    description: "Local JSON mirror files written atomically when records or aliases change.",
+  },
+  {
+    id: "access",
+    label: "Access Log",
+    icon: "activity",
+    chord: "e",
+    group: "observe",
+    description: "Searchable HTTP request log across /whoami, /iam, and /whois endpoints.",
+  },
+  {
+    id: "audit",
+    label: "Audit Log",
+    icon: "shield",
+    chord: "a",
+    group: "observe",
+    description: "Administrative mutations, token rotations, backups, and OIDC sign-in events.",
+  },
+  {
+    id: "settings",
+    label: "Settings & Backup",
+    icon: "settings",
+    chord: "s",
+    group: "system",
+    description: "Log retention policies, active admin sessions, and config.json-compatible backups.",
+  },
+];
+
+const VALID_VIEWS = new Set(NAV_ITEMS.map((item) => item.id));
+
+export const CHORD_MAP = Object.fromEntries(
+  NAV_ITEMS.map((item) => [item.chord, item.id]),
+);
+
+const AUTH_ERROR_MESSAGES = {
+  access_denied:
+    "Access denied: your OIDC account is not on the administrator allowlist or its email is unverified.",
+  invalid_state:
+    "Sign-in expired or state verification failed. Start a fresh OIDC login to continue.",
+  auth_failed:
+    "Authentication failed while communicating with your OIDC identity provider.",
+};
+
+export const app = $state({
+  ready: false,
+  oidcEnabled: true,
+  authenticated: false,
+  user: null,
+  authError: "",
+  route: { view: "overview" },
+  sidebarOpen: true,
+  mobileMenuOpen: false,
+  theme: "system",
+  resolvedTheme: "light",
+  chord: null,
+  focusHeading: false,
+  drawerIam: null,
+  createRecordOpen: false,
+  dataVersion: 0,
+});
+
+setUnauthorizedHandler(() => {
+  app.authenticated = false;
+  app.user = null;
+  app.drawerIam = null;
+});
+
+export function bumpDataVersion() {
+  app.dataVersion += 1;
+}
+
+function systemPrefersDark() {
+  return (
+    typeof window !== "undefined" &&
+    window.matchMedia("(prefers-color-scheme: dark)").matches
+  );
+}
+
+function readStoredTheme() {
+  try {
+    const v = localStorage.getItem("who_theme");
+    if (v === "light" || v === "dark") return v;
+  } catch {}
+  return "system";
+}
+
+function applyThemeState(pref) {
+  app.theme = pref;
+  const isDark = pref === "dark" || (pref === "system" && systemPrefersDark());
+  app.resolvedTheme = isDark ? "dark" : "light";
+  if (typeof document !== "undefined") {
+    const meta = document.querySelector('meta[name="color-scheme"]');
+    if (meta) {
+      meta.content = pref === "system" ? "light dark" : pref;
+    }
+    document.documentElement.classList.toggle("dark", isDark);
+  }
+}
+
+// Two-state space-constrained toggle per modern-web-guidance `dark-mode-toggle`:
+// flips the currently rendered scheme; if the target matches the OS preference,
+// clears the stored override so future OS schedule changes are respected.
+export function toggleTheme() {
+  const target = app.resolvedTheme === "dark" ? "light" : "dark";
+  const sys = systemPrefersDark() ? "dark" : "light";
+  const nextPref = target === sys ? "system" : target;
+  setTheme(nextPref);
+}
+
+export function setTheme(pref) {
+  const normalized = pref === "light" || pref === "dark" ? pref : "system";
+  try {
+    if (normalized === "system") {
+      localStorage.removeItem("who_theme");
+    } else {
+      localStorage.setItem("who_theme", normalized);
+    }
+  } catch {}
+  applyThemeState(normalized);
+}
+
+export function parseHash() {
+  if (typeof location === "undefined") return { view: "overview" };
+  const raw = location.hash.replace(/^#\/?/, "").split("?")[0];
+  const [first, second] = raw.split("/");
+  const view = VALID_VIEWS.has(first) ? first : "overview";
+  return {
+    view,
+    sub: second ? decodeURIComponent(second) : null,
+  };
+}
+
+export function navigate(target) {
+  const next = typeof target === "string" ? { view: target } : target;
+  const view = VALID_VIEWS.has(next.view) ? next.view : "overview";
+  const hash = `#/${view}${next.sub ? `/${encodeURIComponent(next.sub)}` : ""}`;
+  if (typeof location !== "undefined" && location.hash !== hash) {
+    history.pushState(null, "", hash);
+  }
+  app.focusHeading = true;
+  app.mobileMenuOpen = false;
+  app.route = parseHash();
+  document.getElementById("main")?.scrollTo({ top: 0 });
+}
+
+export function openRecordDrawer(iam) {
+  if (!iam) return;
+  app.drawerIam = iam;
+}
+
+export function closeRecordDrawer() {
+  app.drawerIam = null;
+}
+
+function consumeAuthErrorFromQuery() {
+  if (typeof window === "undefined") return;
+  const params = new URLSearchParams(window.location.search);
+  const code = params.get("auth_error");
+  if (!code) return;
+  app.authError =
+    AUTH_ERROR_MESSAGES[code] || `Authentication error: ${code}`;
+  params.delete("auth_error");
+  const cleanSearch = params.toString();
+  const nextUrl =
+    window.location.pathname +
+    (cleanSearch ? `?${cleanSearch}` : "") +
+    window.location.hash;
+  history.replaceState(null, "", nextUrl);
+}
+
+export async function refreshAuth() {
+  try {
+    const status = await fetchAuthStatus();
+    app.oidcEnabled = Boolean(status.oidcEnabled);
+    app.authenticated = Boolean(status.authenticated);
+    app.user = status.user ?? null;
+    if (app.authenticated) {
+      app.authError = "";
+    }
+  } catch (err) {
+    app.authError =
+      err?.message || "Unable to reach the server authentication endpoint.";
+  } finally {
+    app.ready = true;
+  }
+}
+
+export async function signOut() {
+  try {
+    await logoutRequest();
+  } catch {}
+  app.authenticated = false;
+  app.user = null;
+  app.drawerIam = null;
+}
+
+let initialized = false;
+
+export async function initApp() {
+  if (initialized) return;
+  initialized = true;
+
+  applyThemeState(readStoredTheme());
+
+  if (typeof window !== "undefined") {
+    const mql = window.matchMedia("(prefers-color-scheme: dark)");
+    mql.addEventListener("change", () => {
+      if (app.theme === "system") {
+        applyThemeState("system");
+      }
+    });
+    window.addEventListener("storage", (e) => {
+      if (e.key === "who_theme") {
+        applyThemeState(readStoredTheme());
+      }
+    });
+    window.addEventListener("hashchange", () => {
+      app.route = parseHash();
+    });
+    window.addEventListener("popstate", () => {
+      app.focusHeading = true;
+      app.route = parseHash();
+    });
+  }
+
+  consumeAuthErrorFromQuery();
+  app.route = parseHash();
+  if (!location.hash || location.hash === "#" || location.hash === "#/") {
+    history.replaceState(null, "", "#/overview");
+    app.route = { view: "overview", sub: null };
+  }
+
+  await refreshAuth();
+}

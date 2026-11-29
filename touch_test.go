@@ -1,11 +1,14 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
+
+	"github.com/tracyhatemice/who/internal/storage"
 )
 
 func readTouchRecord(t *testing.T, path string) TouchRecord {
@@ -141,5 +144,89 @@ func TestTouchEntriesForName(t *testing.T) {
 	want := []string{"/tmp/julia.json", "/tmp/juliav4.json"}
 	if !reflect.DeepEqual(paths, want) {
 		t.Errorf("touchEntriesFor(juliav4) paths = %v, want %v", paths, want)
+	}
+}
+
+func assertLatestDelivery(t *testing.T, db *storage.DB, key, wantStatus string) storage.DeliveryLogEntry {
+	t.Helper()
+	latest, err := db.LatestDeliveriesByTarget(context.Background())
+	if err != nil {
+		t.Fatalf("LatestDeliveriesByTarget: %v", err)
+	}
+	got, ok := latest[key]
+	if !ok || got.Status != wantStatus {
+		t.Fatalf("delivery[%q] = %+v (exists=%v), want status %q", key, got, ok, wantStatus)
+	}
+	return got
+}
+
+func TestTouchSkipsDisabledAndWriteTouchSingleRecordsDelivery(t *testing.T) {
+	ctx := context.Background()
+	db, _ := openAccessLogTestDB(t)
+
+	dir := t.TempDir()
+	enabledPath := filepath.Join(dir, "enabled.json")
+	disabledPath := filepath.Join(dir, "disabled.json")
+
+	row, err := db.CreateTouchRecord(ctx, storage.TouchRecordRow{
+		IAM:     "alice",
+		Path:    disabledPath,
+		Enabled: false,
+	})
+	if err != nil {
+		t.Fatalf("CreateTouchRecord: %v", err)
+	}
+
+	srv := &Server{
+		db:      db,
+		store:   NewStore(),
+		aliases: map[string][]string{},
+		touch: []TouchEntry{
+			{ID: 10, IAM: "alice", Path: enabledPath, Disabled: false},
+			{ID: row.ID, IAM: "alice", Path: disabledPath, Disabled: true},
+		},
+	}
+	srv.store.Load("alice", "203.0.113.50", 12345)
+
+	// Disabled entries are skipped in startup writeAllTouchFiles and touchEntriesFor.
+	srv.writeAllTouchFiles()
+	if _, statErr := os.Stat(enabledPath); statErr != nil {
+		t.Fatalf("enabled touch file should exist: %v", statErr)
+	}
+	if _, statErr := os.Stat(disabledPath); statErr == nil {
+		t.Fatal("disabled touch file should be skipped by writeAllTouchFiles")
+	}
+
+	affected := srv.touchEntriesFor("alice")
+	if len(affected) != 1 || affected[0].Path != enabledPath {
+		t.Fatalf("touchEntriesFor(alice) = %+v, want only enabled entry", affected)
+	}
+
+	// WriteTouchSingle writes on demand even when Disabled and records delivery_logs.
+	if writeErr := srv.WriteTouchSingle(TouchEntry{
+		ID:       row.ID,
+		IAM:      "alice",
+		Path:     disabledPath,
+		Disabled: true,
+	}, 0); writeErr != nil {
+		t.Fatalf("WriteTouchSingle: %v", writeErr)
+	}
+	rec := readTouchRecord(t, disabledPath)
+	if !reflect.DeepEqual(rec.IP, []string{"203.0.113.50"}) {
+		t.Fatalf("unexpected touch record: %+v", rec)
+	}
+	gotDeliv := assertLatestDelivery(t, db, "touch:1", "ok")
+	if gotDeliv.Target != disabledPath {
+		t.Fatalf("delivery target = %q, want %q", gotDeliv.Target, disabledPath)
+	}
+
+	// WriteTouchSingle records error status when file write fails.
+	badPath := filepath.Join(dir, "missing-dir", "fail.json")
+	if writeErr := srv.WriteTouchSingle(TouchEntry{ID: 99, IAM: "alice", Path: badPath}, 0); writeErr == nil {
+		t.Fatal("expected error writing to missing parent directory")
+	}
+	errDeliv := assertLatestDelivery(t, db, "touch:99", "error")
+	if errDeliv.Error == "" {
+		t.Fatalf("expected non-empty error message on failed touch delivery: %+v", errDeliv)
 	}
 }

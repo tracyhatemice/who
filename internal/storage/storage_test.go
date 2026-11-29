@@ -1,0 +1,931 @@
+package storage_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"path/filepath"
+	"reflect"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/tracyhatemice/who/internal/storage"
+)
+
+func openTestDB(t *testing.T) *storage.DB {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "nested-data")
+	db, err := storage.Open(dir)
+	mustNoErr(t, err, "storage.Open")
+	t.Cleanup(func() {
+		if closeErr := db.Close(); closeErr != nil {
+			t.Errorf("db.Close: %v", closeErr)
+		}
+	})
+	return db
+}
+
+func mustNoErr(t *testing.T, err error, label string) {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("%s: %v", label, err)
+	}
+}
+
+func mustNotFound(t *testing.T, err error, label string) {
+	t.Helper()
+	if !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("%s: expected ErrNotFound, got %v", label, err)
+	}
+}
+
+func TestOpenCloseDBSizeAndReopenIdempotent(t *testing.T) {
+	if _, err := storage.Open(""); err == nil {
+		t.Fatal("expected error for empty dataDir")
+	}
+
+	var nilDB *storage.DB
+	mustNoErr(t, nilDB.Close(), "nil Close")
+
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "state")
+
+	db1, err := storage.Open(dir)
+	mustNoErr(t, err, "first Open")
+
+	mustNoErr(t, db1.UpsertWhoRecord(ctx, storage.WhoRecord{
+		IAM:        "alice",
+		IP:         "198.51.100.1",
+		LastUpdate: 1700000100,
+	}), "UpsertWhoRecord")
+
+	size, err := db1.DBSize()
+	mustNoErr(t, err, "DBSize")
+	if size <= 0 {
+		t.Fatalf("expected DBSize > 0, got %d", size)
+	}
+	mustNoErr(t, db1.Close(), "first Close")
+
+	db2, err := storage.Open(dir)
+	mustNoErr(t, err, "second Open")
+	defer func() { _ = db2.Close() }()
+
+	rec, err := db2.GetWhoRecord(ctx, "alice")
+	mustNoErr(t, err, "GetWhoRecord after reopen")
+	if rec.IP != "198.51.100.1" || rec.LastUpdate != 1700000100 {
+		t.Fatalf("unexpected reopened record: %+v", rec)
+	}
+}
+
+func TestSeedIfEmptyRunsOnce(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t)
+
+	rawLegacyConfig := `{
+		"who": [
+			{"iam": "juliav4", "ip": "198.51.100.10", "last_update": 1700000001},
+			{"iam": "juliav6"},
+			{"iam": "julia", "alias": ["juliav4", "juliav6"]}
+		],
+		"ddns": [{
+			"provider": "route53",
+			"domain": "julia.example.com",
+			"ip_version": "ipv4",
+			"iam": "juliav4",
+			"access_key": "AKIAEXAMPLE",
+			"secret_key": "secret-123",
+			"zone_id": "Z123",
+			"ttl": 300
+		}],
+		"webhooks": [{
+			"iam": "juliav4",
+			"url": "https://example.com/hook",
+			"method": "POST",
+			"headers": {"Authorization": "Bearer hook-secret"}
+		}],
+		"touch": [
+			{"iam": "julia", "path": "/var/run/who/julia.json"}
+		]
+	}`
+
+	var payload storage.BackupPayload
+	mustNoErr(t, json.Unmarshal([]byte(rawLegacyConfig), &payload), "unmarshal legacy config")
+
+	seeded, err := db.SeedIfEmpty(ctx, payload)
+	mustNoErr(t, err, "first SeedIfEmpty")
+	if !seeded {
+		t.Fatal("expected first SeedIfEmpty to return seeded=true")
+	}
+
+	verifySeededState(ctx, t, db)
+
+	// Second call must be a no-op returning seeded=false even if payload differs.
+	secondPayload := storage.BackupPayload{
+		Who: []storage.BackupWhoEntry{{IAM: "intruder", IP: "203.0.113.99"}},
+	}
+	seededAgain, err := db.SeedIfEmpty(ctx, secondPayload)
+	mustNoErr(t, err, "second SeedIfEmpty")
+	if seededAgain {
+		t.Fatal("expected second SeedIfEmpty to return seeded=false")
+	}
+	_, lookupErr := db.GetWhoRecord(ctx, "intruder")
+	mustNotFound(t, lookupErr, "GetWhoRecord(intruder)")
+}
+
+func verifySeededState(ctx context.Context, t *testing.T, db *storage.DB) {
+	t.Helper()
+
+	whoList, err := db.ListWhoRecords(ctx)
+	mustNoErr(t, err, "ListWhoRecords")
+	if len(whoList) != 3 {
+		t.Fatalf("expected 3 who records, got %d", len(whoList))
+	}
+
+	juliaAlias, err := db.GetWhoRecord(ctx, "julia")
+	mustNoErr(t, err, "GetWhoRecord(julia)")
+	if !juliaAlias.IsAlias || !reflect.DeepEqual(juliaAlias.Alias, []string{"juliav4", "juliav6"}) {
+		t.Fatalf("unexpected alias record: %+v", juliaAlias)
+	}
+
+	juliav4, err := db.GetWhoRecord(ctx, "juliav4")
+	mustNoErr(t, err, "GetWhoRecord(juliav4)")
+	if juliav4.IP != "198.51.100.10" || juliav4.LastUpdate != 1700000001 || juliav4.IsAlias {
+		t.Fatalf("unexpected juliav4 record: %+v", juliav4)
+	}
+
+	ddnsList, err := db.ListDDNSRecords(ctx)
+	mustNoErr(t, err, "ListDDNSRecords")
+	if len(ddnsList) != 1 || !ddnsList[0].Enabled || ddnsList[0].SecretKey != "secret-123" {
+		t.Fatalf("unexpected ddns records: %+v", ddnsList)
+	}
+
+	whList, err := db.ListWebhookRecords(ctx)
+	mustNoErr(t, err, "ListWebhookRecords")
+	if len(whList) != 1 || !whList[0].Enabled || whList[0].Headers["Authorization"] != "Bearer hook-secret" {
+		t.Fatalf("unexpected webhook records: %+v", whList)
+	}
+
+	touchList, err := db.ListTouchRecords(ctx)
+	mustNoErr(t, err, "ListTouchRecords")
+	if len(touchList) != 1 || !touchList[0].Enabled || touchList[0].Path != "/var/run/who/julia.json" {
+		t.Fatalf("unexpected touch records: %+v", touchList)
+	}
+}
+
+func TestWhoTouchAndSettingsCRUD(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t)
+
+	settings, err := db.GetSettings(ctx)
+	mustNoErr(t, err, "GetSettings")
+	if settings != storage.DefaultSettings() {
+		t.Fatalf("unexpected default settings: %+v", settings)
+	}
+
+	if negErr := db.UpdateSettings(ctx, storage.Settings{AccessLogRetentionDays: -1}); negErr == nil {
+		t.Fatal("expected error for negative retention days")
+	}
+
+	wantSettings := storage.Settings{
+		AccessLogRetentionDays: 14,
+		AuditLogRetentionDays:  60,
+		IPHistoryRetentionDays: 180,
+	}
+	mustNoErr(t, db.UpdateSettings(ctx, wantSettings), "UpdateSettings")
+	updatedSettings, err := db.GetSettings(ctx)
+	mustNoErr(t, err, "GetSettings after update")
+	if updatedSettings != wantSettings {
+		t.Fatalf("unexpected updated settings: %+v", updatedSettings)
+	}
+
+	exerciseWhoAndTouchCRUD(ctx, t, db)
+}
+
+func exerciseWhoAndTouchCRUD(ctx context.Context, t *testing.T, db *storage.DB) {
+	t.Helper()
+
+	if emptyErr := db.UpsertWhoRecord(ctx, storage.WhoRecord{}); emptyErr == nil {
+		t.Fatal("expected error for empty iam")
+	}
+
+	mustNoErr(t, db.UpsertWhoRecord(ctx, storage.WhoRecord{IAM: "router", IP: "192.0.2.1"}), "UpsertWhoRecord")
+	mustNoErr(t, db.SetWhoTokenHash(ctx, "router", "deadbeef"), "SetWhoTokenHash")
+	mustNoErr(t, db.UpdateWhoIP(ctx, "router", "192.0.2.2", 1700000500), "UpdateWhoIP")
+	mustNoErr(t, db.UpsertWhoRecord(ctx, storage.WhoRecord{
+		IAM:        "router",
+		IP:         "192.0.2.3",
+		LastUpdate: 1700000600,
+	}), "UpsertWhoRecord update")
+
+	router, err := db.GetWhoRecord(ctx, "router")
+	mustNoErr(t, err, "GetWhoRecord")
+	if router.IP != "192.0.2.3" || router.LastUpdate != 1700000600 || router.TokenHash != "deadbeef" {
+		t.Fatalf("unexpected router record: %+v", router)
+	}
+
+	mustNoErr(t, db.DeleteWhoRecord(ctx, "router"), "DeleteWhoRecord")
+	_, getWhoErr := db.GetWhoRecord(ctx, "router")
+	mustNotFound(t, getWhoErr, "GetWhoRecord after delete")
+	mustNotFound(t, db.DeleteWhoRecord(ctx, "router"), "DeleteWhoRecord missing")
+	mustNotFound(t, db.UpdateWhoIP(ctx, "router", "192.0.2.9", 0), "UpdateWhoIP missing")
+	mustNotFound(t, db.SetWhoTokenHash(ctx, "router", ""), "SetWhoTokenHash missing")
+
+	touchRec, err := db.CreateTouchRecord(ctx, storage.TouchRecordRow{
+		IAM:     "router",
+		Path:    "/tmp/router.json",
+		Enabled: true,
+	})
+	mustNoErr(t, err, "CreateTouchRecord")
+
+	touchRec.Path = "/tmp/router-v2.json"
+	touchRec.Enabled = false
+	mustNoErr(t, db.UpdateTouchRecord(ctx, touchRec), "UpdateTouchRecord")
+
+	gotTouch, err := db.GetTouchRecord(ctx, touchRec.ID)
+	mustNoErr(t, err, "GetTouchRecord")
+	if gotTouch.Path != "/tmp/router-v2.json" || gotTouch.Enabled {
+		t.Fatalf("unexpected touch record: %+v", gotTouch)
+	}
+
+	mustNoErr(t, db.DeleteTouchRecord(ctx, touchRec.ID), "DeleteTouchRecord")
+	_, getTouchErr := db.GetTouchRecord(ctx, touchRec.ID)
+	mustNotFound(t, getTouchErr, "GetTouchRecord after delete")
+	mustNotFound(t, db.UpdateTouchRecord(ctx, touchRec), "UpdateTouchRecord missing")
+	mustNotFound(t, db.DeleteTouchRecord(ctx, touchRec.ID), "DeleteTouchRecord missing")
+}
+
+func TestMaskedSecretPreservedOnUpdate(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t)
+
+	ddnsRec, err := db.CreateDDNSRecord(ctx, storage.DDNSRecord{
+		IAM:       "alice",
+		Domain:    "alice.example.com",
+		IPVersion: "ipv4",
+		ZoneID:    "Z111",
+		AccessKey: "AKIA111",
+		SecretKey: "real-aws-secret",
+		Enabled:   true,
+	})
+	mustNoErr(t, err, "CreateDDNSRecord")
+
+	whRec, err := db.CreateWebhookRecord(ctx, storage.WebhookRecord{
+		IAM:     "alice",
+		URL:     "https://hooks.example.com/notify",
+		Headers: map[string]string{"Authorization": "Bearer real-tok", "X-Old": "drop-me"},
+		Enabled: true,
+	})
+	mustNoErr(t, err, "CreateWebhookRecord")
+
+	// Update DDNS with SecretMask -> preserves "real-aws-secret".
+	ddnsRec.TTL = 60
+	ddnsRec.SecretKey = storage.SecretMask
+	mustNoErr(t, db.UpdateDDNSRecord(ctx, ddnsRec), "UpdateDDNSRecord(mask)")
+
+	gotDDNS, err := db.GetDDNSRecord(ctx, ddnsRec.ID)
+	mustNoErr(t, err, "GetDDNSRecord(mask)")
+	if gotDDNS.SecretKey != "real-aws-secret" || gotDDNS.TTL != 60 {
+		t.Fatalf("expected preserved secret & updated TTL, got %+v", gotDDNS)
+	}
+
+	// Update DDNS with empty SecretKey -> also preserves "real-aws-secret".
+	ddnsRec.TTL = 120
+	ddnsRec.SecretKey = ""
+	mustNoErr(t, db.UpdateDDNSRecord(ctx, ddnsRec), "UpdateDDNSRecord(empty)")
+
+	gotDDNS, err = db.GetDDNSRecord(ctx, ddnsRec.ID)
+	mustNoErr(t, err, "GetDDNSRecord(empty)")
+	if gotDDNS.SecretKey != "real-aws-secret" || gotDDNS.TTL != 120 {
+		t.Fatalf("expected preserved secret on empty string, got %+v", gotDDNS)
+	}
+
+	// Update Webhook with masked Authorization + new header, omitting X-Old.
+	whRec.Headers = map[string]string{
+		"Authorization": storage.SecretMask,
+		"X-New":         "1",
+	}
+	mustNoErr(t, db.UpdateWebhookRecord(ctx, whRec), "UpdateWebhookRecord")
+
+	gotWH, err := db.GetWebhookRecord(ctx, whRec.ID)
+	mustNoErr(t, err, "GetWebhookRecord")
+	wantHeaders := map[string]string{
+		"Authorization": "Bearer real-tok",
+		"X-New":         "1",
+	}
+	if !reflect.DeepEqual(gotWH.Headers, wantHeaders) {
+		t.Fatalf("webhook headers mismatch: got %+v, want %+v", gotWH.Headers, wantHeaders)
+	}
+
+	// Explicit secret replacement and delete paths.
+	ddnsRec.SecretKey = "rotated-aws-secret"
+	mustNoErr(t, db.UpdateDDNSRecord(ctx, ddnsRec), "UpdateDDNSRecord(rotate)")
+	gotDDNS, err = db.GetDDNSRecord(ctx, ddnsRec.ID)
+	mustNoErr(t, err, "GetDDNSRecord(rotate)")
+	if gotDDNS.SecretKey != "rotated-aws-secret" {
+		t.Fatalf("expected rotated secret, got %q", gotDDNS.SecretKey)
+	}
+
+	mustNoErr(t, db.DeleteDDNSRecord(ctx, ddnsRec.ID), "DeleteDDNSRecord")
+	mustNotFound(t, db.DeleteDDNSRecord(ctx, ddnsRec.ID), "DeleteDDNSRecord missing")
+	mustNotFound(t, db.UpdateDDNSRecord(ctx, ddnsRec), "UpdateDDNSRecord missing")
+
+	mustNoErr(t, db.DeleteWebhookRecord(ctx, whRec.ID), "DeleteWebhookRecord")
+	mustNotFound(t, db.DeleteWebhookRecord(ctx, whRec.ID), "DeleteWebhookRecord missing")
+	mustNotFound(t, db.UpdateWebhookRecord(ctx, whRec), "UpdateWebhookRecord missing")
+}
+
+func TestExportBackupMasksSecretsByDefault(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t)
+	populateSampleConfig(ctx, t, db)
+
+	// SeedIfEmpty returns false when tables already have rows.
+	seeded, err := db.SeedIfEmpty(ctx, storage.BackupPayload{})
+	mustNoErr(t, err, "SeedIfEmpty on non-empty DB")
+	if seeded {
+		t.Fatal("expected SeedIfEmpty=false when tables already populated")
+	}
+
+	maskedBackup, err := db.ExportBackup(ctx, false)
+	mustNoErr(t, err, "ExportBackup(false)")
+	if len(maskedBackup.DDNS) != 1 || maskedBackup.DDNS[0].SecretKey != storage.SecretMask {
+		t.Fatalf("expected masked DDNS secret_key, got %+v", maskedBackup.DDNS)
+	}
+	if len(maskedBackup.Webhooks) != 1 || maskedBackup.Webhooks[0].Headers["Authorization"] != storage.SecretMask {
+		t.Fatalf("expected masked webhook header, got %+v", maskedBackup.Webhooks)
+	}
+	if maskedBackup.Webhooks[0].Enabled == nil || *maskedBackup.Webhooks[0].Enabled {
+		t.Fatalf("expected disabled webhook preserved in backup, got %+v", maskedBackup.Webhooks[0])
+	}
+
+	rawBackup, err := db.ExportBackup(ctx, true)
+	mustNoErr(t, err, "ExportBackup(true)")
+	if rawBackup.DDNS[0].SecretKey != "top-secret-aws" || rawBackup.Webhooks[0].Headers["Authorization"] != "Bearer secret-tok" {
+		t.Fatalf("expected raw secrets in ExportBackup(true), got %+v", rawBackup)
+	}
+
+	verifyImportMergeAndReplace(ctx, t, db, maskedBackup)
+}
+
+func populateSampleConfig(ctx context.Context, t *testing.T, db *storage.DB) {
+	t.Helper()
+	mustNoErr(t, db.UpsertWhoRecord(ctx, storage.WhoRecord{
+		IAM:        "alice",
+		IP:         "198.51.100.5",
+		LastUpdate: 1700000111,
+	}), "UpsertWhoRecord(alice)")
+	mustNoErr(t, db.UpsertWhoRecord(ctx, storage.WhoRecord{
+		IAM:     "group",
+		IsAlias: true,
+		Alias:   []string{"alice"},
+	}), "UpsertWhoRecord(group)")
+
+	_, err := db.CreateDDNSRecord(ctx, storage.DDNSRecord{
+		IAM:       "alice",
+		Provider:  "route53",
+		Domain:    "alice.example.com",
+		ZoneID:    "Z999",
+		AccessKey: "AKIA999",
+		SecretKey: "top-secret-aws",
+		TTL:       300,
+		Enabled:   true,
+	})
+	mustNoErr(t, err, "CreateDDNSRecord")
+
+	_, err = db.CreateWebhookRecord(ctx, storage.WebhookRecord{
+		IAM:     "alice",
+		URL:     "https://example.com/webhook",
+		Method:  http.MethodPost,
+		Headers: map[string]string{"Authorization": "Bearer secret-tok"},
+		Enabled: false,
+	})
+	mustNoErr(t, err, "CreateWebhookRecord")
+
+	_, err = db.CreateTouchRecord(ctx, storage.TouchRecordRow{
+		IAM:     "alice",
+		Path:    "/var/run/who/alice.json",
+		Enabled: true,
+	})
+	mustNoErr(t, err, "CreateTouchRecord")
+}
+
+func verifyImportMergeAndReplace(ctx context.Context, t *testing.T, db *storage.DB, maskedBackup storage.BackupPayload) {
+	t.Helper()
+
+	if badErr := db.ImportBackup(ctx, maskedBackup, "invalid"); badErr == nil {
+		t.Fatal("expected error for invalid import mode")
+	}
+
+	mergePayload := maskedBackup
+	mergePayload.Who = append([]storage.BackupWhoEntry(nil), maskedBackup.Who...)
+	for i := range mergePayload.Who {
+		if mergePayload.Who[i].IAM == "alice" {
+			mergePayload.Who[i].LastUpdate = 0
+		}
+	}
+	mergePayload.Who = append(mergePayload.Who, storage.BackupWhoEntry{IAM: "bob", IP: "203.0.113.8"})
+	mustNoErr(t, db.ImportBackup(ctx, mergePayload, "merge"), "ImportBackup(merge)")
+
+	aliceAfterMerge, aliceErr := db.GetWhoRecord(ctx, "alice")
+	mustNoErr(t, aliceErr, "GetWhoRecord(alice) after merge")
+	if aliceAfterMerge.LastUpdate != 1700000111 {
+		t.Fatalf("expected merge with unchanged IP and LastUpdate=0 to preserve LastUpdate=1700000111, got %d", aliceAfterMerge.LastUpdate)
+	}
+
+	ddnsAfterMerge, err := db.ListDDNSRecords(ctx)
+	mustNoErr(t, err, "ListDDNSRecords after merge")
+	if len(ddnsAfterMerge) != 1 || ddnsAfterMerge[0].SecretKey != "top-secret-aws" {
+		t.Fatalf("expected 1 DDNS record with preserved secret after merge, got %+v", ddnsAfterMerge)
+	}
+	whAfterMerge, err := db.ListWebhookRecords(ctx)
+	mustNoErr(t, err, "ListWebhookRecords after merge")
+	if len(whAfterMerge) != 1 || whAfterMerge[0].Headers["Authorization"] != "Bearer secret-tok" {
+		t.Fatalf("expected 1 webhook with preserved header after merge, got %+v", whAfterMerge)
+	}
+	bobRec, bobErr := db.GetWhoRecord(ctx, "bob")
+	mustNoErr(t, bobErr, "GetWhoRecord(bob)")
+	if bobRec.LastUpdate <= 0 {
+		t.Fatalf("expected fresh merge insert with IP and LastUpdate=0 to set LastUpdate > 0, got %d", bobRec.LastUpdate)
+	}
+
+	replacePayload := storage.BackupPayload{
+		Who: []storage.BackupWhoEntry{{IAM: "charlie", IP: "192.0.2.55"}},
+	}
+	mustNoErr(t, db.ImportBackup(ctx, replacePayload, "replace"), "ImportBackup(replace)")
+
+	whoAfterReplace, err := db.ListWhoRecords(ctx)
+	mustNoErr(t, err, "ListWhoRecords after replace")
+	if len(whoAfterReplace) != 1 || whoAfterReplace[0].IAM != "charlie" {
+		t.Fatalf("expected only charlie after replace, got %+v", whoAfterReplace)
+	}
+	ddnsAfterReplace, err := db.ListDDNSRecords(ctx)
+	mustNoErr(t, err, "ListDDNSRecords after replace")
+	if len(ddnsAfterReplace) != 0 {
+		t.Fatalf("expected 0 DDNS records after replace, got %d", len(ddnsAfterReplace))
+	}
+}
+
+func TestIPHistoryHydratesDeliveriesAndAliases(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t)
+
+	h1, err := db.RecordIPChange(ctx, storage.IPHistoryEntry{
+		IAM:       "juliav4",
+		OldIP:     "198.51.100.1",
+		NewIP:     "198.51.100.2",
+		Source:    "iam",
+		ClientIP:  "198.51.100.2",
+		CreatedAt: 1700001000,
+	})
+	mustNoErr(t, err, "RecordIPChange h1")
+
+	h2, err := db.RecordIPChange(ctx, storage.IPHistoryEntry{
+		IAM:       "juliav6",
+		NewIP:     "2001:db8::2",
+		Source:    "iam",
+		ClientIP:  "2001:db8::2",
+		CreatedAt: 1700002000,
+	})
+	mustNoErr(t, err, "RecordIPChange h2")
+
+	_, err = db.RecordIPChange(ctx, storage.IPHistoryEntry{
+		IAM:       "other",
+		NewIP:     "203.0.113.1",
+		Source:    "admin",
+		CreatedAt: 1700003000,
+	})
+	mustNoErr(t, err, "RecordIPChange other")
+
+	seedSampleDeliveries(ctx, t, db, h1)
+
+	latest, err := db.LatestDeliveriesByTarget(ctx)
+	mustNoErr(t, err, "LatestDeliveriesByTarget")
+	if len(latest) != 1 || latest["ddns:42"].Status != "error" || latest["ddns:42"].HTTPStatus != http.StatusForbidden {
+		t.Fatalf("unexpected LatestDeliveriesByTarget: %+v", latest)
+	}
+
+	verifyIPHistoryQueries(ctx, t, db, h1, h2)
+}
+
+func seedSampleDeliveries(ctx context.Context, t *testing.T, db *storage.DB, h1 int64) {
+	t.Helper()
+
+	mustNoErr(t, db.InsertDeliveryLog(ctx, storage.DeliveryLogEntry{
+		HistoryID:  h1,
+		IAM:        "juliav4",
+		Kind:       "ddns",
+		TargetID:   42,
+		Target:     "julia.example.com",
+		Status:     "ok",
+		HTTPStatus: http.StatusOK,
+		DurationMs: 115,
+		CreatedAt:  1700001000500,
+	}), "InsertDeliveryLog linked")
+
+	mustNoErr(t, db.InsertDeliveryLog(ctx, storage.DeliveryLogEntry{
+		HistoryID:  0,
+		IAM:        "juliav4",
+		Kind:       "ddns",
+		TargetID:   42,
+		Target:     "julia.example.com",
+		Status:     "error",
+		HTTPStatus: http.StatusForbidden,
+		DurationMs: 80,
+		Error:      "InvalidClientTokenId",
+		CreatedAt:  1700004000000,
+	}), "InsertDeliveryLog standalone")
+
+	mustNoErr(t, db.InsertDeliveryLog(ctx, storage.DeliveryLogEntry{
+		HistoryID: 0,
+		IAM:       "juliav4",
+		Kind:      "touch",
+		TargetID:  0,
+		Target:    "/tmp/ad-hoc.json",
+		Status:    "ok",
+		CreatedAt: 1700005000000,
+	}), "InsertDeliveryLog target_id=0")
+}
+
+func verifyIPHistoryQueries(ctx context.Context, t *testing.T, db *storage.DB, h1, h2 int64) {
+	t.Helper()
+
+	v4History, nextCursor, err := db.QueryIPHistory(ctx, "juliav4", nil, 10, 0)
+	mustNoErr(t, err, "QueryIPHistory(juliav4)")
+	if nextCursor != 0 || len(v4History) != 1 || v4History[0].ID != h1 || len(v4History[0].Deliveries) != 1 {
+		t.Fatalf("unexpected juliav4 history: %+v (next=%d)", v4History, nextCursor)
+	}
+
+	aliasPage1, cursor1, err := db.QueryIPHistory(ctx, "julia", []string{"juliav4", "juliav6"}, 1, 0)
+	mustNoErr(t, err, "QueryIPHistory(alias page1)")
+	if len(aliasPage1) != 1 || aliasPage1[0].ID != h2 || cursor1 == 0 {
+		t.Fatalf("unexpected alias page1: %+v (cursor=%d)", aliasPage1, cursor1)
+	}
+	if aliasPage1[0].Deliveries == nil || len(aliasPage1[0].Deliveries) != 0 {
+		t.Fatalf("expected non-nil empty Deliveries slice on h2, got %#v", aliasPage1[0].Deliveries)
+	}
+
+	aliasPage2, cursor2, err := db.QueryIPHistory(ctx, "julia", []string{"juliav4", "juliav6"}, 1, cursor1)
+	mustNoErr(t, err, "QueryIPHistory(alias page2)")
+	if len(aliasPage2) != 1 || aliasPage2[0].ID != h1 || cursor2 != 0 || len(aliasPage2[0].Deliveries) != 1 {
+		t.Fatalf("unexpected alias page2: %+v (cursor=%d)", aliasPage2, cursor2)
+	}
+}
+
+func TestAccessLogsFilterHistogramAndPrune(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t)
+
+	// Empty table histogram auto-window + empty batch no-op.
+	mustNoErr(t, db.BatchInsertAccessLogs(ctx, nil), "BatchInsertAccessLogs(nil)")
+	emptyPage, err := db.QueryAccessLogs(ctx, storage.AccessLogFilter{})
+	mustNoErr(t, err, "QueryAccessLogs(empty)")
+	if len(emptyPage.Items) != 0 || len(emptyPage.Histogram) != 24 {
+		t.Fatalf("unexpected empty access page: %+v", emptyPage)
+	}
+
+	nowMs := time.Now().UnixMilli()
+	oldMs := nowMs - int64(45*24*time.Hour/time.Millisecond)
+	winStart := nowMs - 24_000
+
+	mustNoErr(t, db.BatchInsertAccessLogs(ctx, sampleAccessEntries(winStart, oldMs)), "BatchInsertAccessLogs")
+
+	verifyAccessPaginationAndHistogram(ctx, t, db, winStart, nowMs)
+	verifyAccessFieldFilters(ctx, t, db, winStart, nowMs)
+	verifyAuditOverviewAndPrune(ctx, t, db, nowMs, oldMs)
+}
+
+func sampleAccessEntries(winStart, oldMs int64) []storage.AccessLogEntry {
+	return []storage.AccessLogEntry{
+		{
+			Kind:       "iam",
+			Method:     http.MethodGet,
+			Path:       "/iam/alice",
+			IAM:        "alice",
+			ClientIP:   "198.51.100.1",
+			ResultIP:   "198.51.100.1",
+			StatusCode: http.StatusOK,
+			Changed:    true,
+			DurationUs: 320,
+			CreatedAt:  winStart + 500,
+		},
+		{
+			Kind:       "whois",
+			Method:     http.MethodGet,
+			Path:       "/whois/alice",
+			IAM:        "alice",
+			ClientIP:   "203.0.113.5",
+			ResultIP:   "198.51.100.1",
+			StatusCode: http.StatusOK,
+			DurationUs: 90,
+			CreatedAt:  winStart + 1500,
+		},
+		{
+			Kind:       "whoami",
+			Method:     http.MethodGet,
+			Path:       "/whoami",
+			ClientIP:   "203.0.113.5",
+			ResultIP:   "203.0.113.5",
+			StatusCode: http.StatusOK,
+			DurationUs: 40,
+			CreatedAt:  winStart + 1600,
+		},
+		{
+			Kind:       "whoami_headers",
+			Method:     http.MethodGet,
+			Path:       "/whoami/headers",
+			ClientIP:   "203.0.113.5",
+			StatusCode: http.StatusOK,
+			DurationUs: 55,
+			CreatedAt:  winStart + 1700,
+		},
+		{
+			Kind:       "iam",
+			Method:     http.MethodGet,
+			Path:       "/iam/alice",
+			IAM:        "alice",
+			ClientIP:   "192.0.2.99",
+			StatusCode: http.StatusUnauthorized,
+			DurationUs: 35,
+			CreatedAt:  winStart + 23_500,
+		},
+		{
+			Kind:       "whoami",
+			Method:     http.MethodGet,
+			Path:       "/whoami",
+			ClientIP:   "192.0.2.1",
+			StatusCode: http.StatusOK,
+			CreatedAt:  oldMs,
+		},
+	}
+}
+
+func verifyAccessPaginationAndHistogram(ctx context.Context, t *testing.T, db *storage.DB, winStart, winEnd int64) {
+	t.Helper()
+
+	page1, err := db.QueryAccessLogs(ctx, storage.AccessLogFilter{
+		FromMs:  winStart,
+		ToMs:    winEnd,
+		Limit:   2,
+		Buckets: 24,
+	})
+	mustNoErr(t, err, "QueryAccessLogs page1")
+	if len(page1.Items) != 2 || page1.NextCursor == 0 || len(page1.Histogram) != 24 {
+		t.Fatalf("unexpected page1: len=%d cursor=%d buckets=%d", len(page1.Items), page1.NextCursor, len(page1.Histogram))
+	}
+	if page1.Histogram[0].IAM != 1 || page1.Histogram[1].Whois != 1 || page1.Histogram[1].Whoami != 2 || page1.Histogram[23].IAM != 1 {
+		t.Fatalf("unexpected histogram counts: b0=%+v b1=%+v b23=%+v", page1.Histogram[0], page1.Histogram[1], page1.Histogram[23])
+	}
+
+	page2, err := db.QueryAccessLogs(ctx, storage.AccessLogFilter{
+		FromMs:  winStart,
+		ToMs:    winEnd,
+		Limit:   10,
+		Cursor:  page1.NextCursor,
+		Buckets: 24,
+	})
+	mustNoErr(t, err, "QueryAccessLogs page2")
+	if len(page2.Items) != 3 || page2.NextCursor != 0 {
+		t.Fatalf("expected 3 items and cursor=0, got len=%d cursor=%d", len(page2.Items), page2.NextCursor)
+	}
+}
+
+func verifyAccessFieldFilters(ctx context.Context, t *testing.T, db *storage.DB, winStart, winEnd int64) {
+	t.Helper()
+
+	changedPage, err := db.QueryAccessLogs(ctx, storage.AccessLogFilter{
+		FromMs:      winStart,
+		ToMs:        winEnd,
+		ChangedOnly: true,
+	})
+	mustNoErr(t, err, "QueryAccessLogs(ChangedOnly)")
+	if len(changedPage.Items) != 1 || !changedPage.Items[0].Changed {
+		t.Fatalf("unexpected ChangedOnly items: %+v", changedPage.Items)
+	}
+
+	errPage, err := db.QueryAccessLogs(ctx, storage.AccessLogFilter{
+		FromMs:     winStart,
+		ToMs:       winEnd,
+		ErrorsOnly: true,
+	})
+	mustNoErr(t, err, "QueryAccessLogs(ErrorsOnly)")
+	if len(errPage.Items) != 1 || errPage.Items[0].StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unexpected ErrorsOnly items: %+v", errPage.Items)
+	}
+
+	filteredPage, err := db.QueryAccessLogs(ctx, storage.AccessLogFilter{
+		Kind:     "whois",
+		IAM:      "alice",
+		ClientIP: "203.0.113.5",
+		Query:    "alice",
+	})
+	mustNoErr(t, err, "QueryAccessLogs(field filters)")
+	if len(filteredPage.Items) != 1 || filteredPage.Items[0].Kind != "whois" {
+		t.Fatalf("unexpected field-filtered items: %+v", filteredPage.Items)
+	}
+}
+
+func verifyAuditOverviewAndPrune(ctx context.Context, t *testing.T, db *storage.DB, nowMs, oldMs int64) {
+	t.Helper()
+
+	mustNoErr(t, db.InsertAuditLog(ctx, storage.AuditLogEntry{
+		ActorSub:   "sub-1",
+		ActorEmail: "owner@example.org",
+		Category:   "auth",
+		Action:     "login",
+		Summary:    "Signed in via OIDC",
+		CreatedAt:  oldMs,
+	}), "InsertAuditLog(old)")
+
+	mustNoErr(t, db.InsertAuditLog(ctx, storage.AuditLogEntry{
+		ActorSub:   "sub-1",
+		ActorEmail: "owner@example.org",
+		Category:   "record",
+		Action:     "record.create",
+		Target:     "alice",
+		Summary:    "Created record alice",
+		CreatedAt:  nowMs,
+	}), "InsertAuditLog(new)")
+
+	auditPage1, auditCursor, err := db.QueryAuditLogs(ctx, storage.AuditLogFilter{Limit: 1})
+	mustNoErr(t, err, "QueryAuditLogs(page1)")
+	if len(auditPage1) != 1 || auditCursor == 0 {
+		t.Fatalf("expected 1 audit item and cursor, got %+v cursor=%d", auditPage1, auditCursor)
+	}
+	auditPage2, auditCursor2, err := db.QueryAuditLogs(ctx, storage.AuditLogFilter{Limit: 5, Cursor: auditCursor})
+	mustNoErr(t, err, "QueryAuditLogs(page2)")
+	if len(auditPage2) != 1 || auditCursor2 != 0 {
+		t.Fatalf("expected 1 remaining audit item, got %+v cursor=%d", auditPage2, auditCursor2)
+	}
+
+	filteredAudit, _, err := db.QueryAuditLogs(ctx, storage.AuditLogFilter{Category: "record", Query: "alice"})
+	mustNoErr(t, err, "QueryAuditLogs(filtered)")
+	if len(filteredAudit) != 1 || filteredAudit[0].Action != "record.create" {
+		t.Fatalf("unexpected filtered audit items: %+v", filteredAudit)
+	}
+
+	oldHistID, err := db.RecordIPChange(ctx, storage.IPHistoryEntry{
+		IAM:       "alice",
+		NewIP:     "198.51.100.0",
+		Source:    "iam",
+		CreatedAt: oldMs / 1000,
+	})
+	mustNoErr(t, err, "RecordIPChange(old)")
+
+	mustNoErr(t, db.InsertDeliveryLog(ctx, storage.DeliveryLogEntry{
+		HistoryID: oldHistID,
+		IAM:       "alice",
+		Kind:      "touch",
+		TargetID:  1,
+		Target:    "/tmp/alice.json",
+		Status:    "error",
+		Error:     "permission denied",
+		CreatedAt: nowMs,
+	}), "InsertDeliveryLog(err)")
+
+	overview, err := db.OverviewStats(ctx, 0)
+	mustNoErr(t, err, "OverviewStats")
+	if overview.IAMHits24h != 2 || overview.WhoisHits24h != 1 || overview.WhoamiHits24h != 2 || overview.DeliveryErrors24h != 1 {
+		t.Fatalf("unexpected OverviewStats: %+v", overview)
+	}
+
+	pruneRes1, err := db.PruneLogs(ctx, storage.Settings{
+		AccessLogRetentionDays: 30,
+		AuditLogRetentionDays:  30,
+		IPHistoryRetentionDays: 0,
+	})
+	mustNoErr(t, err, "PruneLogs(history=0)")
+	if pruneRes1.AccessDeleted != 1 || pruneRes1.AuditDeleted != 1 || pruneRes1.HistoryDeleted != 0 {
+		t.Fatalf("unexpected pruneRes1: %+v", pruneRes1)
+	}
+
+	pruneRes2, err := db.PruneLogs(ctx, storage.Settings{
+		AccessLogRetentionDays: 30,
+		AuditLogRetentionDays:  30,
+		IPHistoryRetentionDays: 30,
+	})
+	mustNoErr(t, err, "PruneLogs(history=30)")
+	if pruneRes2.HistoryDeleted != 1 {
+		t.Fatalf("expected HistoryDeleted=1, got %+v", pruneRes2)
+	}
+}
+
+func TestSessionLifecycle(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t)
+
+	if emptyErr := db.CreateSession(ctx, storage.Session{}); emptyErr == nil {
+		t.Fatal("expected error for empty session token_hash")
+	}
+
+	now := time.Now().Unix()
+	activeHash := "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890"
+	secondHash := "fedcba0987654321fedcba0987654321fedcba0987654321fedcba0987654321"
+	expiredHash := "0000111122223333444455556666777788889999aaaabbbbccccddddeeeeffff"
+
+	mustNoErr(t, db.CreateSession(ctx, storage.Session{
+		TokenHash:  activeHash,
+		Sub:        "user-1",
+		Email:      "owner@example.org",
+		Name:       "Owner",
+		IP:         "198.51.100.7",
+		UserAgent:  "TestBrowser/1.0",
+		CreatedAt:  now - 60,
+		LastSeenAt: now - 60,
+		ExpiresAt:  now + 3600,
+	}), "CreateSession(active)")
+
+	mustNoErr(t, db.CreateSession(ctx, storage.Session{
+		TokenHash: secondHash,
+		Sub:       "user-1",
+		ExpiresAt: now + 3600,
+	}), "CreateSession(second)")
+
+	mustNoErr(t, db.CreateSession(ctx, storage.Session{
+		TokenHash:  expiredHash,
+		Sub:        "user-1",
+		CreatedAt:  now - 7200,
+		LastSeenAt: now - 7200,
+		ExpiresAt:  now - 10,
+	}), "CreateSession(expired)")
+
+	got, err := db.GetValidSession(ctx, activeHash)
+	mustNoErr(t, err, "GetValidSession(active)")
+	if got.Email != "owner@example.org" || got.TokenHash != activeHash {
+		t.Fatalf("unexpected active session: %+v", got)
+	}
+
+	_, expErr := db.GetValidSession(ctx, expiredHash)
+	mustNotFound(t, expErr, "GetValidSession(expired)")
+
+	mustNoErr(t, db.TouchSession(ctx, activeHash), "TouchSession")
+	mustNotFound(t, db.TouchSession(ctx, "missing"), "TouchSession(missing)")
+
+	sessions, err := db.ListSessions(ctx)
+	mustNoErr(t, err, "ListSessions")
+	if len(sessions) != 2 {
+		t.Fatalf("expected 2 active sessions in ListSessions, got %d", len(sessions))
+	}
+
+	pruned, err := db.PruneExpiredSessions(ctx)
+	mustNoErr(t, err, "PruneExpiredSessions")
+	if pruned != 1 {
+		t.Fatalf("expected 1 expired session pruned, got %d", pruned)
+	}
+
+	if emptyPrefixErr := db.DeleteSessionByPrefix(ctx, ""); emptyPrefixErr == nil {
+		t.Fatal("expected error on empty prefix")
+	}
+	mustNoErr(t, db.DeleteSessionByPrefix(ctx, "abcdef123456"), "DeleteSessionByPrefix")
+	mustNotFound(t, db.DeleteSessionByPrefix(ctx, "abcdef123456"), "DeleteSessionByPrefix again")
+
+	mustNoErr(t, db.DeleteSession(ctx, secondHash), "DeleteSession")
+	_, delErr := db.GetValidSession(ctx, secondHash)
+	mustNotFound(t, delErr, "GetValidSession after DeleteSession")
+}
+
+func TestConcurrentReadsAndWritesNoSQLiteBusy(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t)
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 32)
+
+	for worker := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			name := fmt.Sprintf("host-%d", id)
+			if err := db.UpsertWhoRecord(ctx, storage.WhoRecord{IAM: name, IP: "198.51.100.1"}); err != nil {
+				errCh <- err
+				return
+			}
+			if _, err := db.RecordIPChange(ctx, storage.IPHistoryEntry{
+				IAM:    name,
+				NewIP:  "198.51.100.2",
+				Source: "iam",
+			}); err != nil {
+				errCh <- err
+				return
+			}
+			if err := db.BatchInsertAccessLogs(ctx, []storage.AccessLogEntry{
+				{Kind: "iam", Method: http.MethodGet, Path: "/iam/" + name, IAM: name, StatusCode: http.StatusOK, Changed: true},
+			}); err != nil {
+				errCh <- err
+				return
+			}
+			if _, err := db.OverviewStats(ctx, 0); err != nil {
+				errCh <- err
+				return
+			}
+		}(worker)
+	}
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent DB operation failed: %v", err)
+	}
+}
