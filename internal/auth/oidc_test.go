@@ -45,6 +45,7 @@ type discoveryDoc struct {
 	AuthorizationEndpoint            string   `json:"authorization_endpoint"`
 	TokenEndpoint                    string   `json:"token_endpoint"`
 	JWKSURI                          string   `json:"jwks_uri"`
+	UserInfoEndpoint                 string   `json:"userinfo_endpoint,omitempty"`
 	ResponseTypesSupported           []string `json:"response_types_supported"`
 	SubjectTypesSupported            []string `json:"subject_types_supported"`
 	IDTokenSigningAlgValuesSupported []string `json:"id_token_signing_alg_values_supported"`
@@ -71,14 +72,17 @@ type tokenEndpointResponse struct {
 }
 
 type mockOIDCIdP struct {
-	server        *httptest.Server
-	privKey       *rsa.PrivateKey
-	kid           string
-	mu            sync.Mutex
-	codes         map[string]authCodeRecord
-	nextClaims    idTokenClaimsSpec
-	discoveryHits atomic.Int64
-	tokenCalls    atomic.Int64
+	server          *httptest.Server
+	privKey         *rsa.PrivateKey
+	kid             string
+	mu              sync.Mutex
+	codes           map[string]authCodeRecord
+	nextClaims      idTokenClaimsSpec
+	userInfoEnabled bool
+	userInfoHandler func(w http.ResponseWriter, r *http.Request)
+	discoveryHits   atomic.Int64
+	tokenCalls      atomic.Int64
+	userInfoCalls   atomic.Int64
 }
 
 func newMockOIDCIdP(t *testing.T) *mockOIDCIdP {
@@ -105,6 +109,7 @@ func newMockOIDCIdP(t *testing.T) *mockOIDCIdP {
 	mux.HandleFunc("GET /jwks", idp.handleJWKS)
 	mux.HandleFunc("GET /authorize", idp.handleAuthorize)
 	mux.HandleFunc("POST /token", idp.handleToken)
+	mux.HandleFunc("GET /userinfo", idp.handleUserInfo)
 
 	idp.server = httptest.NewServer(mux)
 	t.Cleanup(idp.server.Close)
@@ -115,6 +120,13 @@ func (m *mockOIDCIdP) setNextClaims(spec idTokenClaimsSpec) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.nextClaims = spec
+}
+
+func (m *mockOIDCIdP) setUserInfoHandler(fn func(w http.ResponseWriter, r *http.Request)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.userInfoEnabled = true
+	m.userInfoHandler = fn
 }
 
 func (m *mockOIDCIdP) issueCode(t *testing.T, authRedirectURL string) (code, state string) {
@@ -160,7 +172,7 @@ func (m *mockOIDCIdP) issueCode(t *testing.T, authRedirectURL string) (code, sta
 
 func (m *mockOIDCIdP) handleDiscovery(w http.ResponseWriter, _ *http.Request) {
 	m.discoveryHits.Add(1)
-	writeTestJSON(w, discoveryDoc{
+	doc := discoveryDoc{
 		Issuer:                           m.server.URL,
 		AuthorizationEndpoint:            m.server.URL + "/authorize",
 		TokenEndpoint:                    m.server.URL + "/token",
@@ -168,7 +180,25 @@ func (m *mockOIDCIdP) handleDiscovery(w http.ResponseWriter, _ *http.Request) {
 		ResponseTypesSupported:           []string{"code"},
 		SubjectTypesSupported:            []string{"public"},
 		IDTokenSigningAlgValuesSupported: []string{"RS256"},
-	})
+	}
+	m.mu.Lock()
+	if m.userInfoEnabled {
+		doc.UserInfoEndpoint = m.server.URL + "/userinfo"
+	}
+	m.mu.Unlock()
+	writeTestJSON(w, doc)
+}
+
+func (m *mockOIDCIdP) handleUserInfo(w http.ResponseWriter, r *http.Request) {
+	m.userInfoCalls.Add(1)
+	m.mu.Lock()
+	fn := m.userInfoHandler
+	m.mu.Unlock()
+	if fn == nil {
+		http.Error(w, `{"error":"not_found"}`, http.StatusNotFound)
+		return
+	}
+	fn(w, r)
 }
 
 func (m *mockOIDCIdP) handleJWKS(w http.ResponseWriter, _ *http.Request) {
@@ -1171,4 +1201,234 @@ func verifyCrossSiteAndVerifiedSession(t *testing.T, idp *mockOIDCIdP, mux2 *htt
 	sameOriginRec := httptest.NewRecorder()
 	mux2.ServeHTTP(sameOriginRec, sameOriginReq)
 	mustStatus(t, sameOriginRec, http.StatusOK, "RequireAdmin same-origin")
+}
+
+func TestOIDCCallbackHydratesClaimsFromUserInfo(t *testing.T) {
+	ctx := context.Background()
+	db := openAuthTestDB(t)
+	idp := newMockOIDCIdP(t)
+	idp.setNextClaims(idTokenClaimsSpec{Sub: "user-1"})
+	idp.setUserInfoHandler(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer mock-access-token" {
+			http.Error(w, `{"error":"invalid_token"}`, http.StatusUnauthorized)
+			return
+		}
+		writeTestJSON(w, map[string]any{
+			"sub":            "user-1",
+			"email":          "admin@example.com",
+			"email_verified": true,
+			"name":           "Admin User",
+		})
+	})
+
+	mgr, err := auth.NewManager(auth.Config{
+		Issuer:        idp.server.URL,
+		ClientID:      "who-admin",
+		ClientSecret:  "super-secret",
+		BasePath:      "/who",
+		AllowedEmails: []string{"admin@example.com"},
+		HTTPClient:    idp.server.Client(),
+	}, db, fixedClientIP)
+	mustNoErr(t, err, "NewManager")
+
+	mux := http.NewServeMux()
+	mgr.RegisterRoutes(mux)
+
+	cbRec := runMockOIDCFlow(t, mux, idp, "https://who.example.org/who", true)
+	mustRedirect(t, cbRec, "/who/", "OIDC callback with UserInfo hydration")
+	sessCookie := findCookie(cbRec.Result().Cookies(), "who_session")
+	if sessCookie == nil || sessCookie.Value == "" || !sessCookie.HttpOnly || !sessCookie.Secure ||
+		sessCookie.SameSite != http.SameSiteLaxMode || sessCookie.Path != "/who/" {
+		t.Fatalf("expected HttpOnly Secure Lax who_session cookie on Path=/who/, got %+v", sessCookie)
+	}
+	if got := idp.userInfoCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 /userinfo call, got %d", got)
+	}
+
+	sessions, err := db.ListSessions(ctx)
+	mustNoErr(t, err, "ListSessions")
+	if len(sessions) != 1 {
+		t.Fatalf("expected 1 session in DB, got %d", len(sessions))
+	}
+	if sessions[0].Sub != "user-1" ||
+		sessions[0].Email != "admin@example.com" ||
+		!sessions[0].EmailVerified ||
+		sessions[0].Name != "Admin User" {
+		t.Fatalf("unexpected hydrated session in DB: %+v", sessions[0])
+	}
+}
+
+func TestOIDCCallbackRejectsUserInfoSubMismatch(t *testing.T) {
+	ctx := context.Background()
+	db := openAuthTestDB(t)
+	idp := newMockOIDCIdP(t)
+	idp.setNextClaims(idTokenClaimsSpec{Sub: "user-1"})
+	idp.setUserInfoHandler(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer mock-access-token" {
+			http.Error(w, `{"error":"invalid_token"}`, http.StatusUnauthorized)
+			return
+		}
+		writeTestJSON(w, map[string]any{
+			"sub":            "attacker-sub",
+			"email":          "admin@example.com",
+			"email_verified": true,
+			"name":           "Attacker",
+		})
+	})
+
+	mgr, err := auth.NewManager(auth.Config{
+		Issuer:        idp.server.URL,
+		ClientID:      "who-admin",
+		ClientSecret:  "super-secret",
+		BasePath:      "/who",
+		AllowedEmails: []string{"admin@example.com"},
+		HTTPClient:    idp.server.Client(),
+	}, db, fixedClientIP)
+	mustNoErr(t, err, "NewManager")
+
+	mux := http.NewServeMux()
+	mgr.RegisterRoutes(mux)
+
+	cbRec := runMockOIDCFlow(t, mux, idp, "https://who.example.org/who", true)
+	mustRedirect(t, cbRec, "/who/?auth_error=auth_failed", "OIDC callback with mismatched UserInfo sub")
+	if c := findCookie(cbRec.Result().Cookies(), "who_session"); c != nil && c.Value != "" {
+		t.Fatalf("expected no who_session cookie on UserInfo sub mismatch, got %+v", c)
+	}
+
+	sessions, err := db.ListSessions(ctx)
+	mustNoErr(t, err, "ListSessions")
+	if len(sessions) != 0 {
+		t.Fatalf("expected 0 sessions in DB on UserInfo sub mismatch, got %d", len(sessions))
+	}
+}
+
+func TestOIDCCallbackSkipsUserInfoWhenIDTokenComplete(t *testing.T) {
+	ctx := context.Background()
+	db := openAuthTestDB(t)
+	idp := newMockOIDCIdP(t)
+	verified := true
+	idp.setNextClaims(idTokenClaimsSpec{
+		Sub:           "user-1",
+		Email:         "admin@example.com",
+		EmailVerified: &verified,
+		Name:          "Admin User",
+	})
+	idp.setUserInfoHandler(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, `{"error":"internal_error"}`, http.StatusInternalServerError)
+	})
+
+	mgr, err := auth.NewManager(auth.Config{
+		Issuer:        idp.server.URL,
+		ClientID:      "who-admin",
+		ClientSecret:  "super-secret",
+		BasePath:      "/who",
+		AllowedEmails: []string{"admin@example.com"},
+		HTTPClient:    idp.server.Client(),
+	}, db, fixedClientIP)
+	mustNoErr(t, err, "NewManager")
+
+	mux := http.NewServeMux()
+	mgr.RegisterRoutes(mux)
+
+	cbRec := runMockOIDCFlow(t, mux, idp, "https://who.example.org/who", true)
+	mustRedirect(t, cbRec, "/who/", "OIDC callback with complete ID token")
+	if got := idp.userInfoCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 /userinfo calls when ID token is complete, got %d", got)
+	}
+
+	sessions, err := db.ListSessions(ctx)
+	mustNoErr(t, err, "ListSessions")
+	if len(sessions) != 1 || sessions[0].Email != "admin@example.com" {
+		t.Fatalf("expected 1 session for admin@example.com, got %+v", sessions)
+	}
+}
+
+func TestOIDCCallbackUserInfoPreservesIDTokenClaimsAndHandlesNameFallback(t *testing.T) {
+	ctx := context.Background()
+	db := openAuthTestDB(t)
+	idp := newMockOIDCIdP(t)
+	verified := true
+
+	// 1. When ID token already has email + email_verified (only name missing), a 500 from /userinfo is non-fatal.
+	idp.setNextClaims(idTokenClaimsSpec{
+		Sub:           "user-1",
+		Email:         "admin@example.com",
+		EmailVerified: &verified,
+	})
+	idp.setUserInfoHandler(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, `{"error":"unavailable"}`, http.StatusInternalServerError)
+	})
+
+	mgr, err := auth.NewManager(auth.Config{
+		Issuer:        idp.server.URL,
+		ClientID:      "who-admin",
+		ClientSecret:  "super-secret",
+		BasePath:      "/who",
+		AllowedEmails: []string{"admin@example.com"},
+		HTTPClient:    idp.server.Client(),
+	}, db, fixedClientIP)
+	mustNoErr(t, err, "NewManager")
+
+	mux := http.NewServeMux()
+	mgr.RegisterRoutes(mux)
+
+	cbRec := runMockOIDCFlow(t, mux, idp, "https://who.example.org/who", true)
+	mustRedirect(t, cbRec, "/who/", "non-fatal /userinfo failure when only name missing")
+
+	// 2. UserInfo fills only missing fields without overwriting signed ID token claims.
+	idp.setNextClaims(idTokenClaimsSpec{
+		Sub:           "user-2",
+		Email:         "admin@example.com",
+		EmailVerified: &verified,
+	})
+	idp.setUserInfoHandler(func(w http.ResponseWriter, _ *http.Request) {
+		writeTestJSON(w, map[string]any{
+			"sub":            "user-2",
+			"email":          "other@example.com",
+			"email_verified": false,
+			"name":           "Hydrated Name",
+		})
+	})
+
+	partialRec := runMockOIDCFlow(t, mux, idp, "https://who.example.org/who", true)
+	mustRedirect(t, partialRec, "/who/", "partial UserInfo hydration keeps signed ID token claims")
+
+	unverified := false
+	idp.setNextClaims(idTokenClaimsSpec{
+		Sub:           "user-3",
+		Email:         "signed@example.com",
+		EmailVerified: &unverified,
+	})
+	idp.setUserInfoHandler(func(w http.ResponseWriter, _ *http.Request) {
+		writeTestJSON(w, map[string]any{
+			"sub":            "user-3",
+			"email":          "admin@example.com",
+			"email_verified": true,
+			"name":           "Denied Name",
+		})
+	})
+
+	deniedRec := runMockOIDCFlow(t, mux, idp, "https://who.example.org/who", true)
+	mustRedirect(t, deniedRec, "/who/?auth_error=access_denied", "signed ID token claims not overwritten by UserInfo")
+
+	sessions, err := db.ListSessions(ctx)
+	mustNoErr(t, err, "ListSessions")
+	if len(sessions) != 2 {
+		t.Fatalf("expected 2 sessions, got %+v", sessions)
+	}
+	bySub := map[string]storage.Session{}
+	for _, s := range sessions {
+		bySub[s.Sub] = s
+	}
+	if u2 := bySub["user-2"]; u2.Email != "admin@example.com" || !u2.EmailVerified || u2.Name != "Hydrated Name" {
+		t.Fatalf("expected user-2 to preserve signed email/email_verified and hydrate Name, got %+v", u2)
+	}
+
+	// 3. When ID token lacks email and advertised /userinfo returns 500, fail closed with auth_failed.
+	idp.setNextClaims(idTokenClaimsSpec{Sub: "user-4"})
+	idp.setUserInfoHandler(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, `{"error":"internal_error"}`, http.StatusInternalServerError)
+	})
+	errRec := runMockOIDCFlow(t, mux, idp, "https://who.example.org/who", true)
+	mustRedirect(t, errRec, "/who/?auth_error=auth_failed", "/userinfo 500 when ID token lacks email")
 }

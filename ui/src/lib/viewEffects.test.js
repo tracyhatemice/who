@@ -245,3 +245,42 @@ test("DDNS table omits zoneId under Domain and displays Provider without secret 
   assert.equal(rendersProvider, true, "Provider cell must render rule.provider");
   assert.equal(rendersSecret, false, "Provider cell must not render secret info");
 });
+
+test("PageHeader root <header> includes shrink-0 so mobile top bar does not collapse when scrolling", () => {
+  const headerSrc = fs.readFileSync(
+    path.join(SRC_DIR, "components/PageHeader.svelte"),
+    "utf8",
+  );
+  const headerAst = parse(headerSrc, {
+    modern: true,
+    filename: "PageHeader.svelte",
+  });
+
+  const headers = [];
+  walkAst(headerAst.fragment, (node) => {
+    if (node.type === "RegularElement" && node.name === "header") {
+      headers.push(node);
+    }
+  });
+
+  assert.equal(headers.length, 1, "expected 1 <header> element in PageHeader.svelte");
+
+  const classAttr = (headers[0].attributes ?? []).find(
+    (a) => a.type === "Attribute" && a.name === "class",
+  );
+  assert.ok(classAttr, "expected class attribute on <header>");
+
+  const staticClasses = (Array.isArray(classAttr.value) ? classAttr.value : [])
+    .filter((chunk) => chunk.type === "Text")
+    .map((chunk) => chunk.data)
+    .join(" ")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+
+  assert.equal(
+    staticClasses.includes("shrink-0"),
+    true,
+    `expected <header> static classes to include "shrink-0", got: ${staticClasses.join(" ")}`,
+  );
+});

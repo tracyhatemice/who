@@ -720,6 +720,51 @@ func assertRuntimeOptionVerboseAndValidation(t *testing.T) {
 	}
 }
 
+func TestParseRuntimeOptionsDDNSEndpoint(t *testing.T) {
+	defaults, err := parseRuntimeOptions(nil, func(string) string { return "" })
+	if err != nil {
+		t.Fatalf("parseRuntimeOptions defaults error: %v", err)
+	}
+	if defaults.DDNSEndpoint != "" {
+		t.Fatalf("default DDNSEndpoint = %q, want empty string", defaults.DDNSEndpoint)
+	}
+
+	getenv := func(k string) string {
+		if k == "WHO_DDNS_ENDPOINT" {
+			return "  http://mock-sink:9999  "
+		}
+		return ""
+	}
+	fromEnv, err := parseRuntimeOptions(nil, getenv)
+	if err != nil {
+		t.Fatalf("parseRuntimeOptions env error: %v", err)
+	}
+	if fromEnv.DDNSEndpoint != "http://mock-sink:9999" {
+		t.Fatalf("env DDNSEndpoint = %q, want %q", fromEnv.DDNSEndpoint, "http://mock-sink:9999")
+	}
+
+	overridden, err := parseRuntimeOptions([]string{"--ddns-endpoint", " http://override:8080 "}, getenv)
+	if err != nil {
+		t.Fatalf("parseRuntimeOptions CLI override error: %v", err)
+	}
+	if overridden.DDNSEndpoint != "http://override:8080" {
+		t.Fatalf("CLI override DDNSEndpoint = %q, want %q", overridden.DDNSEndpoint, "http://override:8080")
+	}
+
+	db, _ := openAccessLogTestDB(t)
+	logger := NewAccessLogger(db)
+	t.Cleanup(func() {
+		_ = logger.Close(context.Background())
+	})
+	srv, initErr := initServer(context.Background(), &fromEnv, db, logger)
+	if initErr != nil {
+		t.Fatalf("initServer: %v", initErr)
+	}
+	if srv.ddnsEndpoint != "http://mock-sink:9999" {
+		t.Fatalf("srv.ddnsEndpoint = %q, want %q", srv.ddnsEndpoint, "http://mock-sink:9999")
+	}
+}
+
 func TestRetentionPassPrunesLogsAndExpiredSessions(t *testing.T) {
 	ctx := context.Background()
 	db, _ := openAccessLogTestDB(t)

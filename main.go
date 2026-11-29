@@ -37,6 +37,7 @@ type RuntimeOptions struct {
 	ConfigPath        string
 	DataDir           string
 	BasePath          string
+	DDNSEndpoint      string
 	OIDCIssuer        string
 	OIDCClientID      string
 	OIDCClientSecret  string
@@ -99,6 +100,7 @@ func parseRuntimeOptions(args []string, getenv func(string) string) (RuntimeOpti
 	}
 	opts.BasePath = normalizedBase
 
+	opts.DDNSEndpoint = strings.TrimSpace(opts.DDNSEndpoint)
 	opts.OIDCIssuer = strings.TrimSpace(opts.OIDCIssuer)
 	opts.OIDCClientID = strings.TrimSpace(opts.OIDCClientID)
 	opts.OIDCRedirectURL = strings.TrimSpace(opts.OIDCRedirectURL)
@@ -122,6 +124,7 @@ func newRuntimeFlagSet(
 	fset.StringVar(&opts.ConfigPath, "config", strings.TrimSpace(getenv("WHO_CONFIG")), "Optional seed config.json file path (env: WHO_CONFIG)")
 	fset.StringVar(&opts.DataDir, "data-dir", envOrDefault(getenv, "WHO_DATA_DIR", defaultDataDir), "Directory holding who.db SQLite database (env: WHO_DATA_DIR)")
 	fset.StringVar(rawBasePath, "base-path", strings.TrimSpace(getenv("WHO_BASE_PATH")), "URL prefix for admin UI, /auth/*, and /api/v1/* (env: WHO_BASE_PATH)")
+	fset.StringVar(&opts.DDNSEndpoint, "ddns-endpoint", strings.TrimSpace(getenv("WHO_DDNS_ENDPOINT")), "Optional DDNS provider endpoint override (env: WHO_DDNS_ENDPOINT)")
 	fset.StringVar(&opts.OIDCIssuer, "oidc-issuer", strings.TrimSpace(getenv("WHO_OIDC_ISSUER")), "OIDC issuer URL (env: WHO_OIDC_ISSUER)")
 	fset.StringVar(&opts.OIDCClientID, "oidc-client-id", strings.TrimSpace(getenv("WHO_OIDC_CLIENT_ID")), "OIDC client ID (env: WHO_OIDC_CLIENT_ID)")
 	fset.StringVar(&opts.OIDCClientSecret, "oidc-client-secret", getenv("WHO_OIDC_CLIENT_SECRET"), "OIDC client secret (env: WHO_OIDC_CLIENT_SECRET)")
@@ -266,11 +269,12 @@ func initServer(ctx context.Context, opts *RuntimeOptions, db *storage.DB, acces
 	}
 
 	server := &Server{
-		db:        db,
-		store:     NewStore(),
-		accessLog: accessLogger,
-		auth:      authMgr,
-		verbose:   opts.Verbose,
+		db:           db,
+		store:        NewStore(),
+		accessLog:    accessLogger,
+		auth:         authMgr,
+		ddnsEndpoint: opts.DDNSEndpoint,
+		verbose:      opts.Verbose,
 	}
 	if err := server.ReloadFromDB(ctx); err != nil {
 		return nil, fmt.Errorf("reload runtime configuration: %w", err)
