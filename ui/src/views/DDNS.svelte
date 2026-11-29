@@ -196,6 +196,12 @@ const filteredRules = $derived.by(() =>
 
 const paged = $derived(paginateSlice(filteredRules, page, pageSize));
 
+$effect(() => {
+  if (page !== paged.page) {
+    page = paged.page;
+  }
+});
+
 const hasActiveFilters = $derived(
   filterChips.length > 0 || Boolean(filterText.trim()),
 );

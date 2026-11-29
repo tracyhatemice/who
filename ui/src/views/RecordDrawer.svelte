@@ -56,11 +56,14 @@ $effect(() => {
   const target = iam;
   app.dataVersion;
   if (!target) {
+    ++fetchSeq;
     lastLoadedIam = null;
     record = null;
     history = [];
     total = 0;
     page = 1;
+    loading = false;
+    loadingHistory = false;
     loadError = "";
     return;
   }
@@ -78,6 +81,7 @@ $effect(() => {
 async function loadDrawerData(targetIam, targetPage = page, targetPageSize = pageSize) {
   const seq = ++fetchSeq;
   loading = true;
+  loadingHistory = false;
   loadError = "";
 
   try {
@@ -96,12 +100,16 @@ async function loadDrawerData(targetIam, targetPage = page, targetPageSize = pag
     if (seq !== fetchSeq) return;
     loadError = err?.message || "Failed to load record history.";
   } finally {
-    if (seq === fetchSeq) loading = false;
+    if (seq === fetchSeq) {
+      loading = false;
+      loadingHistory = false;
+    }
   }
 }
 
 async function loadHistoryPage(targetIam, targetPage, targetPageSize) {
   const seq = ++fetchSeq;
+  loading = false;
   loadingHistory = true;
   try {
     const res = await getRecordHistory(targetIam, {
@@ -119,7 +127,10 @@ async function loadHistoryPage(targetIam, targetPage, targetPageSize) {
     if (seq !== fetchSeq) return;
     toast.error("Couldn't load history page", err?.message);
   } finally {
-    if (seq === fetchSeq) loadingHistory = false;
+    if (seq === fetchSeq) {
+      loading = false;
+      loadingHistory = false;
+    }
   }
 }
 

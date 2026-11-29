@@ -96,6 +96,18 @@ const sessionsPaged = $derived(
   paginateSlice(sessions, sessionsPage, sessionsPageSize),
 );
 
+$effect(() => {
+  if (secretsPage !== secretsPaged.page) {
+    secretsPage = secretsPaged.page;
+  }
+});
+
+$effect(() => {
+  if (sessionsPage !== sessionsPaged.page) {
+    sessionsPage = sessionsPaged.page;
+  }
+});
+
 // Backup State
 let includeSecrets = $state(false);
 let exporting = $state(false);
