@@ -1,0 +1,94 @@
+name: who-e2e
+
+networks:
+  e2e:
+    driver: bridge
+
+services:
+  traefik:
+    image: traefik:v3.6
+    ports:
+      - "127.0.0.1:18443:18443"
+    volumes:
+      - ./traefik/traefik.yml:/etc/traefik/traefik.yml:ro
+      - ./traefik/dynamic.yml:/etc/traefik/dynamic.yml:ro
+      - ./.generated/certs:/certs:ro
+    networks:
+      e2e:
+        aliases:
+          - app.who.localhost
+          - auth.who.localhost
+    depends_on:
+      - who
+      - authelia
+
+  glauth:
+    image: ghcr.io/glauth/glauth:v2.5.4
+    command: ["/app/glauth", "-c", "/app/config/config.cfg"]
+    volumes:
+      - ./glauth/glauth.cfg:/app/config/config.cfg:ro
+    networks:
+      - e2e
+
+  authelia:
+    image: authelia/authelia:4.39
+    command: ["authelia", "--config", "/config/configuration.yml"]
+    environment:
+      X_AUTHELIA_HEALTHCHECK: "1"
+    volumes:
+      - ./.generated/authelia-config.yml:/config/configuration.yml:ro
+    depends_on:
+      - glauth
+    restart: on-failure:5
+    healthcheck:
+      test: ["CMD-SHELL", "/app/healthcheck.sh"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+      start_period: 3s
+    networks:
+      - e2e
+
+  mock-sink:
+    image: node:24-alpine
+    command: ["node", "/app/server.mjs"]
+    environment:
+      PORT: "9999"
+    ports:
+      - "127.0.0.1:19999:9999"
+    volumes:
+      - ./mock-sink/server.mjs:/app/server.mjs:ro
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:9999/healthz').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+    networks:
+      - e2e
+
+  who:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    environment:
+      WHO_VERBOSE: "1"
+      WHO_BASE_PATH: /who
+      WHO_OIDC_ISSUER: https://auth.who.localhost:18443
+      WHO_OIDC_CLIENT_ID: who-e2e
+      WHO_OIDC_CLIENT_SECRET: who-e2e-client-secret-0123456789
+      WHO_OIDC_REDIRECT_URL: https://app.who.localhost:18443/who/auth/oidc/callback
+      WHO_OIDC_ALLOWED_EMAILS: admin@who.localhost
+      WHO_DDNS_ENDPOINT: http://mock-sink:9999
+      SSL_CERT_FILE: /certs/ca.crt
+    volumes:
+      - ./.generated/certs/ca.crt:/certs/ca.crt:ro
+      - ./.generated/who-data:/data
+      - ./.generated/touch:/touch
+    networks:
+      - e2e

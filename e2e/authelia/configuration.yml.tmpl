@@ -1,0 +1,67 @@
+theme: 'light'
+
+server:
+  address: 'tcp://:9091'
+
+log:
+  level: 'info'
+
+identity_validation:
+  reset_password:
+    jwt_secret: 'e2e-reset-password-jwt-secret-0123456789abcdef'
+
+authentication_backend:
+  password_reset:
+    disable: true
+  ldap:
+    implementation: 'glauth'
+    address: 'ldap://glauth:3893'
+    base_dn: 'dc=who,dc=localhost'
+    user: 'cn=authelia,ou=svcaccts,dc=who,dc=localhost'
+    password: 'BindPass123!'
+    users_filter: '(&(|({username_attribute}={input})({mail_attribute}={input}))(objectClass=posixAccount))'
+
+session:
+  secret: 'e2e-session-secret-0123456789abcdef0123456789'
+  cookies:
+    - domain: 'who.localhost'
+      authelia_url: 'https://auth.who.localhost:18443'
+      default_redirection_url: 'https://app.who.localhost:18443/who/'
+
+storage:
+  encryption_key: 'e2e-storage-encryption-key-0123456789abcdef01'
+  local:
+    path: '/tmp/authelia.sqlite3'
+
+notifier:
+  disable_startup_check: true
+  filesystem:
+    filename: '/tmp/authelia-notification.txt'
+
+access_control:
+  default_policy: 'one_factor'
+
+identity_providers:
+  oidc:
+    hmac_secret: 'e2e-oidc-hmac-secret-0123456789abcdef0123456789'
+    jwks:
+      - algorithm: 'RS256'
+        use: 'sig'
+        key: |
+{{JWKS_PEM_INDENTED}}
+    clients:
+      - client_id: 'who-e2e'
+        client_name: 'who E2E'
+        client_secret: '{{CLIENT_SECRET_HASH}}'
+        public: false
+        authorization_policy: 'one_factor'
+        consent_mode: 'implicit'
+        require_pkce: true
+        pkce_challenge_method: 'S256'
+        redirect_uris:
+          - 'https://app.who.localhost:18443/who/auth/oidc/callback'
+        scopes:
+          - 'openid'
+          - 'profile'
+          - 'email'
+        token_endpoint_auth_method: 'client_secret_basic'

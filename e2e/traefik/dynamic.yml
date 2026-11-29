@@ -1,0 +1,33 @@
+tls:
+  certificates:
+    - certFile: /certs/server.crt
+      keyFile: /certs/server.key
+
+http:
+  routers:
+    who-app:
+      rule: "Host(`app.who.localhost`)"
+      entryPoints:
+        - websecure
+      tls: {}
+      service: who-svc
+
+    authelia-auth:
+      rule: "Host(`auth.who.localhost`)"
+      entryPoints:
+        - websecure
+      tls: {}
+      service: authelia-svc
+
+  services:
+    who-svc:
+      loadBalancer:
+        passHostHeader: true
+        servers:
+          - url: "http://who:80"
+
+    authelia-svc:
+      loadBalancer:
+        passHostHeader: true
+        servers:
+          - url: "http://authelia:9091"
