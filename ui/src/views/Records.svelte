@@ -1,4 +1,5 @@
 <script>
+import { untrack } from "svelte";
 import ActionMenu from "../components/ActionMenu.svelte";
 import Button from "../components/Button.svelte";
 import CopyText from "../components/CopyText.svelte";
@@ -146,7 +147,7 @@ async function load(isManual = false) {
 
 $effect(() => {
   app.dataVersion;
-  load(false);
+  untrack(() => load(false));
 });
 
 const facets = $derived.by(() => {
@@ -470,16 +471,9 @@ function handleRowKeydown(e, iam) {
             >
               <!-- IAM Name (Row Header) -->
               <th scope="row" class="px-4 py-3 font-normal">
-                <div class="flex flex-col gap-0.5">
-                  <span class="font-mono text-[13px] font-semibold text-foreground">
-                    {r.iam}
-                  </span>
-                  {#if r.isAlias && r.alias?.length}
-                    <span class="truncate font-mono text-[11px] text-muted-foreground">
-                      → {r.alias.join(", ")}
-                    </span>
-                  {/if}
-                </div>
+                <span class="font-mono text-[13px] font-semibold text-foreground">
+                  {r.iam}
+                </span>
               </th>
 
               <!-- State & Type Badges -->

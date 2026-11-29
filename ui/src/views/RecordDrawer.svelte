@@ -75,7 +75,7 @@ $effect(() => {
     history = [];
     total = 0;
   }
-  loadDrawerData(target, targetPage, untrack(() => pageSize));
+  untrack(() => loadDrawerData(target, targetPage, pageSize));
 });
 
 async function loadDrawerData(targetIam, targetPage = page, targetPageSize = pageSize) {

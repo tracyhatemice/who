@@ -229,7 +229,7 @@ $effect(() => {
     return;
   }
   suppressedQuerySig = "";
-  load(false, params);
+  untrack(() => load(false, params));
 });
 
 function handleFilterChange({ chips, text }) {
