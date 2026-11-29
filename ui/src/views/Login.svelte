@@ -186,7 +186,7 @@ function startLogin() {
           <div class="flex flex-col gap-1">
             <h1 class="text-base font-semibold text-balance">Sign in</h1>
             <p class="text-sm leading-relaxed text-pretty text-muted-foreground">
-              Authenticate with your configured OpenID Connect provider to manage records, Route53 DDNS, webhooks, and logs.
+              Authenticate with your configured OpenID Connect provider to manage records, DDNS rules, webhooks, and logs.
             </p>
           </div>
 

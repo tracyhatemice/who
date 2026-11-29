@@ -6,6 +6,7 @@ import Icon from "../components/Icon.svelte";
 import Tag from "../components/Tag.svelte";
 import { createSecret, updateSecret } from "../lib/api.js";
 import {
+  DEFAULT_PROVIDER_ID,
   getProviderSpec,
   PROVIDERS,
   providerLabel,
@@ -18,7 +19,7 @@ let {
   open = $bindable(false),
   mode = "create",
   secret = null,
-  initialProvider = "route53",
+  initialProvider = DEFAULT_PROVIDER_ID,
   onsaved = undefined,
 } = $props();
 
@@ -26,7 +27,7 @@ const uid = $props.id();
 
 let formEl = $state(null);
 let name = $state("");
-let provider = $state("route53");
+let provider = $state(DEFAULT_PROVIDER_ID);
 let values = $state({});
 let revealed = $state({});
 let saving = $state(false);
@@ -57,7 +58,7 @@ $effect(() => {
   fieldErrors = {};
   if (mode === "edit" && secret) {
     name = secret.name ?? "";
-    provider = secret.provider || "route53";
+    provider = secret.provider || DEFAULT_PROVIDER_ID;
     values = initCredentialValues(provider, secret.credentials ?? {});
   } else {
     const startProv = getProviderSpec(initialProvider)?.id ?? PROVIDERS[0].id;

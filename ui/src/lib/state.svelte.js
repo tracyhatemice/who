@@ -27,7 +27,7 @@ export const NAV_ITEMS = [
     icon: "share",
     chord: "i",
     group: "automate",
-    description: "Route53 DNS zones and outbound HTTP webhooks triggered on IP changes.",
+    description: "Dynamic DNS rules and outbound HTTP webhooks triggered on IP changes.",
   },
   {
     id: "touch",

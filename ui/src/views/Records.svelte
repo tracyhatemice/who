@@ -507,7 +507,7 @@ function handleRowKeydown(e, iam) {
                         size="xs"
                         disabled={busy || !r.ip}
                         title={r.ip
-                          ? "Trigger Route53, webhook, and touch deliveries now"
+                          ? "Trigger DDNS, webhook, and touch deliveries now"
                           : "Set an IP before syncing"}
                         onclick={(e) => handleSync(e, r)}
                       >

@@ -11,6 +11,7 @@ import {
   deleteWebhook,
   listDDNS,
   listRecords,
+  listSecrets,
   listWebhooks,
   testDDNS,
   testWebhook,
@@ -24,6 +25,7 @@ import {
   formatNumber,
   formatRelative,
 } from "../lib/format.js";
+import { DEFAULT_PROVIDER_ID, providerLabel } from "../lib/providers.js";
 import {
   app,
   bumpDataVersion,
@@ -33,12 +35,11 @@ import { confirmDialog, toast } from "../lib/toast.svelte.js";
 import DDNSModal from "./DDNSModal.svelte";
 import WebhookModal from "./WebhookModal.svelte";
 
-const SECRET_MASK = "••••••••";
-
 let activeTab = $state(app.route.sub === "webhooks" ? "webhooks" : "ddns");
 let ddnsItems = $state([]);
 let webhookItems = $state([]);
 let existingRecords = $state([]);
+let secrets = $state([]);
 let loading = $state(true);
 let refreshing = $state(false);
 let loadError = $state("");
@@ -71,15 +72,17 @@ async function load(isManual = false) {
   else if (!ddnsItems.length && !webhookItems.length) loading = true;
 
   try {
-    const [ddnsRes, whRes, recRes] = await Promise.all([
+    const [ddnsRes, whRes, recRes, secRes] = await Promise.all([
       listDDNS(),
       listWebhooks(),
       listRecords(),
+      listSecrets(),
     ]);
     if (seq !== reqSeq) return;
     ddnsItems = ddnsRes?.items ?? [];
     webhookItems = whRes?.items ?? [];
     existingRecords = recRes?.items ?? [];
+    secrets = secRes?.items ?? [];
     loadError = "";
   } catch (err) {
     if (seq !== reqSeq) return;
@@ -135,7 +138,10 @@ const filteredDDNS = $derived.by(() => {
     (r) =>
       r.iam.toLowerCase().includes(q) ||
       r.domain.toLowerCase().includes(q) ||
-      r.zoneId.toLowerCase().includes(q) ||
+      (r.zoneId ?? "").toLowerCase().includes(q) ||
+      (r.provider || "").toLowerCase().includes(q) ||
+      providerLabel(r.provider).toLowerCase().includes(q) ||
+      (r.secretName || "").toLowerCase().includes(q) ||
       (r.ipVersion || "auto").toLowerCase().includes(q),
   );
 });
@@ -175,12 +181,11 @@ async function handleToggleDDNS(rule, nextEnabled) {
   try {
     await updateDDNS(rule.id, {
       iam: rule.iam,
-      provider: rule.provider || "route53",
+      provider: rule.provider || DEFAULT_PROVIDER_ID,
+      secretId: rule.secretId,
       domain: rule.domain,
       ipVersion: rule.ipVersion,
       zoneId: rule.zoneId,
-      accessKey: rule.accessKey,
-      secretKey: rule.secretKey ? SECRET_MASK : "",
       ttl: rule.ttl,
       enabled: nextEnabled,
     });
@@ -198,16 +203,17 @@ async function handleToggleDDNS(rule, nextEnabled) {
 
 async function handleTestDDNS(rule) {
   testingDdnsId = rule.id;
+  const provName = providerLabel(rule.provider);
   try {
     const res = await testDDNS(rule.id);
     if (res.status === "ok") {
       toast.success(
-        `Route53 UPSERT succeeded (${formatDurationMs(res.durationMs)})`,
+        `${provName} update succeeded (${formatDurationMs(res.durationMs)})`,
         `${rule.domain} → ${res.ip || "current IP"}`,
       );
     } else {
       toast.error(
-        `Route53 test failed for ${rule.domain}`,
+        `${provName} test failed for ${rule.domain}`,
         res.error || `HTTP ${res.httpStatus}`,
       );
     }
@@ -220,9 +226,13 @@ async function handleTestDDNS(rule) {
 }
 
 async function handleDeleteDDNS(rule) {
+  const provName = providerLabel(rule.provider);
+  const zoneDetail = rule.zoneId
+    ? ` (${provName} zone ${rule.zoneId})`
+    : ` (${provName})`;
   const ok = await confirmDialog({
-    title: `Delete Route53 rule for ${rule.domain}?`,
-    description: `Changes to ${rule.iam} will stop updating ${rule.domain} in zone ${rule.zoneId}. Existing DNS records in AWS are not deleted.`,
+    title: `Delete DDNS rule for ${rule.domain}?`,
+    description: `Changes to ${rule.iam} will stop updating ${rule.domain}${zoneDetail}. Existing DNS records at your provider are not deleted.`,
     confirmText: "Delete Rule",
     danger: true,
   });
@@ -309,7 +319,7 @@ async function handleDeleteWebhook(hook) {
 
 <PageHeader
   title="DDNS & Webhooks"
-  description="Route53 DNS zones and outbound HTTP webhooks triggered on IP changes."
+  description="Dynamic DNS rules and outbound HTTP webhooks triggered on IP changes."
 >
   {#snippet actions()}
     <Button
@@ -348,7 +358,7 @@ async function handleDeleteWebhook(hook) {
         class="who-tab relative inline-flex h-9 shrink-0 items-center gap-2 px-3 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
       >
         <Icon name="globe" size={14} />
-        <span>Route53 DDNS</span>
+        <span>DDNS</span>
         <span class="rounded-full bg-sidebar px-1.5 py-0.5 text-[11px] tabular-nums text-muted-foreground ring-1 ring-inset ring-border">
           {formatNumber(ddnsItems.length)}
         </span>
@@ -394,7 +404,7 @@ async function handleDeleteWebhook(hook) {
         spellcheck="false"
         placeholder={activeTab === "webhooks"
           ? "Filter IAM, URL, or header…"
-          : "Filter IAM, domain, or zone ID…"}
+          : "Filter IAM, domain, provider, secret, or zone…"}
         bind:value={query}
         class="h-8.5 w-full rounded-lg border border-input bg-card pr-8 pl-8.5 text-sm text-foreground shadow-2xs outline-none placeholder:text-faint-foreground focus:border-ring focus:ring-2 focus:ring-ring/40"
       />
@@ -421,7 +431,7 @@ async function handleDeleteWebhook(hook) {
 
 <!-- Tab Panels in normal block flow; padding/borders live on inner wrappers so hidden="until-found" collapses cleanly to 0px without intercepting pointer events -->
 <div class="min-w-0">
-  <!-- Route53 DDNS Panel -->
+  <!-- DDNS Panel -->
   <div
     id="panel-ddns"
     role="tabpanel"
@@ -441,7 +451,7 @@ async function handleDeleteWebhook(hook) {
         </div>
       {:else if loadError && ddnsItems.length === 0}
         <div class="rounded-xl border border-border bg-card shadow-panel">
-          <Empty icon="alert" title="Couldn't load Route53 rules">
+          <Empty icon="alert" title="Couldn't load DDNS rules">
             {loadError}
             {#snippet action()}
               <Button onclick={() => load(true)}>Retry</Button>
@@ -450,8 +460,8 @@ async function handleDeleteWebhook(hook) {
         </div>
       {:else if ddnsItems.length === 0}
         <div class="rounded-xl border border-border bg-card shadow-panel">
-          <Empty icon="globe" title="No Route53 DDNS rules yet">
-            Connect an AWS Route53 hosted zone to automatically upsert <code class="font-mono text-xs">A</code> or <code class="font-mono text-xs">AAAA</code> records whenever an IAM host changes IP.
+          <Empty icon="globe" title="No DDNS rules yet">
+            Connect a DNS provider zone to automatically upsert <code class="font-mono text-xs">A</code> or <code class="font-mono text-xs">AAAA</code> records whenever an IAM host changes IP.
             {#snippet action()}
               <Button
                 variant="primary"
@@ -470,7 +480,7 @@ async function handleDeleteWebhook(hook) {
       {:else if filteredDDNS.length === 0}
         <div class="rounded-xl border border-border bg-card shadow-panel">
           <Empty icon="search" title="No matching DDNS rules">
-            No Route53 rules matched "{query}".
+            No DDNS rules matched "{query}".
             {#snippet action()}
               <Button onclick={() => (query = "")}>Clear filter</Button>
             {/snippet}
@@ -481,17 +491,17 @@ async function handleDeleteWebhook(hook) {
         <div
           tabindex="0"
           role="region"
-          aria-label="Route53 DDNS rules"
+          aria-label="DDNS rules"
           class="who-table-region overflow-x-auto rounded-xl border border-border bg-card shadow-panel outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
         >
           <table class="who-resp-table w-full text-left text-sm">
-            <caption class="sr-only">Route53 DDNS rules</caption>
+            <caption class="sr-only">DDNS rules</caption>
             <thead class="border-b border-border bg-sidebar/75 text-xs font-medium text-muted-foreground">
               <tr>
                 <th scope="col" class="px-4 py-2.5 font-medium">Domain</th>
+                <th scope="col" class="px-3 py-2.5 font-medium">Provider &amp; Secret</th>
                 <th scope="col" class="px-3 py-2.5 font-medium">IAM</th>
                 <th scope="col" class="px-3 py-2.5 font-medium">Type &amp; TTL</th>
-                <th scope="col" class="px-3 py-2.5 font-medium">Zone ID</th>
                 <th scope="col" class="px-3 py-2.5 font-medium">Enabled</th>
                 <th scope="col" class="px-3 py-2.5 font-medium">Last Delivery</th>
                 <th scope="col" class="px-4 py-2.5 text-right font-medium">Actions</th>
@@ -506,13 +516,23 @@ async function handleDeleteWebhook(hook) {
                   <th scope="row" class="px-4 py-3 font-normal">
                     <div class="flex flex-col items-start gap-0.5">
                       <CopyText inline value={rule.domain} label="Copy domain" class="-ms-1.5 font-semibold" />
-                      {#if rule.accessKey}
+                      {#if rule.zoneId}
                         <span class="font-mono text-[11px] text-faint-foreground">
-                          Key: {rule.accessKey}
+                          Zone: {rule.zoneId}
                         </span>
                       {/if}
                     </div>
                   </th>
+
+                  <td data-col="Provider & Secret" class="px-3 py-3 whitespace-nowrap">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <Tag tone="brand">{providerLabel(rule.provider)}</Tag>
+                      <span class="inline-flex items-center gap-1 font-mono text-xs text-muted-foreground">
+                        <Icon name="key" size={12} class="text-faint-foreground" />
+                        <span>{rule.secretName || `#${rule.secretId}`}</span>
+                      </span>
+                    </div>
+                  </td>
 
                   <td data-col="IAM" class="px-3 py-3 whitespace-nowrap">
                     <button
@@ -533,17 +553,11 @@ async function handleDeleteWebhook(hook) {
                     </div>
                   </td>
 
-                  <td data-col="Zone ID" class="px-3 py-3 whitespace-nowrap">
-                    <code class="font-mono text-xs text-muted-foreground">
-                      {rule.zoneId}
-                    </code>
-                  </td>
-
                   <td data-col="Enabled" class="px-3 py-3 whitespace-nowrap">
                     <Switch
                       checked={rule.enabled}
                       disabled={busy}
-                      label="Route53 rule for {rule.domain}"
+                      label="DDNS rule for {rule.domain}"
                       onchange={(next) => handleToggleDDNS(rule, next)}
                     />
                   </td>
@@ -831,6 +845,12 @@ async function handleDeleteWebhook(hook) {
   mode={ddnsModalMode}
   rule={ddnsModalRule}
   {existingRecords}
+  {secrets}
+  onsecretcreated={(created) => {
+    if (!secrets.some((s) => s.id === created.id)) {
+      secrets = [...secrets, created];
+    }
+  }}
 />
 
 <WebhookModal

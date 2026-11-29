@@ -16,6 +16,7 @@ const CATEGORIES = [
   { id: "auth", label: "Auth" },
   { id: "record", label: "Records" },
   { id: "ddns", label: "DDNS" },
+  { id: "secret", label: "Secrets" },
   { id: "webhook", label: "Webhooks" },
   { id: "touch", label: "Touch" },
   { id: "settings", label: "Settings" },
@@ -106,6 +107,7 @@ async function loadMore() {
 function categoryTone(cat) {
   if (cat === "auth") return "brand";
   if (cat === "record") return "success";
+  if (cat === "secret") return "warning";
   if (cat === "ddns" || cat === "webhook" || cat === "touch") return "outline";
   if (cat === "settings") return "warning";
   return "neutral";

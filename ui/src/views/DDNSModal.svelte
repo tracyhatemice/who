@@ -1,20 +1,29 @@
 <script>
-import { tick } from "svelte";
+import { tick, untrack } from "svelte";
 import Button from "../components/Button.svelte";
 import Dialog from "../components/Dialog.svelte";
 import Icon from "../components/Icon.svelte";
 import Switch from "../components/Switch.svelte";
 import { createDDNS, updateDDNS } from "../lib/api.js";
+import {
+  DEFAULT_PROVIDER_ID,
+  formatSecretSummary,
+  getProviderSpec,
+  PROVIDERS,
+  providerLabel,
+  selectDefaultSecretId,
+} from "../lib/providers.js";
 import { bumpDataVersion } from "../lib/state.svelte.js";
 import { toast } from "../lib/toast.svelte.js";
-
-const SECRET_MASK = "••••••••";
+import SecretModal from "./SecretModal.svelte";
 
 let {
   open = $bindable(false),
   mode = "create",
   rule = null,
   existingRecords = [],
+  secrets = [],
+  onsecretcreated = undefined,
   onsaved = undefined,
 } = $props();
 
@@ -22,60 +31,119 @@ const uid = $props.id();
 
 let formEl = $state(null);
 let iam = $state("");
+let provider = $state(DEFAULT_PROVIDER_ID);
+let secretId = $state("");
 let domain = $state("");
 let zoneId = $state("");
 let ipVersion = $state("");
 let ttl = $state("300");
-let accessKey = $state("");
-let secretKey = $state("");
-let showSecret = $state(false);
 let enabled = $state(true);
 let saving = $state(false);
 let submitError = $state("");
 
+let secretModalOpen = $state(false);
+let localCreatedSecrets = $state([]);
+
 let touched = $state({});
 let fieldErrors = $state({});
+let wasOpen = false;
 
-const hasStoredSecret = $derived(
-  mode === "edit" && Boolean(rule?.secretKey),
+const spec = $derived(getProviderSpec(provider) ?? PROVIDERS[0]);
+
+const mergedSecrets = $derived.by(() => {
+  const byId = new Map();
+  for (const s of secrets ?? []) {
+    byId.set(s.id, s);
+  }
+  for (const s of localCreatedSecrets) {
+    if (!byId.has(s.id)) {
+      byId.set(s.id, s);
+    }
+  }
+  return [...byId.values()].sort((a, b) => a.name.localeCompare(b.name));
+});
+
+const providerSecrets = $derived(
+  mergedSecrets.filter((s) => s.provider === provider),
 );
 
 const plainIamNames = $derived(
   existingRecords.filter((r) => !r.isAlias).map((r) => r.iam),
 );
 
-$effect(() => {
-  if (!open) return;
+function initForm() {
   submitError = "";
-  showSecret = false;
+  localCreatedSecrets = [];
   touched = {};
   fieldErrors = {};
   if (mode === "edit" && rule) {
+    const startProv = rule.provider || DEFAULT_PROVIDER_ID;
     iam = rule.iam ?? "";
+    provider = startProv;
+    secretId = rule.secretId ? String(rule.secretId) : "";
     domain = rule.domain ?? "";
     zoneId = rule.zoneId ?? "";
     ipVersion = rule.ipVersion ?? "";
     ttl = String(rule.ttl ?? 300);
-    accessKey = rule.accessKey ?? "";
-    secretKey = "";
     enabled = Boolean(rule.enabled);
   } else {
     iam = "";
+    provider = DEFAULT_PROVIDER_ID;
+    secretId = selectDefaultSecretId(secrets, DEFAULT_PROVIDER_ID, "");
     domain = "";
     zoneId = "";
     ipVersion = "";
     ttl = "300";
-    accessKey = "";
-    secretKey = "";
     enabled = true;
   }
+}
+
+$effect(() => {
+  if (!open) {
+    wasOpen = false;
+    secretModalOpen = false;
+    return;
+  }
+  if (wasOpen) return;
+  wasOpen = true;
+  untrack(() => initForm());
 });
+
+function handleProviderChange(e) {
+  const nextProv = e.currentTarget.value;
+  provider = nextProv;
+  secretId = selectDefaultSecretId(mergedSecrets, nextProv, secretId);
+  submitError = "";
+  if (fieldErrors.secretId) {
+    const next = { ...fieldErrors };
+    delete next.secretId;
+    fieldErrors = next;
+  }
+}
+
+function handleSecretCreated(created) {
+  localCreatedSecrets = [...localCreatedSecrets, created];
+  secretId = String(created.id);
+  if (fieldErrors.secretId) {
+    const next = { ...fieldErrors };
+    delete next.secretId;
+    fieldErrors = next;
+  }
+  onsecretcreated?.(created);
+}
 
 function validateField(name) {
   if (name === "iam") {
     const v = iam.trim();
     if (!v) return "Enter the IAM record name that triggers this rule.";
     if (/[\s/?#]/.test(v)) return "IAM name cannot contain spaces, slashes, or ?/#.";
+    return "";
+  }
+  if (name === "secretId") {
+    const idNum = Number(secretId);
+    if (!secretId || !Number.isInteger(idNum) || idNum <= 0) {
+      return `Select a ${providerLabel(provider)} secret (or create one).`;
+    }
     return "";
   }
   if (name === "domain") {
@@ -87,8 +155,9 @@ function validateField(name) {
     return "";
   }
   if (name === "zoneId") {
+    if (!spec?.zoneIdRequired) return "";
     const v = zoneId.trim();
-    if (!v) return "Enter your AWS Route53 Hosted Zone ID.";
+    if (!v) return `Enter the ${spec.zoneIdLabel || "Zone ID"}.`;
     if (/\s/.test(v)) return "Zone ID cannot contain whitespace.";
     return "";
   }
@@ -140,7 +209,7 @@ async function handleSubmit(e) {
   e.preventDefault();
   if (saving) return;
 
-  const names = ["iam", "domain", "zoneId", "ttl"];
+  const names = ["iam", "secretId", "domain", "zoneId", "ttl"];
   const nextErrors = {};
   for (const n of names) {
     const msg = validateField(n);
@@ -148,10 +217,12 @@ async function handleSubmit(e) {
   }
 
   if (Object.keys(nextErrors).length > 0) {
-    touched = { iam: true, domain: true, zoneId: true, ttl: true };
+    touched = { iam: true, secretId: true, domain: true, zoneId: true, ttl: true };
     fieldErrors = nextErrors;
     await tick();
-    formEl?.querySelector('[aria-invalid="true"]')?.focus();
+    formEl
+      ?.querySelector('[aria-invalid="true"], [data-field-invalid="true"]')
+      ?.focus();
     return;
   }
 
@@ -159,21 +230,14 @@ async function handleSubmit(e) {
   submitError = "";
 
   const parsedTtl = String(ttl).trim() === "" ? 300 : Number(String(ttl).trim());
-  const nextSecret =
-    secretKey !== ""
-      ? secretKey
-      : hasStoredSecret
-        ? SECRET_MASK
-        : "";
 
   const payload = {
     iam: iam.trim(),
-    provider: "route53",
+    provider,
+    secretId: Number(secretId),
     domain: domain.trim(),
     ipVersion,
     zoneId: zoneId.trim(),
-    accessKey: accessKey.trim(),
-    secretKey: nextSecret,
     ttl: parsedTtl > 0 ? parsedTtl : 300,
     enabled,
   };
@@ -186,14 +250,15 @@ async function handleSubmit(e) {
 
     toast.success(
       mode === "edit"
-        ? `Updated Route53 rule ${payload.domain}`
-        : `Created Route53 rule ${payload.domain}`,
+        ? `Updated DDNS rule ${payload.domain}`
+        : `Created DDNS rule ${payload.domain}`,
+      providerLabel(provider),
     );
     bumpDataVersion();
     open = false;
     onsaved?.(saved);
   } catch (err) {
-    submitError = err?.message || "Failed to save Route53 DDNS rule.";
+    submitError = err?.message || "Failed to save DDNS rule.";
   } finally {
     saving = false;
   }
@@ -203,10 +268,10 @@ async function handleSubmit(e) {
 <Dialog
   bind:open
   size="md"
-  title={mode === "edit" ? `Edit Route53 Rule` : "New Route53 DDNS Rule"}
+  title={mode === "edit" ? "Edit DDNS Rule" : "New DDNS Rule"}
   description={mode === "edit"
-    ? "Update target record, hosted zone, or TTL without overwriting your stored AWS secret."
-    : "Automatically upsert an A or AAAA record in AWS Route53 whenever an IAM host's IP changes."}
+    ? "Update DNS target, zone, provider secret, or TTL."
+    : "Automatically upsert DNS A or AAAA records whenever an IAM host's IP changes."}
 >
   <form
     bind:this={formEl}
@@ -221,7 +286,7 @@ async function handleSubmit(e) {
         IAM Host Record <span aria-hidden="true" class="text-destructive">*</span>
       </label>
       <span id="{uid}-iam-hint" class="text-xs text-muted-foreground">
-        Plain IAM record whose IP changes trigger this Route53 update.
+        Plain IAM record whose IP changes trigger this DNS update.
       </span>
       <input
         id="{uid}-iam"
@@ -255,8 +320,92 @@ async function handleSubmit(e) {
       {/if}
     </div>
 
-    <!-- Domain & Zone ID -->
+    <!-- DNS Provider & Reusable Provider Secret -->
     <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+      <div class="flex flex-col gap-1">
+        <label for="{uid}-provider" class="text-xs font-medium text-foreground">
+          DNS Provider <span aria-hidden="true" class="text-destructive">*</span>
+        </label>
+        <span id="{uid}-provider-hint" class="text-xs text-muted-foreground">
+          Target DNS service API.
+        </span>
+        <select
+          id="{uid}-provider"
+          name="provider"
+          value={provider}
+          onchange={handleProviderChange}
+          aria-invalid="false"
+          aria-describedby="{uid}-provider-hint"
+          class="mt-0.5 h-9 w-full rounded-lg border border-input bg-background px-3 text-sm text-foreground shadow-2xs outline-none focus:border-ring focus:ring-2 focus:ring-ring/40"
+        >
+          {#each PROVIDERS as p (p.id)}
+            <option value={p.id}>{p.label}</option>
+          {/each}
+        </select>
+      </div>
+
+      <div class="flex flex-col gap-1">
+        <div class="flex items-center justify-between gap-2">
+          <label for="{uid}-secret" class="text-xs font-medium text-foreground">
+            Provider Secret <span aria-hidden="true" class="text-destructive">*</span>
+          </label>
+          <button
+            type="button"
+            onclick={() => (secretModalOpen = true)}
+            class="inline-flex items-center gap-1 text-xs font-medium text-foreground hover:underline focus-visible:ring-2 focus-visible:ring-ring/60"
+          >
+            <Icon name="plus" size={12} />
+            <span>New Secret</span>
+          </button>
+        </div>
+        <span id="{uid}-secret-hint" class="text-xs text-muted-foreground">
+          Saved {providerLabel(provider)} credentials.
+        </span>
+
+        {#if providerSecrets.length === 0}
+          <button
+            id="{uid}-secret"
+            type="button"
+            data-field-invalid={fieldErrors.secretId ? "true" : undefined}
+            aria-describedby={describedBy(`${uid}-secret-hint`, `${uid}-secret-err`, Boolean(fieldErrors.secretId))}
+            onclick={() => (secretModalOpen = true)}
+            class="mt-0.5 flex h-9 w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-input bg-sidebar/60 px-3 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring/60"
+          >
+            <Icon name="key" size={13} />
+            <span>Create a {providerLabel(provider)} secret…</span>
+          </button>
+        {:else}
+          <select
+            id="{uid}-secret"
+            name="secretId"
+            required
+            bind:value={secretId}
+            aria-invalid={fieldErrors.secretId ? "true" : "false"}
+            aria-describedby={describedBy(`${uid}-secret-hint`, `${uid}-secret-err`, Boolean(fieldErrors.secretId))}
+            onchange={() => handleInput("secretId")}
+            onblur={() => handleBlur("secretId")}
+            class="mt-0.5 h-9 w-full rounded-lg border border-input bg-background px-3 text-sm text-foreground shadow-2xs outline-none focus:border-ring focus:ring-2 focus:ring-ring/40"
+          >
+            <option value="" disabled>Select a saved secret…</option>
+            {#each providerSecrets as s (s.id)}
+              <option value={String(s.id)}>
+                {s.name} — {formatSecretSummary(s)}
+              </option>
+            {/each}
+          </select>
+        {/if}
+
+        {#if fieldErrors.secretId}
+          <p id="{uid}-secret-err" class="flex items-center gap-1.5 text-xs text-error">
+            <Icon name="alert" size={13} />
+            <span>{fieldErrors.secretId}</span>
+          </p>
+        {/if}
+      </div>
+    </div>
+
+    <!-- Domain & Zone ID -->
+    <div class="grid grid-cols-1 gap-4 {spec?.zoneIdRequired ? 'sm:grid-cols-2' : ''}">
       <div class="flex flex-col gap-1">
         <label for="{uid}-domain" class="text-xs font-medium text-foreground">
           DNS Domain <span aria-hidden="true" class="text-destructive">*</span>
@@ -288,36 +437,38 @@ async function handleSubmit(e) {
         {/if}
       </div>
 
-      <div class="flex flex-col gap-1">
-        <label for="{uid}-zone" class="text-xs font-medium text-foreground">
-          Route53 Zone ID <span aria-hidden="true" class="text-destructive">*</span>
-        </label>
-        <span id="{uid}-zone-hint" class="text-xs text-muted-foreground">
-          Hosted zone identifier.
-        </span>
-        <input
-          id="{uid}-zone"
-          name="zoneId"
-          type="text"
-          required
-          autocorrect="off"
-          autocapitalize="none"
-          spellcheck="false"
-          placeholder="Z0123456789ABCDEF"
-          bind:value={zoneId}
-          aria-invalid={fieldErrors.zoneId ? "true" : "false"}
-          aria-describedby={describedBy(`${uid}-zone-hint`, `${uid}-zone-err`, Boolean(fieldErrors.zoneId))}
-          oninput={() => handleInput("zoneId")}
-          onblur={() => handleBlur("zoneId")}
-          class="mt-0.5 h-9 w-full rounded-lg border border-input bg-background px-3 font-mono text-sm text-foreground shadow-2xs outline-none placeholder:font-sans placeholder:text-faint-foreground focus:border-ring focus:ring-2 focus:ring-ring/40"
-        />
-        {#if fieldErrors.zoneId}
-          <p id="{uid}-zone-err" class="flex items-center gap-1.5 text-xs text-error">
-            <Icon name="alert" size={13} />
-            <span>{fieldErrors.zoneId}</span>
-          </p>
-        {/if}
-      </div>
+      {#if spec?.zoneIdRequired}
+        <div class="flex flex-col gap-1">
+          <label for="{uid}-zone" class="text-xs font-medium text-foreground">
+            {spec.zoneIdLabel || "Zone ID"} <span aria-hidden="true" class="text-destructive">*</span>
+          </label>
+          <span id="{uid}-zone-hint" class="text-xs text-muted-foreground">
+            Target DNS zone identifier.
+          </span>
+          <input
+            id="{uid}-zone"
+            name="zoneId"
+            type="text"
+            required
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            placeholder={spec.zoneIdPlaceholder || "Zone ID"}
+            bind:value={zoneId}
+            aria-invalid={fieldErrors.zoneId ? "true" : "false"}
+            aria-describedby={describedBy(`${uid}-zone-hint`, `${uid}-zone-err`, Boolean(fieldErrors.zoneId))}
+            oninput={() => handleInput("zoneId")}
+            onblur={() => handleBlur("zoneId")}
+            class="mt-0.5 h-9 w-full rounded-lg border border-input bg-background px-3 font-mono text-sm text-foreground shadow-2xs outline-none placeholder:font-sans placeholder:text-faint-foreground focus:border-ring focus:ring-2 focus:ring-ring/40"
+          />
+          {#if fieldErrors.zoneId}
+            <p id="{uid}-zone-err" class="flex items-center gap-1.5 text-xs text-error">
+              <Icon name="alert" size={13} />
+              <span>{fieldErrors.zoneId}</span>
+            </p>
+          {/if}
+        </div>
+      {/if}
     </div>
 
     <!-- IP Version (3 mutually exclusive options -> visible radio group per modern-web-guidance `forms`) & TTL -->
@@ -380,73 +531,6 @@ async function handleSubmit(e) {
       </div>
     </div>
 
-    <!-- AWS Credentials -->
-    <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-      <div class="flex flex-col gap-1">
-        <label for="{uid}-ak" class="text-xs font-medium text-foreground">
-          AWS Access Key ID
-        </label>
-        <span id="{uid}-ak-hint" class="text-xs text-muted-foreground">
-          IAM user key with <code class="font-mono">ChangeResourceRecordSets</code>.
-        </span>
-        <input
-          id="{uid}-ak"
-          name="accessKey"
-          type="text"
-          autocomplete="off"
-          autocorrect="off"
-          autocapitalize="none"
-          spellcheck="false"
-          placeholder="AKIAIOSFODNN7EXAMPLE"
-          bind:value={accessKey}
-          aria-invalid="false"
-          aria-describedby="{uid}-ak-hint"
-          class="mt-0.5 h-9 w-full rounded-lg border border-input bg-background px-3 font-mono text-sm text-foreground shadow-2xs outline-none placeholder:font-sans placeholder:text-faint-foreground focus:border-ring focus:ring-2 focus:ring-ring/40"
-        />
-      </div>
-
-      <div class="flex flex-col gap-1">
-        <div class="flex items-center justify-between gap-2">
-          <label for="{uid}-sk" class="text-xs font-medium text-foreground">
-            AWS Secret Access Key
-          </label>
-          {#if secretKey}
-            <button
-              type="button"
-              aria-label="{showSecret ? 'Hide' : 'Show'} AWS secret key"
-              onclick={() => (showSecret = !showSecret)}
-              class="text-xs font-medium text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60"
-            >
-              {showSecret ? "Hide" : "Show"}
-            </button>
-          {/if}
-        </div>
-        <span id="{uid}-sk-hint" class="text-xs text-muted-foreground">
-          {#if hasStoredSecret}
-            Stored secret preserved when left blank.
-          {:else}
-            Used to sign Route53 SigV4 requests.
-          {/if}
-        </span>
-        <input
-          id="{uid}-sk"
-          name="secretKey"
-          type={showSecret ? "text" : "password"}
-          autocomplete="new-password"
-          autocorrect="off"
-          autocapitalize="none"
-          spellcheck="false"
-          placeholder={hasStoredSecret
-            ? "•••••••• (unchanged — enter new key to replace)"
-            : "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"}
-          bind:value={secretKey}
-          aria-invalid="false"
-          aria-describedby="{uid}-sk-hint"
-          class="mt-0.5 h-9 w-full rounded-lg border border-input bg-background px-3 font-mono text-sm text-foreground shadow-2xs outline-none placeholder:font-sans placeholder:text-faint-foreground focus:border-ring focus:ring-2 focus:ring-ring/40"
-        />
-      </div>
-    </div>
-
     <!-- Enabled Switch -->
     <div class="flex items-center justify-between gap-3 rounded-lg border border-border bg-sidebar/55 px-3.5 py-2.5">
       <div class="min-w-0">
@@ -454,10 +538,10 @@ async function handleSubmit(e) {
           Rule Enabled
         </label>
         <p class="text-xs text-muted-foreground">
-          Dispatch Route53 DNS updates automatically when <code class="font-mono">{iam.trim() || "{iam}"}</code> changes IP.
+          Dispatch DNS updates automatically when <code class="font-mono">{iam.trim() || "{iam}"}</code> changes IP.
         </p>
       </div>
-      <Switch id="{uid}-enabled" bind:checked={enabled} label="Enable Route53 DDNS rule" />
+      <Switch id="{uid}-enabled" bind:checked={enabled} label="Enable DDNS rule" />
     </div>
 
     {#if submitError}
@@ -479,13 +563,21 @@ async function handleSubmit(e) {
       variant="primary"
       loading={saving}
     >
-      {mode === "edit" ? "Save Changes" : "Create DDNS Rule"}
+      {mode === "edit" ? "Save Changes" : "Create Rule"}
     </Button>
   {/snippet}
 </Dialog>
 
+<!-- Rendered as a sibling top-layer <dialog> (outside DDNSModal's <form>) so nested <form> elements never occur -->
+<SecretModal
+  bind:open={secretModalOpen}
+  mode="create"
+  initialProvider={provider}
+  onsaved={handleSecretCreated}
+/>
+
 <style>
-  .who-validated-form :is(:user-invalid, [aria-invalid="true"]) {
+  .who-validated-form :is(:user-invalid, [aria-invalid="true"], [data-field-invalid="true"]) {
     border-color: var(--error);
   }
 </style>

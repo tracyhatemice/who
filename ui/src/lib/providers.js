@@ -1,5 +1,20 @@
 export const SECRET_MASK = "••••••••";
 
+export function selectDefaultSecretId(secrets, provider, currentSecretId = "") {
+  const cleanProv = String(provider ?? "").trim().toLowerCase();
+  const matching = (secrets ?? []).filter(
+    (s) => String(s.provider ?? "").trim().toLowerCase() === cleanProv,
+  );
+  const cur = String(currentSecretId ?? "").trim();
+  if (cur && matching.some((s) => String(s.id) === cur)) {
+    return cur;
+  }
+  if (matching.length === 1) {
+    return String(matching[0].id);
+  }
+  return "";
+}
+
 export const PROVIDERS = [
   {
     id: "route53",
@@ -28,6 +43,8 @@ export const PROVIDERS = [
     ],
   },
 ];
+
+export const DEFAULT_PROVIDER_ID = PROVIDERS[0].id;
 
 const KNOWN_PROVIDER_LABELS = {
   route53: "AWS Route53",

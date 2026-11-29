@@ -7,6 +7,7 @@ import {
   hasMissingRequiredSecret,
   PROVIDERS,
   providerLabel,
+  selectDefaultSecretId,
 } from "./providers.js";
 
 test("PROVIDERS registry and labels generalize DDNS providers", () => {
@@ -52,4 +53,16 @@ test("formatSecretSummary and hasMissingRequiredSecret handle masked vs structur
     },
   };
   assert.equal(formatSecretSummary(secretOnlyProvider), "Configured");
+});
+
+test("selectDefaultSecretId preserves matching secret or auto-selects single candidate", () => {
+  const secrets = [
+    { id: 10, name: "aws-a", provider: "route53" },
+    { id: 11, name: "aws-b", provider: "route53" },
+    { id: 20, name: "cf-only", provider: "cloudflare" },
+  ];
+  assert.equal(selectDefaultSecretId(secrets, "route53", "11"), "11");
+  assert.equal(selectDefaultSecretId(secrets, "route53", "20"), "");
+  assert.equal(selectDefaultSecretId(secrets, "cloudflare", "11"), "20");
+  assert.equal(selectDefaultSecretId([], "route53", ""), "");
 });

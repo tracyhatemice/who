@@ -119,7 +119,7 @@ async function handleSync() {
       `Triggered side effects for ${iam}`,
       res?.ip ? `Dispatched with IP ${res.ip}` : "",
     );
-    // Allow async Route53/Webhook/Touch goroutines a brief moment to settle in SQLite
+    // Allow async DDNS/Webhook/Touch goroutines a brief moment to settle in SQLite
     setTimeout(() => {
       bumpDataVersion();
     }, 350);
@@ -221,7 +221,7 @@ const subtitle = $derived.by(() => {
           size="xs"
           loading={syncing}
           onclick={handleSync}
-          title="Re-trigger Route53, webhook, and touch-file side effects"
+          title="Re-trigger DDNS, webhook, and touch-file side effects"
         >
           <Icon name="bolt" size={13} />
           Sync Now
@@ -306,7 +306,7 @@ const subtitle = $derived.by(() => {
         <!-- Side Effects & Token Controls -->
         <div class="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3 text-xs text-muted-foreground tabular-nums">
           <div class="flex flex-wrap items-center gap-2.5">
-            <span>{record.ddnsCount ?? 0} Route53</span>
+            <span>{record.ddnsCount ?? 0} DDNS</span>
             <span>·</span>
             <span>{record.webhookCount ?? 0} Webhooks</span>
             <span>·</span>

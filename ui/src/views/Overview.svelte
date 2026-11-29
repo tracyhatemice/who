@@ -211,7 +211,7 @@ function openCreateRecord() {
           </span>
         </div>
         <div class="mt-2 truncate text-xs text-muted-foreground tabular-nums">
-          {formatNumber(data.ddnsCount)} Route53 · {formatNumber(data.webhookCount)} webhooks · {formatNumber(data.touchCount)} touch
+          {formatNumber(data.ddnsCount)} DDNS · {formatNumber(data.webhookCount)} webhooks · {formatNumber(data.touchCount)} touch
         </div>
       </button>
 
@@ -409,7 +409,7 @@ function openCreateRecord() {
               Recent Delivery Failures
             </h2>
             <p class="text-xs text-muted-foreground">
-              Route53, webhook, and touch file errors from recent dispatches
+              DDNS, webhook, and touch file errors from recent dispatches
             </p>
           </div>
           {#if data.deliveryErrors24h > 0}
@@ -419,7 +419,7 @@ function openCreateRecord() {
 
         {#if !data.recentErrors?.length}
           <Empty icon="shield" title="Zero delivery failures">
-            All Route53 DNS updates, webhooks, and touch-file writes succeeded cleanly.
+            All DDNS updates, webhooks, and touch-file writes succeeded cleanly.
           </Empty>
         {:else}
           <ul class="divide-y divide-border">
