@@ -383,7 +383,7 @@ async function handleDelete(rule) {
         <thead class="border-b border-border bg-sidebar/75 text-xs font-medium text-muted-foreground">
           <tr>
             <th scope="col" class="px-4 py-2.5 font-medium">Domain</th>
-            <th scope="col" class="px-3 py-2.5 font-medium">Provider &amp; Secret</th>
+            <th scope="col" class="px-3 py-2.5 font-medium">Provider</th>
             <th scope="col" class="px-3 py-2.5 font-medium">IAM</th>
             <th scope="col" class="px-3 py-2.5 font-medium">Type &amp; TTL</th>
             <th scope="col" class="px-3 py-2.5 font-medium">Enabled</th>
@@ -398,24 +398,11 @@ async function handleDelete(rule) {
             {@const syncing = syncingId === rule.id}
             <tr class="transition-colors hover:bg-muted/35">
               <th scope="row" class="px-4 py-3 font-normal">
-                <div class="flex flex-col items-start gap-0.5">
-                  <CopyText inline value={rule.domain} label="Copy domain" class="-ms-1.5 font-semibold" />
-                  {#if rule.zoneId}
-                    <span class="font-mono text-[11px] text-faint-foreground">
-                      Zone: {rule.zoneId}
-                    </span>
-                  {/if}
-                </div>
+                <CopyText inline value={rule.domain} label="Copy domain" class="-ms-1.5 font-semibold" />
               </th>
 
-              <td data-col="Provider & Secret" class="px-3 py-3 whitespace-nowrap">
-                <div class="flex flex-wrap items-center gap-1.5">
-                  <Tag tone="brand">{providerLabel(rule.provider)}</Tag>
-                  <span class="inline-flex items-center gap-1 font-mono text-xs text-muted-foreground">
-                    <Icon name="key" size={12} class="text-faint-foreground" />
-                    <span>{rule.secretName || `#${rule.secretId}`}</span>
-                  </span>
-                </div>
+              <td data-col="Provider" class="px-3 py-3 whitespace-nowrap">
+                <Tag tone="brand">{providerLabel(rule.provider)}</Tag>
               </td>
 
               <td data-col="IAM" class="px-3 py-3 whitespace-nowrap">
