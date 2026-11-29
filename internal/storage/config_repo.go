@@ -7,7 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
+
+	"github.com/tracyhatemice/who/ddns"
 )
 
 const (
@@ -163,13 +166,171 @@ func (db *DB) DeleteWhoRecord(ctx context.Context, iam string) error {
 	return ensureRowsAffected(res)
 }
 
-// ListDDNSRecords returns all ddns_entries ordered by id ascending.
-func (db *DB) ListDDNSRecords(ctx context.Context) ([]DDNSRecord, error) {
-	rows, err := db.sql.QueryContext(
+const ddnsSecretSelectSQL = `
+SELECT s.id, s.name, s.provider, s.credentials_json, COUNT(d.id) AS usage_count, s.created_at, s.updated_at
+FROM ddns_secrets s
+LEFT JOIN ddns_entries d ON d.secret_id = s.id
+`
+
+// ListDDNSSecrets returns all ddns_secrets ordered by name ascending with live DDNS usage counts.
+func (db *DB) ListDDNSSecrets(ctx context.Context) ([]DDNSSecret, error) {
+	rows, err := db.sql.QueryContext(ctx, ddnsSecretSelectSQL+`GROUP BY s.id ORDER BY s.name ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := []DDNSSecret{}
+	for rows.Next() {
+		sec, scanErr := scanDDNSSecret(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		out = append(out, sec)
+	}
+	return out, rows.Err()
+}
+
+// GetDDNSSecret fetches a single ddns_secrets row by id including its DDNS usage count.
+func (db *DB) GetDDNSSecret(ctx context.Context, id int64) (DDNSSecret, error) {
+	row := db.sql.QueryRowContext(ctx, ddnsSecretSelectSQL+`WHERE s.id = ? GROUP BY s.id`, id)
+	sec, err := scanDDNSSecret(row)
+	if err != nil {
+		return DDNSSecret{}, notFoundIfNoRows(err)
+	}
+	return sec, nil
+}
+
+// GetDDNSSecretByName fetches a single ddns_secrets row by unique name including its DDNS usage count.
+func (db *DB) GetDDNSSecretByName(ctx context.Context, name string) (DDNSSecret, error) {
+	row := db.sql.QueryRowContext(ctx, ddnsSecretSelectSQL+`WHERE s.name = ? GROUP BY s.id`, name)
+	sec, err := scanDDNSSecret(row)
+	if err != nil {
+		return DDNSSecret{}, notFoundIfNoRows(err)
+	}
+	return sec, nil
+}
+
+// CreateDDNSSecret inserts a new ddns_secrets row and returns the stored secret with generated ID.
+func (db *DB) CreateDDNSSecret(ctx context.Context, sec DDNSSecret) (DDNSSecret, error) {
+	if sec.Provider == "" {
+		sec.Provider = defaultDDNSProvider
+	}
+	cleanCreds := stripMaskedCredentials(sec.Credentials)
+	credBytes, err := json.Marshal(cleanCreds)
+	if err != nil {
+		return DDNSSecret{}, fmt.Errorf("storage: marshal credentials: %w", err)
+	}
+
+	now := time.Now().Unix()
+	sec.Credentials = cleanCreds
+	sec.UsageCount = 0
+	sec.CreatedAt = now
+	sec.UpdatedAt = now
+
+	res, err := db.sql.ExecContext(
 		ctx,
-		`SELECT id, iam, provider, domain, ip_version, zone_id, access_key, secret_key, ttl, enabled, created_at, updated_at
-		 FROM ddns_entries ORDER BY id ASC`,
+		`INSERT INTO ddns_secrets (name, provider, credentials_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`,
+		sec.Name,
+		sec.Provider,
+		string(credBytes),
+		sec.CreatedAt,
+		sec.UpdatedAt,
 	)
+	if err != nil {
+		return DDNSSecret{}, mapUniqueConstraintErr(err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return DDNSSecret{}, err
+	}
+	sec.ID = id
+	return sec, nil
+}
+
+// UpdateDDNSSecret updates a ddns_secrets row, preserving existing secret credential values when incoming values are empty or SecretMask.
+func (db *DB) UpdateDDNSSecret(ctx context.Context, sec DDNSSecret) error {
+	tx, err := db.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var existingProvider, existingJSON string
+	err = tx.QueryRowContext(
+		ctx,
+		`SELECT provider, credentials_json FROM ddns_secrets WHERE id = ?`,
+		sec.ID,
+	).Scan(&existingProvider, &existingJSON)
+	if err != nil {
+		return notFoundIfNoRows(err)
+	}
+	if sec.Provider != "" && sec.Provider != existingProvider {
+		return ErrProviderMismatch
+	}
+
+	merged, err := mergeSecretCredentials(existingProvider, existingJSON, sec.Credentials)
+	if err != nil {
+		return err
+	}
+	credBytes, err := json.Marshal(merged)
+	if err != nil {
+		return fmt.Errorf("storage: marshal credentials: %w", err)
+	}
+
+	if _, execErr := tx.ExecContext(
+		ctx,
+		`UPDATE ddns_secrets SET name = ?, credentials_json = ?, updated_at = ? WHERE id = ?`,
+		sec.Name,
+		string(credBytes),
+		time.Now().Unix(),
+		sec.ID,
+	); execErr != nil {
+		return mapUniqueConstraintErr(execErr)
+	}
+	return tx.Commit()
+}
+
+// DeleteDDNSSecret deletes a ddns_secrets row by id, returning ErrSecretInUse when referenced by ddns_entries.
+func (db *DB) DeleteDDNSSecret(ctx context.Context, id int64) error {
+	tx, err := db.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var count int
+	var exists int
+	if scanErr := tx.QueryRowContext(
+		ctx,
+		`SELECT EXISTS(SELECT 1 FROM ddns_secrets WHERE id = ?), (SELECT COUNT(1) FROM ddns_entries WHERE secret_id = ?)`,
+		id,
+		id,
+	).Scan(&exists, &count); scanErr != nil {
+		return scanErr
+	}
+	if exists == 0 {
+		return ErrNotFound
+	}
+	if count > 0 {
+		return ErrSecretInUse
+	}
+
+	if _, execErr := tx.ExecContext(ctx, `DELETE FROM ddns_secrets WHERE id = ?`, id); execErr != nil {
+		return execErr
+	}
+	return tx.Commit()
+}
+
+const ddnsRecordSelectSQL = `
+SELECT d.id, d.iam, d.provider, d.secret_id, s.name, s.credentials_json, d.domain, d.ip_version, d.zone_id, d.ttl, d.enabled, d.created_at, d.updated_at
+FROM ddns_entries d
+JOIN ddns_secrets s ON s.id = d.secret_id
+`
+
+// ListDDNSRecords returns all ddns_entries joined with ddns_secrets ordered by id ascending.
+func (db *DB) ListDDNSRecords(ctx context.Context) ([]DDNSRecord, error) {
+	rows, err := db.sql.QueryContext(ctx, ddnsRecordSelectSQL+`ORDER BY d.id ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -186,14 +347,9 @@ func (db *DB) ListDDNSRecords(ctx context.Context) ([]DDNSRecord, error) {
 	return out, rows.Err()
 }
 
-// GetDDNSRecord fetches a single ddns_entries record by id.
+// GetDDNSRecord fetches a single ddns_entries record joined with ddns_secrets by id.
 func (db *DB) GetDDNSRecord(ctx context.Context, id int64) (DDNSRecord, error) {
-	row := db.sql.QueryRowContext(
-		ctx,
-		`SELECT id, iam, provider, domain, ip_version, zone_id, access_key, secret_key, ttl, enabled, created_at, updated_at
-		 FROM ddns_entries WHERE id = ?`,
-		id,
-	)
+	row := db.sql.QueryRowContext(ctx, ddnsRecordSelectSQL+`WHERE d.id = ?`, id)
 	rec, err := scanDDNSRecord(row)
 	if err != nil {
 		return DDNSRecord{}, notFoundIfNoRows(err)
@@ -201,7 +357,7 @@ func (db *DB) GetDDNSRecord(ctx context.Context, id int64) (DDNSRecord, error) {
 	return rec, nil
 }
 
-// CreateDDNSRecord inserts a new ddns_entries row and returns the stored record with generated ID.
+// CreateDDNSRecord inserts a new ddns_entries row after verifying secret_id exists and matches provider.
 //
 //nolint:gocritic // hugeParam: value semantics match storage API contract.
 func (db *DB) CreateDDNSRecord(ctx context.Context, rec DDNSRecord) (DDNSRecord, error) {
@@ -211,24 +367,34 @@ func (db *DB) CreateDDNSRecord(ctx context.Context, rec DDNSRecord) (DDNSRecord,
 	if rec.TTL <= 0 {
 		rec.TTL = defaultDDNSTTL
 	}
-	if rec.SecretKey == SecretMask {
-		rec.SecretKey = ""
+
+	tx, err := db.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return DDNSRecord{}, err
 	}
+	defer func() { _ = tx.Rollback() }()
+
+	secName, creds, err := verifySecretProviderTx(ctx, tx, rec.SecretID, rec.Provider)
+	if err != nil {
+		return DDNSRecord{}, err
+	}
+
 	now := time.Now().Unix()
+	rec.SecretName = secName
+	rec.Credentials = creds
 	rec.CreatedAt = now
 	rec.UpdatedAt = now
 
-	res, err := db.sql.ExecContext(
+	res, err := tx.ExecContext(
 		ctx,
-		`INSERT INTO ddns_entries (iam, provider, domain, ip_version, zone_id, access_key, secret_key, ttl, enabled, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO ddns_entries (iam, provider, secret_id, domain, ip_version, zone_id, ttl, enabled, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		rec.IAM,
 		rec.Provider,
+		rec.SecretID,
 		rec.Domain,
 		rec.IPVersion,
 		rec.ZoneID,
-		rec.AccessKey,
-		rec.SecretKey,
 		rec.TTL,
 		boolToInt(rec.Enabled),
 		rec.CreatedAt,
@@ -241,11 +407,14 @@ func (db *DB) CreateDDNSRecord(ctx context.Context, rec DDNSRecord) (DDNSRecord,
 	if err != nil {
 		return DDNSRecord{}, err
 	}
+	if commitErr := tx.Commit(); commitErr != nil {
+		return DDNSRecord{}, commitErr
+	}
 	rec.ID = id
 	return rec, nil
 }
 
-// UpdateDDNSRecord updates a ddns_entries row, preserving existing secret_key when rec.SecretKey is empty or SecretMask.
+// UpdateDDNSRecord updates a ddns_entries row after verifying secret_id exists and matches provider.
 //
 //nolint:gocritic // hugeParam: value semantics match storage API contract.
 func (db *DB) UpdateDDNSRecord(ctx context.Context, rec DDNSRecord) error {
@@ -262,29 +431,29 @@ func (db *DB) UpdateDDNSRecord(ctx context.Context, rec DDNSRecord) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var existingSecret string
-	err = tx.QueryRowContext(ctx, `SELECT secret_key FROM ddns_entries WHERE id = ?`, rec.ID).Scan(&existingSecret)
-	if err != nil {
-		return notFoundIfNoRows(err)
+	var exists int
+	if scanErr := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM ddns_entries WHERE id = ?)`, rec.ID).Scan(&exists); scanErr != nil {
+		return scanErr
+	}
+	if exists == 0 {
+		return ErrNotFound
 	}
 
-	secret := rec.SecretKey
-	if secret == "" || secret == SecretMask {
-		secret = existingSecret
+	if _, _, secErr := verifySecretProviderTx(ctx, tx, rec.SecretID, rec.Provider); secErr != nil {
+		return secErr
 	}
 
 	if _, execErr := tx.ExecContext(
 		ctx,
 		`UPDATE ddns_entries
-		 SET iam = ?, provider = ?, domain = ?, ip_version = ?, zone_id = ?, access_key = ?, secret_key = ?, ttl = ?, enabled = ?, updated_at = ?
+		 SET iam = ?, provider = ?, secret_id = ?, domain = ?, ip_version = ?, zone_id = ?, ttl = ?, enabled = ?, updated_at = ?
 		 WHERE id = ?`,
 		rec.IAM,
 		rec.Provider,
+		rec.SecretID,
 		rec.Domain,
 		rec.IPVersion,
 		rec.ZoneID,
-		rec.AccessKey,
-		secret,
 		rec.TTL,
 		boolToInt(rec.Enabled),
 		time.Now().Unix(),
@@ -294,6 +463,31 @@ func (db *DB) UpdateDDNSRecord(ctx context.Context, rec DDNSRecord) error {
 	}
 
 	return tx.Commit()
+}
+
+func verifySecretProviderTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	secretID int64,
+	wantProvider string,
+) (secretName string, creds map[string]string, err error) {
+	var provider, credJSON string
+	err = tx.QueryRowContext(
+		ctx,
+		`SELECT name, provider, credentials_json FROM ddns_secrets WHERE id = ?`,
+		secretID,
+	).Scan(&secretName, &provider, &credJSON)
+	if err != nil {
+		return "", nil, notFoundIfNoRows(err)
+	}
+	if provider != wantProvider {
+		return "", nil, ErrProviderMismatch
+	}
+	creds, err = unmarshalStringMap(credJSON)
+	if err != nil {
+		return "", nil, err
+	}
+	return secretName, creds, nil
 }
 
 // DeleteDDNSRecord deletes a ddns_entries row by id.
@@ -583,6 +777,8 @@ func (db *DB) UpdateSettings(ctx context.Context, s Settings) error {
 }
 
 // SeedIfEmpty imports payload once when meta['config_seeded'] is unset and all config tables are empty.
+//
+//nolint:gocritic // hugeParam: value semantics match storage API contract.
 func (db *DB) SeedIfEmpty(ctx context.Context, payload BackupPayload) (bool, error) {
 	tx, err := db.sql.BeginTx(ctx, nil)
 	if err != nil {
@@ -603,6 +799,7 @@ func (db *DB) SeedIfEmpty(ctx context.Context, payload BackupPayload) (bool, err
 	err = tx.QueryRowContext(
 		ctx,
 		`SELECT (EXISTS(SELECT 1 FROM who_entries)
+		      OR EXISTS(SELECT 1 FROM ddns_secrets)
 		      OR EXISTS(SELECT 1 FROM ddns_entries)
 		      OR EXISTS(SELECT 1 FROM webhook_entries)
 		      OR EXISTS(SELECT 1 FROM touch_entries))`,
@@ -614,7 +811,7 @@ func (db *DB) SeedIfEmpty(ctx context.Context, payload BackupPayload) (bool, err
 		return false, nil
 	}
 
-	if applyErr := applyBackupTx(ctx, tx, payload, false); applyErr != nil {
+	if applyErr := applyBackupTx(ctx, tx, &payload, false); applyErr != nil {
 		return false, applyErr
 	}
 	if _, execErr := tx.ExecContext(
@@ -636,6 +833,10 @@ func (db *DB) ExportBackup(ctx context.Context, includeSecrets bool) (BackupPayl
 	if err != nil {
 		return BackupPayload{}, err
 	}
+	secRecs, err := db.ListDDNSSecrets(ctx)
+	if err != nil {
+		return BackupPayload{}, err
+	}
 	ddnsRecs, err := db.ListDDNSRecords(ctx)
 	if err != nil {
 		return BackupPayload{}, err
@@ -651,6 +852,7 @@ func (db *DB) ExportBackup(ctx context.Context, includeSecrets bool) (BackupPayl
 
 	out := BackupPayload{
 		Who:      make([]BackupWhoEntry, 0, len(whoRecs)),
+		Secrets:  make([]BackupSecretEntry, 0, len(secRecs)),
 		DDNS:     make([]BackupDDNSEntry, 0, len(ddnsRecs)),
 		Webhooks: make([]BackupWebhookEntry, 0, len(whRecs)),
 		Touch:    make([]BackupTouchEntry, 0, len(touchRecs)),
@@ -667,18 +869,25 @@ func (db *DB) ExportBackup(ctx context.Context, includeSecrets bool) (BackupPayl
 		out.Who = append(out.Who, entry)
 	}
 
-	for _, r := range ddnsRecs {
-		secret := r.SecretKey
-		if !includeSecrets && secret != "" {
-			secret = SecretMask
+	for _, s := range secRecs {
+		creds := copyStringMap(s.Credentials)
+		if !includeSecrets {
+			creds = ddns.MaskCredentials(s.Provider, s.Credentials, SecretMask)
 		}
+		out.Secrets = append(out.Secrets, BackupSecretEntry{
+			Name:        s.Name,
+			Provider:    s.Provider,
+			Credentials: creds,
+		})
+	}
+
+	for _, r := range ddnsRecs {
 		out.DDNS = append(out.DDNS, BackupDDNSEntry{
 			Provider:  r.Provider,
+			Secret:    r.SecretName,
 			Domain:    r.Domain,
 			IPVersion: r.IPVersion,
 			IAM:       r.IAM,
-			AccessKey: r.AccessKey,
-			SecretKey: secret,
 			ZoneID:    r.ZoneID,
 			TTL:       r.TTL,
 			Enabled:   optionalDisabledPtr(r.Enabled),
@@ -715,6 +924,8 @@ func (db *DB) ExportBackup(ctx context.Context, includeSecrets bool) (BackupPayl
 }
 
 // ImportBackup imports configuration entries in either "merge" or "replace" mode.
+//
+//nolint:gocritic // hugeParam: value semantics match storage API contract.
 func (db *DB) ImportBackup(ctx context.Context, payload BackupPayload, mode string) error {
 	if mode != "merge" && mode != "replace" {
 		return fmt.Errorf("storage: unsupported import mode %q", mode)
@@ -727,14 +938,15 @@ func (db *DB) ImportBackup(ctx context.Context, payload BackupPayload, mode stri
 	defer func() { _ = tx.Rollback() }()
 
 	if mode == "replace" {
-		for _, tbl := range []string{"who_entries", "ddns_entries", "webhook_entries", "touch_entries"} {
+		// Delete ddns_entries before ddns_secrets so ON DELETE RESTRICT is respected.
+		for _, tbl := range []string{"ddns_entries", "ddns_secrets", "who_entries", "webhook_entries", "touch_entries"} {
 			if _, execErr := tx.ExecContext(ctx, "DELETE FROM "+tbl); execErr != nil {
 				return execErr
 			}
 		}
 	}
 
-	if applyErr := applyBackupTx(ctx, tx, payload, mode == "merge"); applyErr != nil {
+	if applyErr := applyBackupTx(ctx, tx, &payload, mode == "merge"); applyErr != nil {
 		return applyErr
 	}
 	if _, execErr := tx.ExecContext(
@@ -747,10 +959,13 @@ func (db *DB) ImportBackup(ctx context.Context, payload BackupPayload, mode stri
 	return tx.Commit()
 }
 
-func applyBackupTx(ctx context.Context, tx *sql.Tx, payload BackupPayload, merge bool) error {
+func applyBackupTx(ctx context.Context, tx *sql.Tx, payload *BackupPayload, merge bool) error {
 	now := time.Now().Unix()
 
 	if err := importWhoTx(ctx, tx, payload.Who, now); err != nil {
+		return err
+	}
+	if err := importSecretsTx(ctx, tx, payload.Secrets, merge, now); err != nil {
 		return err
 	}
 	if err := importDDNSTx(ctx, tx, payload.DDNS, merge, now); err != nil {
@@ -821,6 +1036,90 @@ func importWhoTx(ctx context.Context, tx *sql.Tx, entries []BackupWhoEntry, now 
 	return nil
 }
 
+func importSecretsTx(ctx context.Context, tx *sql.Tx, entries []BackupSecretEntry, merge bool, now int64) error {
+	for i := range entries {
+		if err := importOneSecretTx(ctx, tx, &entries[i], merge, now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func importOneSecretTx(ctx context.Context, tx *sql.Tx, e *BackupSecretEntry, merge bool, now int64) error {
+	name := strings.TrimSpace(e.Name)
+	if name == "" {
+		return nil
+	}
+	provider := strings.ToLower(strings.TrimSpace(e.Provider))
+	if provider == "" {
+		provider = defaultDDNSProvider
+	}
+
+	if merge {
+		updated, err := mergeExistingSecretTx(ctx, tx, name, provider, e.Credentials, now)
+		if err != nil || updated {
+			return err
+		}
+	}
+
+	credBytes, err := json.Marshal(stripMaskedCredentials(e.Credentials))
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(
+		ctx,
+		`INSERT INTO ddns_secrets (name, provider, credentials_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`,
+		name,
+		provider,
+		string(credBytes),
+		now,
+		now,
+	)
+	return mapUniqueConstraintErr(err)
+}
+
+func mergeExistingSecretTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	name, provider string,
+	incoming map[string]string,
+	now int64,
+) (bool, error) {
+	var existingID int64
+	var existingProvider, existingJSON string
+	err := tx.QueryRowContext(
+		ctx,
+		`SELECT id, provider, credentials_json FROM ddns_secrets WHERE name = ? LIMIT 1`,
+		name,
+	).Scan(&existingID, &existingProvider, &existingJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if existingProvider != provider {
+		return false, ErrProviderMismatch
+	}
+
+	merged, err := mergeSecretCredentials(existingProvider, existingJSON, incoming)
+	if err != nil {
+		return false, err
+	}
+	credBytes, err := json.Marshal(merged)
+	if err != nil {
+		return false, err
+	}
+	_, err = tx.ExecContext(
+		ctx,
+		`UPDATE ddns_secrets SET credentials_json = ?, updated_at = ? WHERE id = ?`,
+		string(credBytes),
+		now,
+		existingID,
+	)
+	return true, err
+}
+
 func importDDNSTx(ctx context.Context, tx *sql.Tx, entries []BackupDDNSEntry, merge bool, now int64) error {
 	for i := range entries {
 		if err := importOneDDNSTx(ctx, tx, &entries[i], merge, now); err != nil {
@@ -834,7 +1133,7 @@ func importOneDDNSTx(ctx context.Context, tx *sql.Tx, e *BackupDDNSEntry, merge 
 	if e.IAM == "" || e.Domain == "" {
 		return nil
 	}
-	provider := e.Provider
+	provider := strings.ToLower(strings.TrimSpace(e.Provider))
 	if provider == "" {
 		provider = defaultDDNSProvider
 	}
@@ -844,28 +1143,28 @@ func importOneDDNSTx(ctx context.Context, tx *sql.Tx, e *BackupDDNSEntry, merge 
 	}
 	enabled := boolToInt(enabledOrDefault(e.Enabled))
 
+	secretID, err := resolveSecretByNameTx(ctx, tx, strings.TrimSpace(e.Secret), provider)
+	if err != nil {
+		return err
+	}
+
 	if merge {
-		updated, err := mergeExistingDDNSTx(ctx, tx, e, provider, ttl, enabled, now)
-		if err != nil || updated {
-			return err
+		updated, mergeErr := mergeExistingDDNSTx(ctx, tx, e, provider, secretID, ttl, enabled, now)
+		if mergeErr != nil || updated {
+			return mergeErr
 		}
 	}
 
-	secret := e.SecretKey
-	if secret == SecretMask {
-		secret = ""
-	}
-	_, err := tx.ExecContext(
+	_, err = tx.ExecContext(
 		ctx,
-		`INSERT INTO ddns_entries (iam, provider, domain, ip_version, zone_id, access_key, secret_key, ttl, enabled, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO ddns_entries (iam, provider, secret_id, domain, ip_version, zone_id, ttl, enabled, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		e.IAM,
 		provider,
+		secretID,
 		e.Domain,
 		e.IPVersion,
 		e.ZoneID,
-		e.AccessKey,
-		secret,
 		ttl,
 		enabled,
 		now,
@@ -874,24 +1173,44 @@ func importOneDDNSTx(ctx context.Context, tx *sql.Tx, e *BackupDDNSEntry, merge 
 	return err
 }
 
+func resolveSecretByNameTx(ctx context.Context, tx *sql.Tx, secretName, wantProvider string) (int64, error) {
+	if secretName == "" {
+		return 0, ErrNotFound
+	}
+	var id int64
+	var provider string
+	err := tx.QueryRowContext(
+		ctx,
+		`SELECT id, provider FROM ddns_secrets WHERE name = ?`,
+		secretName,
+	).Scan(&id, &provider)
+	if err != nil {
+		return 0, notFoundIfNoRows(err)
+	}
+	if provider != wantProvider {
+		return 0, ErrProviderMismatch
+	}
+	return id, nil
+}
+
 func mergeExistingDDNSTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	e *BackupDDNSEntry,
 	provider string,
+	secretID int64,
 	ttl, enabled int,
 	now int64,
 ) (bool, error) {
 	var existingID int64
-	var existingSecret string
 	err := tx.QueryRowContext(
 		ctx,
-		`SELECT id, secret_key FROM ddns_entries WHERE iam = ? AND provider = ? AND domain = ? AND ip_version = ? LIMIT 1`,
+		`SELECT id FROM ddns_entries WHERE iam = ? AND provider = ? AND domain = ? AND ip_version = ? LIMIT 1`,
 		e.IAM,
 		provider,
 		e.Domain,
 		e.IPVersion,
-	).Scan(&existingID, &existingSecret)
+	).Scan(&existingID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -899,16 +1218,11 @@ func mergeExistingDDNSTx(
 		return false, err
 	}
 
-	secret := e.SecretKey
-	if secret == "" || secret == SecretMask {
-		secret = existingSecret
-	}
 	_, err = tx.ExecContext(
 		ctx,
-		`UPDATE ddns_entries SET zone_id = ?, access_key = ?, secret_key = ?, ttl = ?, enabled = ?, updated_at = ? WHERE id = ?`,
+		`UPDATE ddns_entries SET secret_id = ?, zone_id = ?, ttl = ?, enabled = ?, updated_at = ? WHERE id = ?`,
+		secretID,
 		e.ZoneID,
-		e.AccessKey,
-		secret,
 		ttl,
 		enabled,
 		now,
@@ -1064,6 +1378,74 @@ func mergeExistingTouchTx(ctx context.Context, tx *sql.Tx, e *BackupTouchEntry, 
 	return true, err
 }
 
+func stripMaskedCredentials(creds map[string]string) map[string]string {
+	clean := make(map[string]string, len(creds))
+	for k, v := range creds {
+		if v == SecretMask {
+			clean[k] = ""
+		} else {
+			clean[k] = v
+		}
+	}
+	return clean
+}
+
+func mergeSecretCredentials(provider, existingJSON string, incoming map[string]string) (map[string]string, error) {
+	existing, err := unmarshalStringMap(existingJSON)
+	if err != nil {
+		return nil, err
+	}
+	nonSecret := make(map[string]bool)
+	if spec, ok := ddns.LookupProviderSpec(provider); ok {
+		for _, f := range spec.CredentialFields {
+			if !f.Secret {
+				nonSecret[f.Key] = true
+			}
+		}
+	}
+
+	merged := copyStringMap(existing)
+	for k, v := range incoming {
+		if v == SecretMask || (!nonSecret[k] && v == "") {
+			if prev, ok := existing[k]; ok {
+				merged[k] = prev
+			}
+			continue
+		}
+		merged[k] = v
+	}
+	return merged, nil
+}
+
+func unmarshalStringMap(raw string) (map[string]string, error) {
+	out := map[string]string{}
+	if raw == "" {
+		return out, nil
+	}
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil, fmt.Errorf("storage: unmarshal json map: %w", err)
+	}
+	if out == nil {
+		out = map[string]string{}
+	}
+	return out, nil
+}
+
+func copyStringMap(src map[string]string) map[string]string {
+	out := make(map[string]string, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+func mapUniqueConstraintErr(err error) error {
+	if err != nil && strings.Contains(strings.ToLower(err.Error()), "unique constraint failed") {
+		return fmt.Errorf("%w: %w", ErrConflict, err)
+	}
+	return err
+}
+
 func stripMaskedHeaders(headers map[string]string) map[string]string {
 	clean := make(map[string]string, len(headers))
 	for k, v := range headers {
@@ -1135,18 +1517,42 @@ func scanWhoRecord(s rowScanner) (WhoRecord, error) {
 	return rec, nil
 }
 
+func scanDDNSSecret(s rowScanner) (DDNSSecret, error) {
+	var sec DDNSSecret
+	var credJSON string
+	if err := s.Scan(
+		&sec.ID,
+		&sec.Name,
+		&sec.Provider,
+		&credJSON,
+		&sec.UsageCount,
+		&sec.CreatedAt,
+		&sec.UpdatedAt,
+	); err != nil {
+		return DDNSSecret{}, err
+	}
+	creds, err := unmarshalStringMap(credJSON)
+	if err != nil {
+		return DDNSSecret{}, err
+	}
+	sec.Credentials = creds
+	return sec, nil
+}
+
 func scanDDNSRecord(s rowScanner) (DDNSRecord, error) {
 	var rec DDNSRecord
+	var credJSON string
 	var enabledInt int
 	if err := s.Scan(
 		&rec.ID,
 		&rec.IAM,
 		&rec.Provider,
+		&rec.SecretID,
+		&rec.SecretName,
+		&credJSON,
 		&rec.Domain,
 		&rec.IPVersion,
 		&rec.ZoneID,
-		&rec.AccessKey,
-		&rec.SecretKey,
 		&rec.TTL,
 		&enabledInt,
 		&rec.CreatedAt,
@@ -1154,6 +1560,11 @@ func scanDDNSRecord(s rowScanner) (DDNSRecord, error) {
 	); err != nil {
 		return DDNSRecord{}, err
 	}
+	creds, err := unmarshalStringMap(credJSON)
+	if err != nil {
+		return DDNSRecord{}, err
+	}
+	rec.Credentials = creds
 	rec.Enabled = enabledInt != 0
 	return rec, nil
 }

@@ -964,3 +964,211 @@ func TestCallbackErrorParamsAndUnreachableProvider(t *testing.T) {
 		t.Fatalf("expected 2 login_failed audit entries, got %d", len(audits))
 	}
 }
+
+func assertAuthSecurityHeaders(t *testing.T, rec *httptest.ResponseRecorder, label string) {
+	t.Helper()
+	wantHeaders := map[string]string{
+		"Cache-Control":          "no-store",
+		"X-Content-Type-Options": "nosniff",
+		"X-Frame-Options":        "DENY",
+		"Referrer-Policy":        "same-origin",
+	}
+	for k, want := range wantHeaders {
+		if got := rec.Header().Get(k); got != want {
+			t.Fatalf("%s: header %s = %q, want %q", label, k, got, want)
+		}
+	}
+}
+
+func TestRequireAdminAndStatusRevokeRemovedAllowlistSession(t *testing.T) {
+	ctx := context.Background()
+	db := openAuthTestDB(t)
+	idp := newMockOIDCIdP(t)
+
+	// 1. Issue sessions under AllowedSubs with EmailVerified=false and an email
+	//    that later matches AllowedEmails.
+	mgr1, err := auth.NewManager(auth.Config{
+		Issuer:       idp.server.URL,
+		ClientID:     "who-admin",
+		ClientSecret: "secret",
+		AllowedSubs:  []string{"sub-by-sub"},
+		HTTPClient:   idp.server.Client(),
+	}, db, fixedClientIP)
+	mustNoErr(t, err, "NewManager mgr1")
+
+	mux1 := http.NewServeMux()
+	mgr1.RegisterRoutes(mux1)
+	mux1.Handle("GET /api/v1/records", mgr1.RequireAdmin(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})))
+
+	falseVal := false
+	idp.setNextClaims(idTokenClaimsSpec{
+		Sub:           "sub-by-sub",
+		Email:         "allowed@example.com",
+		EmailVerified: &falseVal,
+		Name:          "Sub User",
+	})
+
+	issueSubSession := func() *http.Cookie {
+		cbRec := runMockOIDCFlow(t, mux1, idp, "https://who.local", true)
+		mustRedirect(t, cbRec, "/", "mgr1 callback")
+		c := findCookie(cbRec.Result().Cookies(), "who_session")
+		mustSecureLaxCookie(t, c, "who_session")
+		return c
+	}
+
+	sess1 := issueSubSession()
+	sess2 := issueSubSession()
+	sess3 := issueSubSession()
+
+	// Verify sess1 is accepted by mgr1 while sub is in AllowedSubs.
+	if !mgr1.IsAuthenticatedRequest(httptest.NewRecorder(), func() *http.Request {
+		r := httptest.NewRequest(http.MethodGet, "https://who.local/", nil)
+		r.AddCookie(sess1)
+		return r
+	}()) {
+		t.Fatal("expected mgr1.IsAuthenticatedRequest == true while sub is in AllowedSubs")
+	}
+	okAdminRec := httptest.NewRecorder()
+	okAdminReq := httptest.NewRequest(http.MethodGet, "https://who.local/api/v1/records", nil)
+	okAdminReq.AddCookie(sess1)
+	mux1.ServeHTTP(okAdminRec, okAdminReq)
+	mustStatus(t, okAdminRec, http.StatusOK, "mgr1 RequireAdmin")
+	assertAuthSecurityHeaders(t, okAdminRec, "mgr1 RequireAdmin")
+
+	// 2. Replace Manager with one that only allows AllowedEmails (sub-by-sub removed).
+	//    Even though Email == "allowed@example.com", EmailVerified == false must reject!
+	mgr2, err := auth.NewManager(auth.Config{
+		Issuer:        idp.server.URL,
+		ClientID:      "who-admin",
+		ClientSecret:  "secret",
+		AllowedEmails: []string{"allowed@example.com"},
+		HTTPClient:    idp.server.Client(),
+	}, db, fixedClientIP)
+	mustNoErr(t, err, "NewManager mgr2")
+
+	mux2 := http.NewServeMux()
+	mgr2.RegisterRoutes(mux2)
+	mux2.Handle("GET /api/v1/records", mgr2.RequireAdmin(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})))
+
+	verifyRevokedAllowlistEntries(ctx, t, db, mgr2, mux2, sess1, sess2, sess3)
+	verifyCrossSiteAndVerifiedSession(t, idp, mux2)
+}
+
+func verifyRevokedAllowlistEntries(
+	ctx context.Context,
+	t *testing.T,
+	db *storage.DB,
+	mgr2 *auth.Manager,
+	mux2 *http.ServeMux,
+	sess1, sess2, sess3 *http.Cookie,
+) {
+	t.Helper()
+
+	// 2a. RequireAdmin rejects with 403, clears cookie, deletes DB session, audits session_denied.
+	adminReq := httptest.NewRequest(http.MethodGet, "https://who.local/api/v1/records", nil)
+	adminReq.AddCookie(sess1)
+	adminRec := httptest.NewRecorder()
+	mux2.ServeHTTP(adminRec, adminReq)
+	mustStatus(t, adminRec, http.StatusForbidden, "mgr2 RequireAdmin revoked session")
+	assertAuthSecurityHeaders(t, adminRec, "mgr2 RequireAdmin 403")
+	assertCookieCleared(t, adminRec, "RequireAdmin 403")
+
+	adminAgainReq := httptest.NewRequest(http.MethodGet, "https://who.local/api/v1/records", nil)
+	adminAgainReq.AddCookie(sess1)
+	adminAgainRec := httptest.NewRecorder()
+	mux2.ServeHTTP(adminAgainRec, adminAgainReq)
+	mustStatus(t, adminAgainRec, http.StatusUnauthorized, "mgr2 RequireAdmin after deletion")
+
+	// 2b. /auth/status returns authenticated:false, clears cookie, deletes session.
+	statusReq := httptest.NewRequest(http.MethodGet, "https://who.local/auth/status", nil)
+	statusReq.AddCookie(sess2)
+	statusRec := httptest.NewRecorder()
+	mux2.ServeHTTP(statusRec, statusReq)
+	mustStatus(t, statusRec, http.StatusOK, "mgr2 /auth/status")
+	assertAuthSecurityHeaders(t, statusRec, "mgr2 /auth/status")
+	statusBody := decodeStatus(t, statusRec)
+	if !statusBody.OIDCEnabled || statusBody.Authenticated || statusBody.User != nil {
+		t.Fatalf("expected authenticated:false on revoked session /auth/status, got %s", statusRec.Body.String())
+	}
+	assertCookieCleared(t, statusRec, "/auth/status")
+
+	// 2c. IsAuthenticatedRequest returns false, clears cookie, deletes session.
+	spaReq := httptest.NewRequest(http.MethodGet, "https://who.local/", nil)
+	spaReq.AddCookie(sess3)
+	spaRec := httptest.NewRecorder()
+	if mgr2.IsAuthenticatedRequest(spaRec, spaReq) {
+		t.Fatal("expected mgr2.IsAuthenticatedRequest == false for unverified email session")
+	}
+	assertCookieCleared(t, spaRec, "IsAuthenticatedRequest")
+
+	remSessions, err := db.ListSessions(ctx)
+	mustNoErr(t, err, "ListSessions")
+	if len(remSessions) != 0 {
+		t.Fatalf("expected all 3 revoked sessions deleted from DB, got %d", len(remSessions))
+	}
+
+	audits, _, err := db.QueryAuditLogs(ctx, storage.AuditLogFilter{Category: "auth", Limit: 20})
+	mustNoErr(t, err, "QueryAuditLogs")
+	deniedCount := 0
+	for _, entry := range audits {
+		if entry.Action == "session_denied" {
+			deniedCount++
+		}
+	}
+	if deniedCount != 3 {
+		t.Fatalf("expected 3 session_denied audit entries, got %d (%+v)", deniedCount, audits)
+	}
+}
+
+func assertCookieCleared(t *testing.T, rec *httptest.ResponseRecorder, label string) {
+	t.Helper()
+	cleared := findCookie(rec.Result().Cookies(), "who_session")
+	if cleared == nil || cleared.MaxAge >= 0 || cleared.Value != "" {
+		t.Fatalf("%s: expected cleared who_session cookie, got %+v", label, cleared)
+	}
+}
+
+func verifyCrossSiteAndVerifiedSession(t *testing.T, idp *mockOIDCIdP, mux2 *http.ServeMux) {
+	t.Helper()
+
+	trueVal := true
+	idp.setNextClaims(idTokenClaimsSpec{
+		Sub:           "sub-verified",
+		Email:         "allowed@example.com",
+		EmailVerified: &trueVal,
+		Name:          "Verified User",
+	})
+	verifiedCb := runMockOIDCFlow(t, mux2, idp, "https://who.local", true)
+	mustRedirect(t, verifiedCb, "/", "verified login")
+	verifiedCookie := findCookie(verifiedCb.Result().Cookies(), "who_session")
+	mustSecureLaxCookie(t, verifiedCookie, "verified who_session")
+
+	crossAdminReq := httptest.NewRequest(http.MethodGet, "https://who.local/api/v1/records", nil)
+	crossAdminReq.AddCookie(verifiedCookie)
+	crossAdminReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	crossAdminRec := httptest.NewRecorder()
+	mux2.ServeHTTP(crossAdminRec, crossAdminReq)
+	mustStatus(t, crossAdminRec, http.StatusForbidden, "RequireAdmin cross-site")
+	assertAuthSecurityHeaders(t, crossAdminRec, "RequireAdmin cross-site")
+
+	crossLogoutReq := httptest.NewRequest(http.MethodPost, "https://who.local/auth/logout", nil)
+	crossLogoutReq.AddCookie(verifiedCookie)
+	crossLogoutReq.Header.Set(auth.CSRFHeader, "1")
+	crossLogoutReq.Header.Set("Sec-Fetch-Site", "Cross-Site")
+	crossLogoutRec := httptest.NewRecorder()
+	mux2.ServeHTTP(crossLogoutRec, crossLogoutReq)
+	mustStatus(t, crossLogoutRec, http.StatusForbidden, "POST /auth/logout cross-site")
+	assertAuthSecurityHeaders(t, crossLogoutRec, "POST /auth/logout cross-site")
+
+	// Session remains valid after rejected cross-site logout.
+	sameOriginReq := httptest.NewRequest(http.MethodGet, "https://who.local/api/v1/records", nil)
+	sameOriginReq.AddCookie(verifiedCookie)
+	sameOriginReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	sameOriginRec := httptest.NewRecorder()
+	mux2.ServeHTTP(sameOriginRec, sameOriginReq)
+	mustStatus(t, sameOriginRec, http.StatusOK, "RequireAdmin same-origin")
+}

@@ -3,8 +3,10 @@ import Button from "../components/Button.svelte";
 import CopyText from "../components/CopyText.svelte";
 import Dialog from "../components/Dialog.svelte";
 import Empty from "../components/Empty.svelte";
+import FilterBar from "../components/FilterBar.svelte";
 import Icon from "../components/Icon.svelte";
 import PageHeader from "../components/PageHeader.svelte";
+import Pagination from "../components/Pagination.svelte";
 import Switch from "../components/Switch.svelte";
 import Tag from "../components/Tag.svelte";
 import {
@@ -14,13 +16,14 @@ import {
   updateTouch,
   writeTouchNow,
 } from "../lib/api.js";
+import { matchesClientFilters } from "../lib/filterQuery.js";
 import {
   deliveryStatusLabel,
   formatDateTime,
   formatDurationMs,
-  formatNumber,
   formatRelative,
 } from "../lib/format.js";
+import { paginateSlice } from "../lib/pagination.js";
 import {
   app,
   bumpDataVersion,
@@ -29,13 +32,55 @@ import {
 import { confirmDialog, toast } from "../lib/toast.svelte.js";
 import TouchModal from "./TouchModal.svelte";
 
+const FILTER_SCHEMA = [
+  { key: "iam", label: "IAM", description: "Target IAM record or alias" },
+  { key: "path", label: "Path", description: "Output JSON file path" },
+  { key: "ip", label: "IP", description: "Resolved IP address" },
+  {
+    key: "status",
+    label: "Status",
+    description: "Rule state or last write",
+    options: [
+      { value: "enabled", label: "enabled", description: "Rule active" },
+      { value: "paused", label: "paused", description: "Rule paused" },
+      { value: "ok", label: "ok", description: "Last write succeeded" },
+      { value: "error", label: "error", description: "Last write failed" },
+    ],
+  },
+];
+
+const TOUCH_MATCHERS = {
+  iam: (t, v) => t.iam.toLowerCase().includes(v.toLowerCase()),
+  path: (t, v) => (t.path || "").toLowerCase().includes(v.toLowerCase()),
+  ip: (t, v) =>
+    (t.preview?.ip ?? []).some((addr) =>
+      addr.toLowerCase().includes(v.toLowerCase()),
+    ),
+  status: (t, v) => {
+    const q = v.toLowerCase();
+    if (q === "enabled") return Boolean(t.enabled);
+    if (q === "paused") return !t.enabled;
+    if (q === "ok") return t.lastDelivery?.status === "ok";
+    if (q === "error") return t.lastDelivery?.status === "error";
+    return false;
+  },
+  text: (t) => [
+    t.iam,
+    t.path,
+    ...(t.preview?.ip ?? []),
+    t.lastDelivery?.error,
+  ],
+};
+
 let items = $state([]);
 let existingRecords = $state([]);
 let loading = $state(true);
 let refreshing = $state(false);
 let loadError = $state("");
-let query = $state("");
-let filter = $state("all");
+let filterChips = $state([]);
+let filterText = $state("");
+let page = $state(1);
+let pageSize = $state(25);
 
 let busyId = $state(null);
 let writingId = $state(null);
@@ -81,31 +126,47 @@ $effect(() => {
   load(false);
 });
 
-const FILTER_PILLS = $derived([
-  { id: "all", label: "All", count: items.length },
-  { id: "enabled", label: "Enabled", count: items.filter((t) => t.enabled).length },
-  { id: "disabled", label: "Disabled", count: items.filter((t) => !t.enabled).length },
-  {
-    id: "errors",
-    label: "Write Errors",
-    count: items.filter((t) => t.lastDelivery?.status === "error").length,
-  },
-]);
-
-const filteredItems = $derived.by(() => {
-  const q = query.trim().toLowerCase();
-  return items.filter((t) => {
-    if (filter === "enabled" && !t.enabled) return false;
-    if (filter === "disabled" && t.enabled) return false;
-    if (filter === "errors" && t.lastDelivery?.status !== "error") return false;
-    if (!q) return true;
-    return (
-      t.iam.toLowerCase().includes(q) ||
-      t.path.toLowerCase().includes(q) ||
-      (t.preview?.ip ?? []).some((ip) => ip.toLowerCase().includes(q))
-    );
-  });
+const facets = $derived.by(() => {
+  const iams = new Set();
+  const paths = new Set();
+  const ips = new Set();
+  for (const t of items) {
+    if (t.iam) iams.add(t.iam);
+    if (t.path) paths.add(t.path);
+    for (const addr of t.preview?.ip ?? []) {
+      if (addr) ips.add(addr);
+    }
+  }
+  return {
+    iam: [...iams].sort(),
+    path: [...paths].sort(),
+    ip: [...ips].sort(),
+  };
 });
+
+const filteredItems = $derived.by(() =>
+  items.filter((t) =>
+    matchesClientFilters(t, filterChips, filterText, TOUCH_MATCHERS),
+  ),
+);
+
+const paged = $derived(paginateSlice(filteredItems, page, pageSize));
+
+$effect(() => {
+  if (page !== paged.page) {
+    page = paged.page;
+  }
+});
+
+const hasActiveFilters = $derived(
+  filterChips.length > 0 || Boolean(filterText.trim()),
+);
+
+function resetFilters() {
+  filterChips = [];
+  filterText = "";
+  page = 1;
+}
 
 const formattedPreviewJson = $derived(
   previewItem?.preview
@@ -221,70 +282,18 @@ async function handleDelete(item) {
     </Button>
   {/snippet}
 
-  <search class="flex w-full flex-wrap items-center justify-between gap-2.5">
-    <div class="relative min-w-[15rem] flex-1 sm:max-w-xs">
-      <label for="touch-search" class="sr-only">Search touch files</label>
-      <Icon
-        name="search"
-        size={14}
-        class="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-faint-foreground"
-      />
-      <input
-        id="touch-search"
-        data-search-input
-        type="search"
-        autocomplete="off"
-        autocorrect="off"
-        autocapitalize="none"
-        spellcheck="false"
-        placeholder="Search IAM, path, or IP…"
-        bind:value={query}
-        class="h-8.5 w-full rounded-lg border border-input bg-card pr-8 pl-8.5 text-sm text-foreground shadow-2xs outline-none placeholder:text-faint-foreground focus:border-ring focus:ring-2 focus:ring-ring/40"
-      />
-      {#if query}
-        <button
-          type="button"
-          aria-label="Clear search"
-          onclick={() => (query = "")}
-          class="absolute top-1/2 right-2 -translate-y-1/2 rounded p-0.5 text-faint-foreground hover:text-foreground"
-        >
-          <Icon name="x" size={13} />
-        </button>
-      {:else}
-        <kbd
-          aria-hidden="true"
-          class="pointer-events-none absolute top-1/2 right-2.5 -translate-y-1/2 rounded border border-border bg-sidebar px-1.5 py-0.5 font-sans text-[10.5px] font-medium text-faint-foreground"
-        >
-          /
-        </kbd>
-      {/if}
-    </div>
-
-    <div
-      role="group"
-      aria-label="Filter touch files"
-      class="flex flex-wrap items-center gap-1 rounded-lg border border-border bg-sidebar p-0.5"
-    >
-      {#each FILTER_PILLS as pill (pill.id)}
-        <button
-          type="button"
-          aria-pressed={filter === pill.id}
-          onclick={() => (filter = pill.id)}
-          class="inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors {filter === pill.id
-            ? 'bg-background text-foreground shadow-2xs ring-1 ring-inset ring-border'
-            : 'text-muted-foreground hover:text-foreground'}"
-        >
-          <span>{pill.label}</span>
-          <span class="tabular-nums text-[11px] text-faint-foreground">
-            {formatNumber(pill.count)}
-          </span>
-        </button>
-      {/each}
-    </div>
-  </search>
+  <FilterBar
+    schema={FILTER_SCHEMA}
+    bind:chips={filterChips}
+    bind:text={filterText}
+    {facets}
+    label="Filter touch files"
+    placeholder="Filter touch files (iam: path: ip: status:) or search…"
+    onchange={() => (page = 1)}
+  />
 </PageHeader>
 
-<div class="px-4 pt-4 pb-8 md:px-6">
+<div class="flex flex-col gap-3 px-4 pt-4 pb-8 md:px-6">
   {#if loading && items.length === 0}
     <div class="rounded-xl border border-border bg-card p-6 shadow-panel" aria-busy="true">
       <div class="flex flex-col gap-3">
@@ -326,14 +335,9 @@ async function handleDelete(item) {
       <Empty icon="search" title="No matching touch files">
         No touch files matched your current search or filter.
         {#snippet action()}
-          <Button
-            onclick={() => {
-              query = "";
-              filter = "all";
-            }}
-          >
-            Reset filters
-          </Button>
+          {#if hasActiveFilters}
+            <Button onclick={resetFilters}>Reset filters</Button>
+          {/if}
         {/snippet}
       </Empty>
     </div>
@@ -358,7 +362,7 @@ async function handleDelete(item) {
           </tr>
         </thead>
         <tbody class="divide-y divide-border">
-          {#each filteredItems as item (item.id)}
+          {#each paged.items as item (item.id)}
             {@const busy = busyId === item.id}
             {@const writing = writingId === item.id}
             {@const resolvedCount = item.preview?.ip?.length ?? 0}
@@ -490,6 +494,17 @@ async function handleDelete(item) {
         </tbody>
       </table>
     </div>
+
+    <Pagination
+      total={paged.total}
+      page={paged.page}
+      pageSize={paged.pageSize}
+      onpagechange={(nextPage) => (page = nextPage)}
+      onpagesizechange={(nextSize) => {
+        pageSize = nextSize;
+        page = 1;
+      }}
+    />
   {/if}
 </div>
 
@@ -563,6 +578,12 @@ async function handleDelete(item) {
   .who-resp-table {
     border-collapse: separate;
     border-spacing: 0;
+  }
+
+  .who-resp-table thead {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 1;
   }
 
   @container (width < 680px) {

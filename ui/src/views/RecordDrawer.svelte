@@ -1,9 +1,11 @@
 <script>
+import { untrack } from "svelte";
 import Button from "../components/Button.svelte";
 import CopyText from "../components/CopyText.svelte";
 import Drawer from "../components/Drawer.svelte";
 import Empty from "../components/Empty.svelte";
 import Icon from "../components/Icon.svelte";
+import Pagination from "../components/Pagination.svelte";
 import Tag from "../components/Tag.svelte";
 import {
   clearRecordToken,
@@ -33,15 +35,18 @@ let {
 let drawerOpen = $state(false);
 let record = $state(null);
 let history = $state([]);
-let nextCursor = $state(0);
+let page = $state(1);
+let pageSize = $state(20);
+let total = $state(0);
 let loading = $state(false);
-let loadingMore = $state(false);
+let loadingHistory = $state(false);
 let syncing = $state(false);
 let persisting = $state(false);
 let rotating = $state(false);
 let loadError = $state("");
 
 let fetchSeq = 0;
+let lastLoadedIam = null;
 
 $effect(() => {
   drawerOpen = Boolean(iam);
@@ -51,49 +56,93 @@ $effect(() => {
   const target = iam;
   app.dataVersion;
   if (!target) {
+    ++fetchSeq;
+    lastLoadedIam = null;
     record = null;
     history = [];
-    nextCursor = 0;
+    total = 0;
+    page = 1;
+    loading = false;
+    loadingHistory = false;
     loadError = "";
     return;
   }
-  loadDrawerData(target);
+  const iamChanged = target !== lastLoadedIam;
+  lastLoadedIam = target;
+  const targetPage = iamChanged ? 1 : untrack(() => page);
+  if (iamChanged) {
+    page = 1;
+    history = [];
+    total = 0;
+  }
+  loadDrawerData(target, targetPage, untrack(() => pageSize));
 });
 
-async function loadDrawerData(targetIam) {
+async function loadDrawerData(targetIam, targetPage = page, targetPageSize = pageSize) {
   const seq = ++fetchSeq;
   loading = true;
+  loadingHistory = false;
   loadError = "";
 
   try {
     const [recordsRes, historyRes] = await Promise.all([
       listRecords(),
-      getRecordHistory(targetIam, { limit: 50, cursor: 0 }),
+      getRecordHistory(targetIam, { page: targetPage, pageSize: targetPageSize }),
     ]);
     if (seq !== fetchSeq) return;
     record = (recordsRes?.items ?? []).find((r) => r.iam === targetIam) ?? null;
-    history = historyRes?.items ?? [];
-    nextCursor = historyRes?.nextCursor ?? 0;
+    const nextItems = historyRes?.items ?? [];
+    history = nextItems;
+    total = historyRes?.total ?? nextItems.length;
+    page = historyRes?.page || targetPage;
+    pageSize = historyRes?.pageSize || targetPageSize;
   } catch (err) {
     if (seq !== fetchSeq) return;
     loadError = err?.message || "Failed to load record history.";
   } finally {
-    if (seq === fetchSeq) loading = false;
+    if (seq === fetchSeq) {
+      loading = false;
+      loadingHistory = false;
+    }
   }
 }
 
-async function loadMore() {
-  if (!iam || !nextCursor || loadingMore) return;
-  loadingMore = true;
+async function loadHistoryPage(targetIam, targetPage, targetPageSize) {
+  const seq = ++fetchSeq;
+  loading = false;
+  loadingHistory = true;
   try {
-    const res = await getRecordHistory(iam, { limit: 50, cursor: nextCursor });
-    history = [...history, ...(res?.items ?? [])];
-    nextCursor = res?.nextCursor ?? 0;
+    const res = await getRecordHistory(targetIam, {
+      page: targetPage,
+      pageSize: targetPageSize,
+    });
+    if (seq !== fetchSeq) return;
+    const nextItems = res?.items ?? [];
+    history = nextItems;
+    total = res?.total ?? nextItems.length;
+    page = res?.page || targetPage;
+    pageSize = res?.pageSize || targetPageSize;
+    loadError = "";
   } catch (err) {
-    toast.error("Couldn't load older history", err?.message);
+    if (seq !== fetchSeq) return;
+    toast.error("Couldn't load history page", err?.message);
   } finally {
-    loadingMore = false;
+    if (seq === fetchSeq) {
+      loading = false;
+      loadingHistory = false;
+    }
   }
+}
+
+function handlePageChange(nextPage) {
+  page = nextPage;
+  if (iam) loadHistoryPage(iam, nextPage, pageSize);
+}
+
+function handlePageSizeChange(nextSize) {
+  pageSize = nextSize;
+  page = 1;
+  if (iam) loadHistoryPage(iam, 1, nextSize);
 }
 
 async function handlePersist() {
@@ -119,7 +168,7 @@ async function handleSync() {
       `Triggered side effects for ${iam}`,
       res?.ip ? `Dispatched with IP ${res.ip}` : "",
     );
-    // Allow async Route53/Webhook/Touch goroutines a brief moment to settle in SQLite
+    // Allow async DDNS/Webhook/Touch goroutines a brief moment to settle in SQLite
     setTimeout(() => {
       bumpDataVersion();
     }, 350);
@@ -221,7 +270,7 @@ const subtitle = $derived.by(() => {
           size="xs"
           loading={syncing}
           onclick={handleSync}
-          title="Re-trigger Route53, webhook, and touch-file side effects"
+          title="Re-trigger DDNS, webhook, and touch-file side effects"
         >
           <Icon name="bolt" size={13} />
           Sync Now
@@ -245,7 +294,7 @@ const subtitle = $derived.by(() => {
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex flex-wrap items-center gap-1.5">
             {#each recordBadges(record) as b (b.label)}
-              <Tag tone={b.tone}>{b.label}</Tag>
+              <Tag tone={b.tone} dot={Boolean(b.dot)}>{b.label}</Tag>
             {/each}
             {#if !record.isAlias && !record.ephemeral}
               {#if record.hasToken}
@@ -306,7 +355,7 @@ const subtitle = $derived.by(() => {
         <!-- Side Effects & Token Controls -->
         <div class="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3 text-xs text-muted-foreground tabular-nums">
           <div class="flex flex-wrap items-center gap-2.5">
-            <span>{record.ddnsCount ?? 0} Route53</span>
+            <span>{record.ddnsCount ?? 0} DDNS</span>
             <span>·</span>
             <span>{record.webhookCount ?? 0} Webhooks</span>
             <span>·</span>
@@ -349,8 +398,8 @@ const subtitle = $derived.by(() => {
         <Button
           variant="ghost"
           size="xs"
-          disabled={loading}
-          onclick={() => iam && loadDrawerData(iam)}
+          disabled={loading || loadingHistory}
+          onclick={() => iam && loadDrawerData(iam, page, pageSize)}
         >
           <Icon name="refresh" size={12.5} />
           Refresh
@@ -379,15 +428,48 @@ const subtitle = $derived.by(() => {
           </Empty>
         </div>
       {:else}
-        <ol class="relative flex flex-col gap-3">
+        <ol
+          class="relative flex flex-col gap-3 transition-opacity {loadingHistory
+            ? 'opacity-65'
+            : ''}"
+        >
           {#each history as item (item.id)}
             <li class="rounded-xl border border-border bg-card p-3.5 shadow-panel">
-              <!-- Transition Header -->
-              <div class="flex flex-wrap items-start justify-between gap-2">
-                <div class="flex min-w-0 flex-wrap items-center gap-1.5 font-mono text-xs tabular-nums">
+              <!-- Transition Header (2-row grid keeps timestamp pinned top-right even on alias members) -->
+              <div class="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 gap-y-2">
+                <div class="flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
                   {#if item.iam !== iam}
-                    <Tag tone="warning">{item.iam}</Tag>
+                    <button
+                      type="button"
+                      title="Inspect {item.iam}"
+                      aria-label="Inspect member record {item.iam}"
+                      onclick={() => openRecordDrawer(item.iam)}
+                      class="inline-flex max-w-full rounded-[5px] outline-none transition-opacity hover:opacity-85 focus-visible:ring-2 focus-visible:ring-ring/60"
+                    >
+                      <Tag tone="warning" class="max-w-full truncate font-mono">
+                        {item.iam}
+                      </Tag>
+                    </button>
                   {/if}
+                  <Tag tone="outline">{item.source}</Tag>
+                  {#if item.clientIp}
+                    <span class="truncate font-mono text-[11.5px] tabular-nums">
+                      Client: {item.clientIp}
+                    </span>
+                  {/if}
+                </div>
+
+                <div
+                  class="shrink-0 text-right text-xs whitespace-nowrap tabular-nums text-muted-foreground"
+                  title={formatDateTime(item.createdAt)}
+                >
+                  <div>{formatRelative(item.createdAt)}</div>
+                  <div class="font-mono text-[10.5px] text-faint-foreground">
+                    {formatDateTime(item.createdAt)}
+                  </div>
+                </div>
+
+                <div class="col-span-full flex flex-wrap items-center gap-1.5 font-mono text-xs tabular-nums">
                   <span class="rounded bg-muted px-1.5 py-0.5 text-muted-foreground">
                     {item.oldIp || "unset"}
                   </span>
@@ -400,26 +482,6 @@ const subtitle = $derived.by(() => {
                     </span>
                   {/if}
                 </div>
-
-                <div
-                  class="shrink-0 text-right text-xs tabular-nums text-muted-foreground"
-                  title={formatDateTime(item.createdAt)}
-                >
-                  <div>{formatRelative(item.createdAt)}</div>
-                  <div class="font-mono text-[10.5px] text-faint-foreground">
-                    {formatDateTime(item.createdAt)}
-                  </div>
-                </div>
-              </div>
-
-              <!-- Source & Client IP -->
-              <div class="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                <Tag tone="outline">{item.source}</Tag>
-                {#if item.clientIp}
-                  <span class="font-mono text-[11.5px] tabular-nums">
-                    Client: {item.clientIp}
-                  </span>
-                {/if}
               </div>
 
               <!-- Nested Side-Effect Deliveries -->
@@ -468,17 +530,16 @@ const subtitle = $derived.by(() => {
           {/each}
         </ol>
 
-        {#if nextCursor > 0}
-          <div class="pt-1 text-center">
-            <Button
-              variant="secondary"
-              size="sm"
-              loading={loadingMore}
-              onclick={loadMore}
-            >
-              Load older changes
-            </Button>
-          </div>
+        {#if total > 0 || history.length > 0}
+          <Pagination
+            total={total || history.length}
+            {page}
+            {pageSize}
+            pageSizes={[20, 50, 100]}
+            compact
+            onpagechange={handlePageChange}
+            onpagesizechange={handlePageSizeChange}
+          />
         {/if}
       {/if}
     </section>

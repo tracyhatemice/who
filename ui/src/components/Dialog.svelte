@@ -1,4 +1,5 @@
 <script>
+import { closeTopLayer, isOutsideElementRect } from "../lib/topLayer.js";
 import Button from "./Button.svelte";
 import Icon from "./Icon.svelte";
 
@@ -33,46 +34,49 @@ const supportsClosedBy =
 $effect(() => {
   if (!dialogEl) return;
   if (open) {
+    dialogEl.removeAttribute("data-closing");
+    pressedOutside = false;
     if (!dialogEl.open) {
       dialogEl.showModal();
     }
   } else if (dialogEl.open) {
-    dialogEl.close();
+    closeTopLayer(dialogEl);
   }
 });
 
-function isOutsideRect(e, el) {
-  const r = el.getBoundingClientRect();
-  return (
-    e.clientX < r.left ||
-    e.clientX > r.right ||
-    e.clientY < r.top ||
-    e.clientY > r.bottom
-  );
-}
-
 function handlePointerDown(e) {
   if (supportsClosedBy || guard || !dialogEl) return;
-  pressedOutside = e.target === dialogEl && isOutsideRect(e, dialogEl);
+  pressedOutside = e.target === dialogEl && isOutsideElementRect(e, dialogEl);
 }
 
 function handlePointerUp(e) {
   if (supportsClosedBy || guard || !dialogEl) return;
-  if (pressedOutside && e.target === dialogEl && isOutsideRect(e, dialogEl)) {
-    dialogEl.close();
+  if (pressedOutside && e.target === dialogEl && isOutsideElementRect(e, dialogEl)) {
+    closeTopLayer(dialogEl);
   }
   pressedOutside = false;
 }
 
+function handleCancel(e) {
+  if (e.cancelable) {
+    e.preventDefault();
+    closeTopLayer(dialogEl);
+  }
+}
+
 function handleClose() {
-  if (dialogEl) dialogEl.returnValue = "";
+  if (dialogEl) {
+    dialogEl.returnValue = "";
+    dialogEl.removeAttribute("data-closing");
+  }
+  pressedOutside = false;
   const wasOpen = open;
   open = false;
   if (wasOpen) onclose?.();
 }
 
 function requestClose() {
-  dialogEl?.close();
+  closeTopLayer(dialogEl);
 }
 </script>
 
@@ -83,8 +87,12 @@ function requestClose() {
   {...({ closedby: guard ? "closerequest" : "any" })}
   onpointerdown={handlePointerDown}
   onpointerup={handlePointerUp}
+  onpointercancel={() => {
+    pressedOutside = false;
+  }}
+  oncancel={handleCancel}
   onclose={handleClose}
-  class="who-dialog m-auto w-[calc(100dvw-2rem)] {WIDTHS[size] ?? WIDTHS.sm} max-h-[calc(100dvh-2rem)] rounded-xl border border-border bg-popover p-0 text-popover-foreground shadow-overlay backdrop:bg-black/45 backdrop:backdrop-blur-[2px] dark:backdrop:bg-black/65"
+  class="who-dialog m-auto w-[calc(100dvw-2rem)] {WIDTHS[size] ?? WIDTHS.sm} max-h-[calc(100dvh-2rem)] rounded-xl border border-border bg-popover p-0 text-popover-foreground shadow-overlay"
 >
   <div class="flex max-h-[calc(100dvh-2rem)] flex-col">
     <div class="flex items-start justify-between gap-3 border-b border-border px-5 py-4">
@@ -122,22 +130,3 @@ function requestClose() {
     {/if}
   </div>
 </dialog>
-
-<style>
-  .who-dialog:not([open]) {
-    display: none;
-  }
-
-  @media (prefers-reduced-motion: no-preference) {
-    .who-dialog[open] {
-      animation: dialog-enter 160ms cubic-bezier(0.23, 1, 0.32, 1) both;
-    }
-  }
-
-  @keyframes dialog-enter {
-    from {
-      opacity: 0;
-      scale: 0.975;
-    }
-  }
-</style>

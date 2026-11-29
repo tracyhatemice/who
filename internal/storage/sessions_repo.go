@@ -23,11 +23,12 @@ func (db *DB) CreateSession(ctx context.Context, sess Session) error {
 
 	_, err := db.sql.ExecContext(
 		ctx,
-		`INSERT INTO sessions (token_hash, sub, email, name, ip, user_agent, created_at, last_seen_at, expires_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO sessions (token_hash, sub, email, email_verified, name, ip, user_agent, created_at, last_seen_at, expires_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		sess.TokenHash,
 		sess.Sub,
 		sess.Email,
+		boolToInt(sess.EmailVerified),
 		sess.Name,
 		sess.IP,
 		sess.UserAgent,
@@ -42,7 +43,7 @@ func (db *DB) CreateSession(ctx context.Context, sess Session) error {
 func (db *DB) GetValidSession(ctx context.Context, tokenHash string) (Session, error) {
 	row := db.sql.QueryRowContext(
 		ctx,
-		`SELECT token_hash, sub, email, name, ip, user_agent, created_at, last_seen_at, expires_at
+		`SELECT token_hash, sub, email, email_verified, name, ip, user_agent, created_at, last_seen_at, expires_at
 		 FROM sessions
 		 WHERE token_hash = ? AND expires_at > ?`,
 		tokenHash,
@@ -95,7 +96,7 @@ func (db *DB) DeleteSessionByPrefix(ctx context.Context, prefix string) error {
 func (db *DB) ListSessions(ctx context.Context) ([]Session, error) {
 	rows, err := db.sql.QueryContext(
 		ctx,
-		`SELECT token_hash, sub, email, name, ip, user_agent, created_at, last_seen_at, expires_at
+		`SELECT token_hash, sub, email, email_verified, name, ip, user_agent, created_at, last_seen_at, expires_at
 		 FROM sessions
 		 WHERE expires_at > ?
 		 ORDER BY last_seen_at DESC, created_at DESC`,
@@ -131,11 +132,15 @@ func (db *DB) PruneExpiredSessions(ctx context.Context) (int64, error) {
 }
 
 func scanSession(s rowScanner) (Session, error) {
-	var sess Session
+	var (
+		sess          Session
+		emailVerified int
+	)
 	if err := s.Scan(
 		&sess.TokenHash,
 		&sess.Sub,
 		&sess.Email,
+		&emailVerified,
 		&sess.Name,
 		&sess.IP,
 		&sess.UserAgent,
@@ -145,5 +150,6 @@ func scanSession(s rowScanner) (Session, error) {
 	); err != nil {
 		return Session{}, err
 	}
+	sess.EmailVerified = emailVerified != 0
 	return sess, nil
 }

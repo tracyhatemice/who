@@ -76,7 +76,7 @@ func buildHTTPHandler(srv *Server, basePath string, spaFS fs.FS) http.Handler {
 	}
 	mux.Handle(cleanBase+"/api/v1/", srv.AdminAPIHandler(cleanBase))
 
-	spaHandler := newSPAHandler(spaFS)
+	gatedSPA := srv.authGatedSPAHandler(cleanBase, spaFS)
 	if cleanBase != "" {
 		mux.HandleFunc("GET "+cleanBase, func(w http.ResponseWriter, r *http.Request) {
 			target := cleanBase + "/"
@@ -85,12 +85,49 @@ func buildHTTPHandler(srv *Server, basePath string, spaFS fs.FS) http.Handler {
 			}
 			http.Redirect(w, r, target, http.StatusFound)
 		})
-		mux.Handle(cleanBase+"/", http.StripPrefix(cleanBase, spaHandler))
+		mux.Handle(cleanBase+"/", http.StripPrefix(cleanBase, gatedSPA))
 	} else {
-		mux.Handle("/", spaHandler)
+		mux.Handle("/", gatedSPA)
 	}
 
 	return mux
+}
+
+func (s *Server) authGatedSPAHandler(basePath string, spaFS fs.FS) http.Handler {
+	spaHandler := newSPAHandler(spaFS)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s != nil && s.auth != nil && s.auth.IsAuthenticatedRequest(w, r) {
+			spaHandler.ServeHTTP(w, r)
+			return
+		}
+
+		reqPath := r.URL.Path
+		if reqPath == "" || reqPath == "/" || reqPath == "/index.html" {
+			if !allowReadOnlyMethod(w, r) {
+				return
+			}
+			oidcEnabled := s != nil && s.auth != nil && s.auth.Enabled()
+			body := renderPreAuthHTML(basePath, oidcEnabled, r.URL.Query().Get("auth_error"))
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("X-Frame-Options", "DENY")
+			w.Header().Set("Referrer-Policy", "same-origin")
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(body)
+			}
+			return
+		}
+
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(http.StatusUnauthorized)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write([]byte("authentication required\n"))
+		}
+	})
 }
 
 func cleanHandlerBasePath(raw string) string {
@@ -145,9 +182,11 @@ func serveSPAIndex(w http.ResponseWriter, r *http.Request, spaFS fs.FS) {
 	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Cache-Control", "private, no-cache")
+	w.Header().Set("Vary", "Cookie")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "same-origin")
 	http.ServeContent(w, r, "index.html", info.ModTime(), bytes.NewReader(data))
 }
 
@@ -165,10 +204,12 @@ func serveSPAStaticFile(w http.ResponseWriter, r *http.Request, spaFS fs.FS, rel
 		w.Header().Set("Content-Type", ct)
 	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "same-origin")
+	w.Header().Set("Vary", "Cookie")
 	if strings.HasPrefix(relPath, "assets/") {
-		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
 	} else {
-		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Cache-Control", "private, no-cache")
 	}
 	http.ServeContent(w, r, path.Base(relPath), info.ModTime(), bytes.NewReader(data))
 }

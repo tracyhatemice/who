@@ -3,6 +3,11 @@ import {
   logoutRequest,
   setUnauthorizedHandler,
 } from "./api.js";
+import {
+  createAuthGateRedirector,
+  resolveAuthErrorCode,
+} from "./authRedirect.js";
+import { normalizeLegacyRoute } from "./filterQuery.js";
 
 export const NAV_ITEMS = [
   {
@@ -15,19 +20,27 @@ export const NAV_ITEMS = [
   },
   {
     id: "records",
-    label: "Records & Aliases",
+    label: "Records",
     icon: "globe",
     chord: "r",
     group: "monitor",
     description: "Manage persisted IAM hosts, multi-record aliases, ephemeral entries, and bearer tokens.",
   },
   {
-    id: "integrations",
-    label: "DDNS & Webhooks",
+    id: "ddns",
+    label: "DDNS",
     icon: "share",
-    chord: "i",
+    chord: "d",
     group: "automate",
-    description: "Route53 DNS zones and outbound HTTP webhooks triggered on IP changes.",
+    description: "Dynamic DNS rules automatically triggered on IP changes.",
+  },
+  {
+    id: "webhooks",
+    label: "Webhooks",
+    icon: "webhook",
+    chord: "w",
+    group: "automate",
+    description: "Outbound HTTP webhook notifications triggered on IP changes.",
   },
   {
     id: "touch",
@@ -55,11 +68,11 @@ export const NAV_ITEMS = [
   },
   {
     id: "settings",
-    label: "Settings & Backup",
+    label: "Settings",
     icon: "settings",
     chord: "s",
     group: "system",
-    description: "Log retention policies, active admin sessions, and config.json-compatible backups.",
+    description: "Provider secrets, retention policies, active sessions, and backups.",
   },
 ];
 
@@ -76,6 +89,8 @@ const AUTH_ERROR_MESSAGES = {
     "Sign-in expired or state verification failed. Start a fresh OIDC login to continue.",
   auth_failed:
     "Authentication failed while communicating with your OIDC identity provider.",
+  session_revoked:
+    "Your admin session is no longer valid or your account was removed from the allowlist. Sign in again to continue.",
 };
 
 export const app = $state({
@@ -96,10 +111,22 @@ export const app = $state({
   dataVersion: 0,
 });
 
-setUnauthorizedHandler(() => {
+const redirectToAuthGate = createAuthGateRedirector();
+let signingOut = false;
+
+setUnauthorizedHandler((status, data) => {
+  if (signingOut) return;
+  const wasAuthenticated = app.authenticated;
+  const authErrorCode = resolveAuthErrorCode(status, wasAuthenticated);
   app.authenticated = false;
   app.user = null;
   app.drawerIam = null;
+  if (status === 403 && data?.error) {
+    app.authError = data.error;
+  } else if (authErrorCode && !app.authError) {
+    app.authError = AUTH_ERROR_MESSAGES[authErrorCode] || data?.error || "";
+  }
+  redirectToAuthGate(authErrorCode);
 });
 
 export function bumpDataVersion() {
@@ -157,20 +184,25 @@ export function setTheme(pref) {
 }
 
 export function parseHash() {
-  if (typeof location === "undefined") return { view: "overview" };
+  if (typeof location === "undefined") return { view: "overview", sub: null };
   const raw = location.hash.replace(/^#\/?/, "").split("?")[0];
-  const [first, second] = raw.split("/");
-  const view = VALID_VIEWS.has(first) ? first : "overview";
-  return {
-    view,
-    sub: second ? decodeURIComponent(second) : null,
-  };
+  const [first = "", second] = raw.split("/");
+  const normalized = normalizeLegacyRoute(first, second, VALID_VIEWS);
+  const canonicalHash = `#/${normalized.view}${normalized.sub ? `/${encodeURIComponent(normalized.sub)}` : ""}`;
+  if (
+    first.toLowerCase() === "integrations" &&
+    typeof history !== "undefined" &&
+    location.hash !== canonicalHash
+  ) {
+    history.replaceState(null, "", canonicalHash);
+  }
+  return normalized;
 }
 
 export function navigate(target) {
   const next = typeof target === "string" ? { view: target } : target;
-  const view = VALID_VIEWS.has(next.view) ? next.view : "overview";
-  const hash = `#/${view}${next.sub ? `/${encodeURIComponent(next.sub)}` : ""}`;
+  const normalized = normalizeLegacyRoute(next?.view, next?.sub, VALID_VIEWS);
+  const hash = `#/${normalized.view}${normalized.sub ? `/${encodeURIComponent(normalized.sub)}` : ""}`;
   if (typeof location !== "undefined" && location.hash !== hash) {
     history.pushState(null, "", hash);
   }
@@ -223,12 +255,19 @@ export async function refreshAuth() {
 }
 
 export async function signOut() {
+  signingOut = true;
   try {
     await logoutRequest();
   } catch {}
   app.authenticated = false;
   app.user = null;
   app.drawerIam = null;
+  app.authError = "";
+  try {
+    redirectToAuthGate("");
+  } finally {
+    signingOut = false;
+  }
 }
 
 let initialized = false;

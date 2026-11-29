@@ -15,7 +15,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schemaV1SQL = `
+const schemaV3SQL = `
 CREATE TABLE IF NOT EXISTS meta (
 	key TEXT PRIMARY KEY,
 	value TEXT NOT NULL
@@ -42,20 +42,30 @@ CREATE TABLE IF NOT EXISTS who_entries (
 	updated_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS ddns_secrets (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	name TEXT NOT NULL UNIQUE,
+	provider TEXT NOT NULL,
+	credentials_json TEXT NOT NULL DEFAULT '{}',
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS ddns_entries (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	iam TEXT NOT NULL,
 	provider TEXT NOT NULL,
+	secret_id INTEGER NOT NULL REFERENCES ddns_secrets(id) ON DELETE RESTRICT,
 	domain TEXT NOT NULL,
 	ip_version TEXT NOT NULL DEFAULT '',
 	zone_id TEXT NOT NULL DEFAULT '',
-	access_key TEXT NOT NULL DEFAULT '',
-	secret_key TEXT NOT NULL DEFAULT '',
 	ttl INTEGER NOT NULL DEFAULT 300,
 	enabled INTEGER NOT NULL DEFAULT 1,
 	created_at INTEGER NOT NULL,
 	updated_at INTEGER NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_ddns_entries_secret_id ON ddns_entries (secret_id);
 
 CREATE TABLE IF NOT EXISTS webhook_entries (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -147,6 +157,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 	token_hash TEXT PRIMARY KEY,
 	sub TEXT NOT NULL,
 	email TEXT NOT NULL DEFAULT '',
+	email_verified INTEGER NOT NULL DEFAULT 0,
 	name TEXT NOT NULL DEFAULT '',
 	ip TEXT NOT NULL DEFAULT '',
 	user_agent TEXT NOT NULL DEFAULT '',
@@ -252,7 +263,7 @@ func (db *DB) migrate(ctx context.Context) error {
 		version = parsed
 	}
 
-	if version >= 1 {
+	if version >= 3 {
 		return nil
 	}
 
@@ -262,12 +273,13 @@ func (db *DB) migrate(ctx context.Context) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, execErr := tx.ExecContext(ctx, schemaV1SQL); execErr != nil {
-		return fmt.Errorf("storage: apply schema v1: %w", execErr)
+	if err := applyMigrationSteps(ctx, tx, version); err != nil {
+		return err
 	}
+
 	if _, execErr := tx.ExecContext(
 		ctx,
-		`INSERT INTO meta (key, value) VALUES ('schema_version', '1') ON CONFLICT(key) DO UPDATE SET value = '1'`,
+		`INSERT INTO meta (key, value) VALUES ('schema_version', '3') ON CONFLICT(key) DO UPDATE SET value = '3'`,
 	); execErr != nil {
 		return fmt.Errorf("storage: set schema_version: %w", execErr)
 	}
@@ -276,6 +288,75 @@ func (db *DB) migrate(ctx context.Context) error {
 		return fmt.Errorf("storage: commit migration tx: %w", commitErr)
 	}
 	return nil
+}
+
+func applyMigrationSteps(ctx context.Context, tx *sql.Tx, version int) error {
+	if version < 2 {
+		if err := applySchemaV3Base(ctx, tx, version); err != nil {
+			return err
+		}
+	}
+	if version >= 1 && version < 3 {
+		return ensureSessionsEmailVerifiedColumn(ctx, tx)
+	}
+	return nil
+}
+
+func applySchemaV3Base(ctx context.Context, tx *sql.Tx, version int) error {
+	if version == 1 {
+		if _, dropErr := tx.ExecContext(ctx, `DROP TABLE IF EXISTS ddns_entries`); dropErr != nil {
+			return fmt.Errorf("storage: drop v1 ddns_entries: %w", dropErr)
+		}
+	}
+	if _, execErr := tx.ExecContext(ctx, schemaV3SQL); execErr != nil {
+		return fmt.Errorf("storage: apply schema v3: %w", execErr)
+	}
+	if version == 1 {
+		if _, delErr := tx.ExecContext(ctx, `DELETE FROM delivery_logs WHERE kind = 'ddns'`); delErr != nil {
+			return fmt.Errorf("storage: purge v1 ddns delivery_logs: %w", delErr)
+		}
+	}
+	return nil
+}
+
+func ensureSessionsEmailVerifiedColumn(ctx context.Context, tx *sql.Tx) error {
+	hasEmailVerified, colErr := tableHasColumn(ctx, tx, "sessions", "email_verified")
+	if colErr != nil {
+		return fmt.Errorf("storage: inspect sessions columns: %w", colErr)
+	}
+	if hasEmailVerified {
+		return nil
+	}
+	if _, alterErr := tx.ExecContext(ctx, `ALTER TABLE sessions ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0`); alterErr != nil {
+		return fmt.Errorf("storage: add sessions.email_verified: %w", alterErr)
+	}
+	return nil
+}
+
+func tableHasColumn(ctx context.Context, tx *sql.Tx, table, column string) (bool, error) {
+	rows, err := tx.QueryContext(ctx, fmt.Sprintf(`PRAGMA table_info(%s)`, table))
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var (
+			cid     int
+			name    string
+			colType string
+			notNull int
+			dfltVal sql.NullString
+			pk      int
+		)
+		if scanErr := rows.Scan(&cid, &name, &colType, &notNull, &dfltVal, &pk); scanErr != nil {
+			return false, scanErr
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 func boolToInt(v bool) int {

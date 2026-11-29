@@ -124,25 +124,29 @@ func TestRoute53SigV4AndXMLUpsert(t *testing.T) {
 	resCh := make(chan Result, 4)
 	d := NewDispatcherWithCallback([]Config{
 		{
-			ID:        10,
-			Provider:  "route53",
-			Domain:    "home.example.com",
-			IAM:       "router",
-			AccessKey: "AKIAIOSFODNN7EXAMPLE",
-			SecretKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-			ZoneID:    "Z1234567890",
-			TTL:       120,
+			ID:       10,
+			Provider: "route53",
+			Domain:   "home.example.com",
+			IAM:      "router",
+			Credentials: map[string]string{
+				"access_key": "AKIAIOSFODNN7EXAMPLE",
+				"secret_key": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+			},
+			ZoneID: "Z1234567890",
+			TTL:    120,
 		},
 		{
-			ID:        11,
-			Provider:  "route53",
-			Domain:    "v6.example.com.",
-			IAM:       "router6",
-			AccessKey: "AKIAIOSFODNN7EXAMPLE",
-			SecretKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-			ZoneID:    "Z1234567890",
-			TTL:       0, // defaults to 300
-			Endpoint:  srv.URL,
+			ID:       11,
+			Provider: "route53",
+			Domain:   "v6.example.com.",
+			IAM:      "router6",
+			Credentials: map[string]string{
+				"access_key": "AKIAIOSFODNN7EXAMPLE",
+				"secret_key": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+			},
+			ZoneID:   "Z1234567890",
+			TTL:      0, // defaults to 300
+			Endpoint: srv.URL,
 		},
 	}, func(res Result) {
 		resCh <- res
@@ -194,9 +198,9 @@ func TestDispatcherSkipsMismatchedIPVersion(t *testing.T) {
 
 	resCh := make(chan Result, 10)
 	d := NewDispatcherWithCallback([]Config{
-		{ID: 1, Provider: "route53", Domain: "v4.example.com", IPVersion: "ipv4", IAM: "dual", AccessKey: "AKIA1", SecretKey: "s1", ZoneID: "Z1"},
-		{ID: 2, Provider: "route53", Domain: "v6.example.com", IPVersion: "ipv6", IAM: "dual", AccessKey: "AKIA2", SecretKey: "s2", ZoneID: "Z1"},
-		{ID: 3, Provider: "route53", Domain: "any.example.com", IPVersion: "", IAM: "dual", AccessKey: "AKIA3", SecretKey: "s3", ZoneID: "Z1"},
+		{ID: 1, Provider: "route53", Domain: "v4.example.com", IPVersion: "ipv4", IAM: "dual", Credentials: map[string]string{"access_key": "AKIA1", "secret_key": "s1"}, ZoneID: "Z1"},
+		{ID: 2, Provider: "route53", Domain: "v6.example.com", IPVersion: "ipv6", IAM: "dual", Credentials: map[string]string{"access_key": "AKIA2", "secret_key": "s2"}, ZoneID: "Z1"},
+		{ID: 3, Provider: "route53", Domain: "any.example.com", IPVersion: "", IAM: "dual", Credentials: map[string]string{"access_key": "AKIA3", "secret_key": "s3"}, ZoneID: "Z1"},
 	}, func(res Result) {
 		resCh <- res
 	})
@@ -247,8 +251,8 @@ func TestDispatcherSkipsDisabledAndRunSingleWorks(t *testing.T) {
 
 	resCh := make(chan Result, 10)
 	d := NewDispatcherWithCallback([]Config{
-		{ID: 20, Provider: "route53", Domain: "disabled.example.com", IAM: "nas", AccessKey: "k", SecretKey: "s", ZoneID: "Z1", Disabled: true},
-		{ID: 21, Provider: "route53", Domain: "enabled.example.com", IAM: "nas", AccessKey: "k", SecretKey: "s", ZoneID: "Z1", Disabled: false},
+		{ID: 20, Provider: "route53", Domain: "disabled.example.com", IAM: "nas", Credentials: map[string]string{"access_key": "k", "secret_key": "s"}, ZoneID: "Z1", Disabled: true},
+		{ID: 21, Provider: "route53", Domain: "enabled.example.com", IAM: "nas", Credentials: map[string]string{"access_key": "k", "secret_key": "s"}, ZoneID: "Z1", Disabled: false},
 	}, func(res Result) {
 		resCh <- res
 	})
@@ -289,7 +293,7 @@ func TestRoute53Non2xxAndLegacyWrapper(t *testing.T) {
 	d := NewDispatcherWithCallback([]Config{
 		{IAM: "", Provider: "route53", Domain: "skip.example.com"},
 		{IAM: "badprov", Provider: "cloudflare", Domain: "skip2.example.com"},
-		{ID: 30, Provider: "route53", Domain: "err.example.com", IAM: "box", AccessKey: "bad", SecretKey: "bad", ZoneID: "ZERR", Endpoint: srv.URL},
+		{ID: 30, Provider: "route53", Domain: "err.example.com", IAM: "box", Credentials: map[string]string{"access_key": "bad", "secret_key": "bad"}, ZoneID: "ZERR", Endpoint: srv.URL},
 	}, func(res Result) {
 		resCh <- res
 	})
@@ -317,9 +321,53 @@ func TestRoute53Non2xxAndLegacyWrapper(t *testing.T) {
 	}
 
 	legacy := NewDispatcher([]Config{
-		{Provider: "route53", Domain: "legacy.example.com", IAM: "legacy", AccessKey: "k", SecretKey: "s", ZoneID: "z"},
+		{Provider: "route53", Domain: "legacy.example.com", IAM: "legacy", Credentials: map[string]string{"access_key": "k", "secret_key": "s"}, ZoneID: "z"},
 	})
 	legacy.TriggerUpdate("unknown", "198.51.100.1")
+}
+
+func TestProviderRegistryAndMasking(t *testing.T) {
+	all := Providers()
+	if len(all) == 0 || all[0].ID != "route53" {
+		t.Fatalf("Providers() = %+v, want route53 first", all)
+	}
+	spec, ok := LookupProviderSpec(" ROUTE53 ")
+	if !ok || spec.ID != "route53" || spec.Label != "AWS Route53" || !spec.ZoneIDRequired || spec.ZoneIDLabel != "Hosted Zone ID" {
+		t.Fatalf("LookupProviderSpec(route53) = %+v, ok=%v", spec, ok)
+	}
+	if len(spec.CredentialFields) != 2 {
+		t.Fatalf("expected 2 route53 credential fields, got %+v", spec.CredentialFields)
+	}
+	// Mutating returned CredentialFields slice must not mutate global registry.
+	spec.CredentialFields[0].Key = "mutated"
+	again, _ := LookupProviderSpec("route53")
+	if again.CredentialFields[0].Key != "access_key" {
+		t.Fatalf("CredentialFields slice was not defensively copied: %+v", again.CredentialFields)
+	}
+	if _, ok := LookupProviderSpec("unknown"); ok {
+		t.Fatal("expected unknown provider lookup to return false")
+	}
+
+	masked := MaskCredentials("route53", map[string]string{
+		"access_key": "AKIAIOSFODNN7EXAMPLE",
+		"secret_key": "top-secret",
+		"extra_tok":  "unrecognized-must-mask",
+		"empty_sec":  "",
+	}, "••••••••")
+	if masked["access_key"] != "AKIAIOSFODNN7EXAMPLE" {
+		t.Fatalf("access_key was masked: %q", masked["access_key"])
+	}
+	if masked["secret_key"] != "••••••••" || masked["extra_tok"] != "••••••••" {
+		t.Fatalf("expected secret_key and extra_tok masked, got %+v", masked)
+	}
+	if masked["empty_sec"] != "" {
+		t.Fatalf("expected empty secret to remain empty string, got %q", masked["empty_sec"])
+	}
+
+	unknownMasked := MaskCredentials("future-provider", map[string]string{"api_token": "tok"}, "••••••••")
+	if unknownMasked["api_token"] != "••••••••" {
+		t.Fatalf("expected unknown provider field masked safe-by-default, got %+v", unknownMasked)
+	}
 }
 
 type stubPlainProvider struct {

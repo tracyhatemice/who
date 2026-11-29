@@ -18,6 +18,15 @@ func DefaultSettings() Settings {
 // ErrNotFound is returned when a requested record or session does not exist.
 var ErrNotFound = errors.New("storage: record not found")
 
+// ErrConflict is returned when a unique constraint (such as a secret name) is violated.
+var ErrConflict = errors.New("storage: record already exists")
+
+// ErrSecretInUse is returned when attempting to delete a secret still referenced by ddns_entries.
+var ErrSecretInUse = errors.New("storage: secret is in use by ddns entries")
+
+// ErrProviderMismatch is returned when a secret's provider conflicts with an update or DDNS rule.
+var ErrProviderMismatch = errors.New("storage: provider mismatch")
+
 // WhoRecord represents a persisted name-to-IP mapping or alias in who_entries.
 type WhoRecord struct {
 	IAM        string   `json:"iam"`
@@ -30,20 +39,32 @@ type WhoRecord struct {
 	UpdatedAt  int64    `json:"updated_at"`
 }
 
-// DDNSRecord represents a persisted DNS update rule in ddns_entries.
+// DDNSSecret represents a reusable provider credential bundle in ddns_secrets.
+type DDNSSecret struct {
+	ID          int64             `json:"id"`
+	Name        string            `json:"name"`
+	Provider    string            `json:"provider"`
+	Credentials map[string]string `json:"credentials"`
+	UsageCount  int               `json:"usage_count"`
+	CreatedAt   int64             `json:"created_at"`
+	UpdatedAt   int64             `json:"updated_at"`
+}
+
+// DDNSRecord represents a persisted DNS update rule in ddns_entries joined with its secret.
 type DDNSRecord struct {
-	ID        int64  `json:"id"`
-	IAM       string `json:"iam"`
-	Provider  string `json:"provider"`
-	Domain    string `json:"domain"`
-	IPVersion string `json:"ip_version"`
-	ZoneID    string `json:"zone_id"`
-	AccessKey string `json:"access_key"`
-	SecretKey string `json:"secret_key"`
-	TTL       int    `json:"ttl"`
-	Enabled   bool   `json:"enabled"`
-	CreatedAt int64  `json:"created_at"`
-	UpdatedAt int64  `json:"updated_at"`
+	ID          int64             `json:"id"`
+	IAM         string            `json:"iam"`
+	Provider    string            `json:"provider"`
+	SecretID    int64             `json:"secret_id"`
+	SecretName  string            `json:"secret_name"`
+	Credentials map[string]string `json:"-"`
+	Domain      string            `json:"domain"`
+	IPVersion   string            `json:"ip_version"`
+	ZoneID      string            `json:"zone_id"`
+	TTL         int               `json:"ttl"`
+	Enabled     bool              `json:"enabled"`
+	CreatedAt   int64             `json:"created_at"`
+	UpdatedAt   int64             `json:"updated_at"`
 }
 
 // WebhookRecord represents a persisted webhook rule in webhook_entries.
@@ -78,6 +99,7 @@ type Settings struct {
 // BackupPayload is a config.json-compatible configuration snapshot for seeding, export, and import.
 type BackupPayload struct {
 	Who      []BackupWhoEntry     `json:"who"`
+	Secrets  []BackupSecretEntry  `json:"secrets"`
 	DDNS     []BackupDDNSEntry    `json:"ddns"`
 	Webhooks []BackupWebhookEntry `json:"webhooks"`
 	Touch    []BackupTouchEntry   `json:"touch"`
@@ -91,14 +113,20 @@ type BackupWhoEntry struct {
 	LastUpdate int64    `json:"last_update,omitempty"`
 }
 
+// BackupSecretEntry represents a reusable provider secret in a backup/seed JSON payload.
+type BackupSecretEntry struct {
+	Name        string            `json:"name"`
+	Provider    string            `json:"provider"`
+	Credentials map[string]string `json:"credentials"`
+}
+
 // BackupDDNSEntry represents a DDNS entry in a backup/seed JSON payload.
 type BackupDDNSEntry struct {
 	Provider  string `json:"provider"`
+	Secret    string `json:"secret"`
 	Domain    string `json:"domain"`
 	IPVersion string `json:"ip_version"`
 	IAM       string `json:"iam"`
-	AccessKey string `json:"access_key"`
-	SecretKey string `json:"secret_key"`
 	ZoneID    string `json:"zone_id"`
 	TTL       int    `json:"ttl"`
 	Enabled   *bool  `json:"enabled,omitempty"`
@@ -152,6 +180,32 @@ type IPHistoryWithDeliveries struct {
 	Deliveries []DeliveryLogEntry `json:"deliveries"`
 }
 
+// IPHistoryPage holds a paginated slice of IP transitions with total counts and pagination metadata.
+type IPHistoryPage struct {
+	Items      []IPHistoryWithDeliveries `json:"items"`
+	Total      int64                     `json:"total"`
+	Page       int                       `json:"page"`
+	PageSize   int                       `json:"page_size"`
+	TotalPages int                       `json:"total_pages"`
+	NextCursor int64                     `json:"next_cursor"`
+}
+
+// TopItem represents a ranked aggregate entry inside a TopBreakdown group.
+type TopItem struct {
+	Value       string  `json:"value"`
+	Label       string  `json:"label,omitempty"`
+	FilterKey   string  `json:"filterKey"`
+	FilterValue string  `json:"filterValue"`
+	Count       int64   `json:"count"`
+	Percent     float64 `json:"percent"`
+}
+
+// TopBreakdown holds SQL-grouped ranked distributions across a filtered log query.
+type TopBreakdown struct {
+	Total  int64                `json:"total"`
+	Groups map[string][]TopItem `json:"groups"`
+}
+
 // AccessLogEntry represents a recorded public HTTP request (CreatedAt in Unix milliseconds).
 type AccessLogEntry struct {
 	ID         int64  `json:"id"`
@@ -168,19 +222,30 @@ type AccessLogEntry struct {
 	CreatedAt  int64  `json:"created_at"`
 }
 
-// AccessLogFilter specifies filtering, pagination, and histogram options for QueryAccessLogs.
+// AccessLogFilter specifies filtering, pagination, view, facet, and histogram options for QueryAccessLogs.
 type AccessLogFilter struct {
-	FromMs      int64
-	ToMs        int64
-	Kind        string
-	IAM         string
-	ClientIP    string
-	Query       string
-	ChangedOnly bool
-	ErrorsOnly  bool
-	Limit       int
-	Cursor      int64
-	Buckets     int
+	FromMs        int64
+	ToMs          int64
+	Kind          string
+	IAM           string
+	ClientIP      string
+	Query         string
+	ChangedOnly   bool
+	ErrorsOnly    bool
+	Limit         int
+	Cursor        int64
+	Buckets       int
+	Endpoints     []string
+	IAMs          []string
+	Methods       []string
+	Statuses      []string
+	IPs           []string
+	UserAgents    []string
+	Changed       *bool
+	Page          int
+	PageSize      int
+	View          string
+	IncludeFacets bool
 }
 
 // HistogramBucket aggregates public endpoint request counts within a time slice.
@@ -191,11 +256,17 @@ type HistogramBucket struct {
 	Whoami        int64 `json:"whoami"`
 }
 
-// AccessLogPage holds a paginated access log slice alongside its time-bucketed histogram.
+// AccessLogPage holds a paginated access log slice alongside its time-bucketed histogram, optional Top breakdown, and facets.
 type AccessLogPage struct {
-	Items      []AccessLogEntry  `json:"items"`
-	NextCursor int64             `json:"next_cursor"`
-	Histogram  []HistogramBucket `json:"histogram"`
+	Items      []AccessLogEntry    `json:"items"`
+	Total      int64               `json:"total"`
+	Page       int                 `json:"page"`
+	PageSize   int                 `json:"page_size"`
+	TotalPages int                 `json:"total_pages"`
+	NextCursor int64               `json:"next_cursor"`
+	Histogram  []HistogramBucket   `json:"histogram"`
+	Top        *TopBreakdown       `json:"top,omitempty"`
+	Facets     map[string][]string `json:"facets,omitempty"`
 }
 
 // AuditLogEntry records an authentication or administrative configuration event (CreatedAt in Unix milliseconds).
@@ -212,25 +283,49 @@ type AuditLogEntry struct {
 	CreatedAt  int64  `json:"created_at"`
 }
 
-// AuditLogFilter specifies filtering and cursor pagination options for QueryAuditLogs.
+// AuditLogFilter specifies filtering, pagination, view, and facet options for QueryAuditLogsPage and QueryAuditLogs.
 type AuditLogFilter struct {
-	Category string
-	Query    string
-	Limit    int
-	Cursor   int64
+	FromMs        int64
+	ToMs          int64
+	Category      string
+	Categories    []string
+	Actions       []string
+	Actors        []string
+	Targets       []string
+	IPs           []string
+	Query         string
+	Page          int
+	PageSize      int
+	Limit         int
+	Cursor        int64
+	View          string
+	IncludeFacets bool
+}
+
+// AuditLogPage holds a paginated audit log slice alongside totals, optional Top breakdown, and facets.
+type AuditLogPage struct {
+	Items      []AuditLogEntry     `json:"items"`
+	Total      int64               `json:"total"`
+	Page       int                 `json:"page"`
+	PageSize   int                 `json:"page_size"`
+	TotalPages int                 `json:"total_pages"`
+	NextCursor int64               `json:"next_cursor"`
+	Top        *TopBreakdown       `json:"top,omitempty"`
+	Facets     map[string][]string `json:"facets,omitempty"`
 }
 
 // Session represents an authenticated OIDC admin session (timestamps in Unix seconds).
 type Session struct {
-	TokenHash  string `json:"-"`
-	Sub        string `json:"sub"`
-	Email      string `json:"email"`
-	Name       string `json:"name"`
-	IP         string `json:"ip"`
-	UserAgent  string `json:"user_agent"`
-	CreatedAt  int64  `json:"created_at"`
-	LastSeenAt int64  `json:"last_seen_at"`
-	ExpiresAt  int64  `json:"expires_at"`
+	TokenHash     string `json:"-"`
+	Sub           string `json:"sub"`
+	Email         string `json:"email"`
+	EmailVerified bool   `json:"email_verified"`
+	Name          string `json:"name"`
+	IP            string `json:"ip"`
+	UserAgent     string `json:"user_agent"`
+	CreatedAt     int64  `json:"created_at"`
+	LastSeenAt    int64  `json:"last_seen_at"`
+	ExpiresAt     int64  `json:"expires_at"`
 }
 
 // OverviewSummary aggregates dashboard KPI counts, recent transitions, recent errors, and 24h traffic.

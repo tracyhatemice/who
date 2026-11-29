@@ -1,11 +1,17 @@
 <script>
+import { untrack } from "svelte";
 import Button from "../components/Button.svelte";
 import Empty from "../components/Empty.svelte";
+import FilterBar from "../components/FilterBar.svelte";
 import Histogram from "../components/Histogram.svelte";
 import Icon from "../components/Icon.svelte";
 import PageHeader from "../components/PageHeader.svelte";
+import Pagination from "../components/Pagination.svelte";
 import Tag from "../components/Tag.svelte";
+import TimeRangePicker from "../components/TimeRangePicker.svelte";
+import TopBreakdown from "../components/TopBreakdown.svelte";
 import { listAccessLogs } from "../lib/api.js";
+import { addUniqueChip } from "../lib/filterQuery.js";
 import {
   formatDateTime,
   formatDurationUs,
@@ -15,22 +21,63 @@ import { app } from "../lib/state.svelte.js";
 import { toast } from "../lib/toast.svelte.js";
 import AccessDrawer from "./AccessDrawer.svelte";
 
-const RANGES = [
-  { id: "1h", label: "1h" },
-  { id: "24h", label: "24h" },
-  { id: "7d", label: "7d" },
-  { id: "30d", label: "30d" },
-  { id: "all", label: "all" },
+const FILTER_SCHEMA = [
+  {
+    key: "endpoint",
+    label: "Endpoint",
+    description: "Public endpoint or path",
+    options: [
+      { value: "iam", label: "/iam", description: "Register or update IP" },
+      { value: "whois", label: "/whois", description: "Resolve name or alias" },
+      { value: "whoami", label: "/whoami", description: "Detect client IP" },
+      {
+        value: "whoami_headers",
+        label: "/whoami/headers",
+        description: "Inspect request headers",
+      },
+    ],
+  },
+  { key: "iam", label: "IAM", description: "Target record or alias" },
+  {
+    key: "method",
+    label: "Method",
+    description: "HTTP method",
+    options: ["GET", "HEAD"],
+  },
+  {
+    key: "status",
+    label: "Status",
+    description: "HTTP status code or class",
+    options: [
+      { value: "2xx", label: "2xx", description: "Success responses" },
+      { value: "4xx", label: "4xx", description: "Client errors" },
+      { value: "5xx", label: "5xx", description: "Server errors" },
+      { value: "errors", label: "errors", description: "All 4xx/5xx responses" },
+    ],
+  },
+  { key: "ip", label: "IP", description: "Client or result IP" },
+  {
+    key: "changed",
+    label: "Changed",
+    description: "Whether IP changed",
+    options: [
+      { value: "true", label: "true", description: "IP changed on update" },
+      { value: "false", label: "false", description: "IP unchanged" },
+    ],
+  },
+  {
+    key: "user-agent",
+    label: "User-Agent",
+    description: "HTTP User-Agent substring",
+  },
 ];
 
-const FILTER_PILLS = [
-  { id: "all", label: "All" },
-  { id: "iam", label: "/iam" },
-  { id: "whois", label: "/whois" },
-  { id: "whoami", label: "/whoami" },
-  { id: "whoami_headers", label: "/whoami/headers" },
-  { id: "changed", label: "IP Changed" },
-  { id: "errors", label: "4xx/5xx" },
+const ACCESS_TOP_GROUPS = [
+  { key: "endpoints", title: "Top Endpoints" },
+  { key: "iams", title: "Top IAMs" },
+  { key: "clientIps", title: "Top Client IPs" },
+  { key: "statuses", title: "Top Status Codes" },
+  { key: "userAgents", title: "Top User-Agents" },
 ];
 
 const BUCKETS_BY_RANGE = {
@@ -42,82 +89,129 @@ const BUCKETS_BY_RANGE = {
 };
 
 let range = $state("24h");
-let slice = $state(null);
-let pill = $state("all");
-let searchDraft = $state("");
-let committedQuery = $state("");
+let customRange = $state(null);
+let filterChips = $state([]);
+let filterText = $state("");
+let committedText = $state("");
+let viewMode = $state("list");
+let page = $state(1);
+let pageSize = $state(50);
 
 let items = $state([]);
+let total = $state(0);
 let histogram = $state([]);
-let nextCursor = $state(0);
+let topData = $state(null);
+let facets = $state({});
 let loading = $state(true);
 let refreshing = $state(false);
-let loadingMore = $state(false);
 let loadError = $state("");
 
 let selectedEntry = $state(null);
 
 let debounceTimer = null;
+let lastChipSig = "";
 let reqSeq = 0;
+let suppressedQuerySig = "";
 
-function handleSearchInput() {
-  clearTimeout(debounceTimer);
-  debounceTimer = setTimeout(() => {
-    committedQuery = searchDraft.trim();
-  }, 220);
+$effect(() => () => clearTimeout(debounceTimer));
+
+function chipsSig(list) {
+  return (list ?? []).map((c) => `${c?.key ?? ""}\0${c?.value ?? ""}`).join("\n");
 }
 
-function clearSearch() {
-  clearTimeout(debounceTimer);
-  searchDraft = "";
-  committedQuery = "";
+function resolveBucketCount() {
+  if (customRange?.fromMs > 0 && customRange?.toMs > customRange.fromMs) {
+    const span = customRange.toMs - customRange.fromMs;
+    if (span <= 2 * 86_400_000) return 24;
+    if (span <= 10 * 86_400_000) return 28;
+    return 30;
+  }
+  return BUCKETS_BY_RANGE[range] ?? 24;
 }
 
-function buildParams(cursorVal = 0) {
+function buildParams(targetPage = page) {
   const params = {
-    limit: 60,
-    buckets: BUCKETS_BY_RANGE[range] ?? 24,
+    page: targetPage,
+    pageSize,
+    buckets: resolveBucketCount(),
+    view: viewMode,
+    facets: "1",
   };
-  if (slice) {
-    params.from = slice.fromMs;
-    params.to = slice.toMs;
+  if (customRange?.fromMs > 0 && customRange?.toMs > customRange.fromMs) {
+    params.from = customRange.fromMs;
+    params.to = customRange.toMs;
   } else {
     params.range = range;
   }
 
-  if (pill === "iam" || pill === "whois" || pill === "whoami" || pill === "whoami_headers") {
-    params.kind = pill;
-  } else if (pill === "changed") {
-    params.changed = "1";
-  } else if (pill === "errors") {
-    params.errors = "1";
+  const byKey = new Map();
+  for (const chip of filterChips) {
+    const k = String(chip?.key ?? "").toLowerCase();
+    const v = String(chip?.value ?? "").trim();
+    if (!k || !v) continue;
+    if (!byKey.has(k)) byKey.set(k, []);
+    byKey.get(k).push(v);
+  }
+  for (const key of [
+    "endpoint",
+    "iam",
+    "method",
+    "status",
+    "ip",
+    "changed",
+    "user-agent",
+  ]) {
+    const vals = byKey.get(key);
+    if (vals?.length) params[key] = vals;
   }
 
-  if (committedQuery) {
-    params.q = committedQuery;
-  }
-  if (cursorVal > 0) {
-    params.cursor = cursorVal;
+  if (committedText) {
+    params.q = committedText;
   }
   return params;
 }
 
-async function load(isManual = false) {
+function querySignature(dataVersion, params) {
+  return JSON.stringify([dataVersion, params]);
+}
+
+async function load(isManual = false, params = buildParams()) {
   const seq = ++reqSeq;
+  const targetView = params.view;
   if (isManual) refreshing = true;
   else loading = true;
 
   try {
-    const res = await listAccessLogs(buildParams(0));
+    const res = await listAccessLogs(params);
     if (seq !== reqSeq) return;
-    items = res?.items ?? [];
+
     histogram = res?.histogram ?? [];
-    nextCursor = res?.nextCursor ?? 0;
+    facets = res?.facets ?? {};
+    total = Number(res?.total ?? 0);
+
+    const serverPage = Math.max(1, Number(res?.page ?? 1) || 1);
+    if (serverPage !== untrack(() => page)) {
+      suppressedQuerySig = querySignature(
+        untrack(() => app.dataVersion),
+        { ...params, page: serverPage },
+      );
+      page = serverPage;
+    }
+
+    if (targetView === "top") {
+      topData = res?.top ?? { total, groups: {} };
+      items = [];
+    } else {
+      items = res?.items ?? [];
+      topData = null;
+    }
     loadError = "";
   } catch (err) {
     if (seq !== reqSeq) return;
     loadError = err?.message || "Failed to load access logs.";
-    if (isManual) toast.error("Failed to refresh access log", loadError);
+    if (isManual || items.length > 0 || (targetView === "top" && topData)) {
+      toast.error("Failed to load access log", loadError);
+    }
   } finally {
     if (seq === reqSeq) {
       loading = false;
@@ -127,40 +221,65 @@ async function load(isManual = false) {
 }
 
 $effect(() => {
-  app.dataVersion;
-  range;
-  slice;
-  pill;
-  committedQuery;
-  load(false);
+  const dv = app.dataVersion;
+  const params = buildParams();
+  const sig = querySignature(dv, params);
+  if (sig === suppressedQuerySig) {
+    suppressedQuerySig = "";
+    return;
+  }
+  suppressedQuerySig = "";
+  load(false, params);
 });
 
-async function loadMore() {
-  if (!nextCursor || loadingMore) return;
-  const seq = reqSeq;
-  loadingMore = true;
-  try {
-    const res = await listAccessLogs(buildParams(nextCursor));
-    if (seq !== reqSeq) return;
-    items = [...items, ...(res?.items ?? [])];
-    nextCursor = res?.nextCursor ?? 0;
-  } catch (err) {
-    toast.error("Couldn't load older access logs", err?.message);
-  } finally {
-    if (seq === reqSeq) loadingMore = false;
+function handleFilterChange({ chips, text }) {
+  const nextChipSig = chipsSig(chips);
+  const chipsChanged = nextChipSig !== lastChipSig;
+  lastChipSig = nextChipSig;
+  const cleanText = String(text ?? "").trim();
+
+  if (chipsChanged || cleanText === "") {
+    clearTimeout(debounceTimer);
+    page = 1;
+    committedText = cleanText;
+  } else if (cleanText !== committedText) {
+    clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => {
+      page = 1;
+      committedText = cleanText;
+    }, 220);
   }
 }
 
-function selectRange(nextRange) {
-  slice = null;
-  range = nextRange;
+function handleTimeRangeChange() {
+  page = 1;
+}
+
+function handleTopSelect({ key, value }) {
+  const next = addUniqueChip(filterChips, key, value);
+  if (next !== filterChips) {
+    clearTimeout(debounceTimer);
+    lastChipSig = chipsSig(next);
+    committedText = filterText.trim();
+    filterChips = next;
+    page = 1;
+  }
+}
+
+function setViewMode(nextMode) {
+  if (viewMode === nextMode) return;
+  viewMode = nextMode;
 }
 
 function resetAllFilters() {
-  clearSearch();
-  pill = "all";
-  slice = null;
+  clearTimeout(debounceTimer);
+  lastChipSig = "";
+  filterChips = [];
+  filterText = "";
+  committedText = "";
+  customRange = null;
   range = "24h";
+  page = 1;
 }
 
 function statusTone(code) {
@@ -177,18 +296,42 @@ function parseResultIps(raw) {
     .filter(Boolean);
 }
 
-const activeHistogramKind = $derived(
-  pill === "iam"
-    ? "iam"
-    : pill === "whois"
-      ? "whois"
-      : pill === "whoami" || pill === "whoami_headers"
-        ? "whoami"
-        : null,
-);
+function endpointChipToHistogramKind(raw) {
+  const v = String(raw ?? "").trim().toLowerCase();
+  if (v === "iam" || v === "/iam") return "iam";
+  if (v === "whois" || v === "/whois") return "whois";
+  if (
+    v === "whoami" ||
+    v === "/whoami" ||
+    v === "whoami_headers" ||
+    v === "/whoami/headers" ||
+    v === "whoami/headers"
+  ) {
+    return "whoami";
+  }
+  return null;
+}
+
+const activeHistogramKind = $derived.by(() => {
+  const endpointChips = filterChips.filter((c) => c.key === "endpoint");
+  return endpointChips.length === 1
+    ? endpointChipToHistogramKind(endpointChips[0].value)
+    : null;
+});
 
 const hasActiveFilter = $derived(
-  pill !== "all" || Boolean(committedQuery) || Boolean(slice),
+  filterChips.length > 0 ||
+    Boolean(committedText) ||
+    Boolean(customRange) ||
+    range !== "24h",
+);
+
+const topSections = $derived(
+  ACCESS_TOP_GROUPS.map((g) => ({
+    key: g.key,
+    title: g.title,
+    items: topData?.groups?.[g.key] ?? [],
+  })),
 );
 
 function handleRowKeydown(e, row) {
@@ -205,25 +348,6 @@ function handleRowKeydown(e, row) {
   description="Searchable HTTP request log across /whoami, /iam, and /whois endpoints."
 >
   {#snippet actions()}
-    <div
-      role="group"
-      aria-label="Time range"
-      class="flex items-center gap-0.5 rounded-lg border border-border bg-card p-0.5"
-    >
-      {#each RANGES as r (r.id)}
-        <button
-          type="button"
-          aria-pressed={!slice && range === r.id}
-          onclick={() => selectRange(r.id)}
-          class="h-7 rounded-md px-2 text-xs font-medium tabular-nums transition-colors {!slice && range === r.id
-            ? 'bg-sidebar text-foreground ring-1 ring-inset ring-border'
-            : 'text-muted-foreground hover:text-foreground'}"
-        >
-          {r.label}
-        </button>
-      {/each}
-    </div>
-
     <Button
       variant="ghost"
       size="sm"
@@ -233,79 +357,53 @@ function handleRowKeydown(e, row) {
       <Icon name="refresh" size={14} />
       <span class="hidden sm:inline">Refresh</span>
     </Button>
+    <TimeRangePicker
+      bind:range
+      bind:customRange
+      onchange={handleTimeRangeChange}
+    />
   {/snippet}
 
-  <search class="flex w-full flex-col gap-2.5">
-    <div class="flex w-full flex-wrap items-center justify-between gap-2.5">
-      <!-- Search by IAM or IP -->
-      <div class="relative min-w-[15rem] flex-1 sm:max-w-xs">
-        <label for="access-log-search" class="sr-only">
-          Search access log by IAM name, IP address, or path
-        </label>
-        <Icon
-          name="search"
-          size={14}
-          class="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-faint-foreground"
-        />
-        <input
-          id="access-log-search"
-          data-search-input
-          type="search"
-          autocomplete="off"
-          autocorrect="off"
-          autocapitalize="none"
-          spellcheck="false"
-          placeholder="Search IAM, client/result IP, or path…"
-          bind:value={searchDraft}
-          oninput={handleSearchInput}
-          onkeydown={(e) => {
-            if (e.key === "Enter" && !e.isComposing) {
-              clearTimeout(debounceTimer);
-              committedQuery = searchDraft.trim();
-            }
-          }}
-          class="h-8.5 w-full rounded-lg border border-input bg-card pr-8 pl-8.5 text-sm text-foreground shadow-2xs outline-none placeholder:text-faint-foreground focus:border-ring focus:ring-2 focus:ring-ring/40"
-        />
-        {#if searchDraft}
-          <button
-            type="button"
-            aria-label="Clear search"
-            onclick={clearSearch}
-            class="absolute top-1/2 right-2 -translate-y-1/2 rounded p-0.5 text-faint-foreground hover:text-foreground"
-          >
-            <Icon name="x" size={13} />
-          </button>
-        {:else}
-          <kbd
-            aria-hidden="true"
-            class="pointer-events-none absolute top-1/2 right-2.5 -translate-y-1/2 rounded border border-border bg-sidebar px-1.5 py-0.5 font-sans text-[10.5px] font-medium text-faint-foreground"
-          >
-            /
-          </kbd>
-        {/if}
-      </div>
+  <search class="flex w-full flex-wrap items-start gap-2.5">
+    <div class="min-w-[15rem] flex-1">
+      <FilterBar
+        schema={FILTER_SCHEMA}
+        bind:chips={filterChips}
+        bind:text={filterText}
+        {facets}
+        label="Filter access log"
+        placeholder="Filter access log (endpoint: iam: method: status: ip: changed: user-agent:) or search…"
+        onchange={handleFilterChange}
+      />
+    </div>
 
-      <!-- Filter Pills (role="group" + aria-pressed) -->
-      <div
-        role="group"
-        aria-label="Endpoint and status filters"
-        class="flex flex-wrap items-center gap-1 rounded-lg border border-border bg-sidebar p-0.5"
+    <div
+      role="group"
+      aria-label="View mode"
+      class="inline-flex h-9 shrink-0 items-center gap-0.5 rounded-lg border border-border bg-sidebar p-0.5"
+    >
+      <button
+        type="button"
+        aria-pressed={viewMode === "list"}
+        onclick={() => setViewMode("list")}
+        class="inline-flex h-7.5 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/60 motion-reduce:transition-none {viewMode === 'list'
+          ? 'bg-background text-foreground shadow-2xs ring-1 ring-inset ring-border'
+          : 'text-muted-foreground hover:text-foreground'}"
       >
-        {#each FILTER_PILLS as p (p.id)}
-          <button
-            type="button"
-            aria-pressed={pill === p.id}
-            onclick={() => (pill = p.id)}
-            class="inline-flex h-7 items-center rounded-md px-2.5 text-xs font-medium transition-colors {pill === p.id
-              ? 'bg-background text-foreground shadow-2xs ring-1 ring-inset ring-border'
-              : 'text-muted-foreground hover:text-foreground'}"
-          >
-            <span class={p.label.startsWith("/") ? "font-mono" : ""}>
-              {p.label}
-            </span>
-          </button>
-        {/each}
-      </div>
+        <Icon name="list" size={13.5} />
+        <span>List</span>
+      </button>
+      <button
+        type="button"
+        aria-pressed={viewMode === "top"}
+        onclick={() => setViewMode("top")}
+        class="inline-flex h-7.5 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/60 motion-reduce:transition-none {viewMode === 'top'
+          ? 'bg-background text-foreground shadow-2xs ring-1 ring-inset ring-border'
+          : 'text-muted-foreground hover:text-foreground'}"
+      >
+        <Icon name="bar-chart" size={13.5} />
+        <span>Top</span>
+      </button>
     </div>
   </search>
 </PageHeader>
@@ -315,14 +413,39 @@ function handleRowKeydown(e, row) {
   <Histogram
     buckets={histogram}
     {range}
-    {slice}
+    slice={customRange}
     activeKind={activeHistogramKind}
-    onpick={(fromMs, toMs) => (slice = { fromMs, toMs })}
-    onclear={() => (slice = null)}
+    onpick={(fromMs, toMs) => {
+      customRange = { fromMs, toMs };
+      page = 1;
+    }}
+    onclear={() => {
+      customRange = null;
+      page = 1;
+    }}
   />
 
-  <!-- Request Log Table -->
-  {#if loading && items.length === 0}
+  {#if viewMode === "top"}
+    {#if loadError && !topData}
+      <div class="rounded-xl border border-border bg-card shadow-panel">
+        <Empty icon="alert" title="Couldn't load access log">
+          {loadError}
+          {#snippet action()}
+            <Button onclick={() => load(true)}>Retry</Button>
+          {/snippet}
+        </Empty>
+      </div>
+    {:else}
+      <div class="transition-opacity motion-reduce:transition-none {loading && topData ? 'opacity-65' : ''}">
+        <TopBreakdown
+          sections={topSections}
+          total={topData?.total ?? total}
+          {loading}
+          onselect={handleTopSelect}
+        />
+      </div>
+    {/if}
+  {:else if loading && items.length === 0}
     <div class="rounded-xl border border-border bg-card p-6 shadow-panel" aria-busy="true">
       <div class="flex flex-col gap-3">
         {#each [1, 2, 3, 4, 5] as idx (idx)}
@@ -346,7 +469,7 @@ function handleRowKeydown(e, row) {
         title={hasActiveFilter ? "No matching requests" : "No HTTP requests recorded"}
       >
         {#if hasActiveFilter}
-          No requests matched your selected time window, filter pill, or search query.
+          No requests matched your selected time window or filters.
         {:else}
           Requests to <code class="font-mono text-xs">/whoami</code>, <code class="font-mono text-xs">/iam/&#123;name&#125;</code>, and <code class="font-mono text-xs">/whois/&#123;name&#125;</code> will stream into this log automatically.
         {/if}
@@ -363,7 +486,9 @@ function handleRowKeydown(e, row) {
       tabindex="0"
       role="region"
       aria-label="HTTP access log entries"
-      class="who-table-region overflow-x-auto rounded-xl border border-border bg-card shadow-panel outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
+      class="who-table-region overflow-x-auto rounded-xl border border-border bg-card shadow-panel outline-none transition-opacity focus-visible:ring-2 focus-visible:ring-ring/60 motion-reduce:transition-none {loading
+        ? 'opacity-65'
+        : ''}"
     >
       <table class="who-resp-table w-full text-left text-sm">
         <caption class="sr-only">HTTP access log entries</caption>
@@ -465,18 +590,16 @@ function handleRowKeydown(e, row) {
       </table>
     </div>
 
-    {#if nextCursor > 0}
-      <div class="pt-1 text-center">
-        <Button
-          variant="secondary"
-          size="sm"
-          loading={loadingMore}
-          onclick={loadMore}
-        >
-          Load more
-        </Button>
-      </div>
-    {/if}
+    <Pagination
+      {total}
+      {page}
+      {pageSize}
+      onpagechange={(nextPage) => (page = nextPage)}
+      onpagesizechange={(nextSize) => {
+        pageSize = nextSize;
+        page = 1;
+      }}
+    />
   {/if}
 </div>
 
@@ -493,6 +616,12 @@ function handleRowKeydown(e, row) {
   .who-resp-table {
     border-collapse: separate;
     border-spacing: 0;
+  }
+
+  .who-resp-table thead {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 1;
   }
 
   @container (width < 680px) {

@@ -120,7 +120,7 @@ func TestBasePathRoutingRedirectsAndPreservesRootPublicEndpoints(t *testing.T) {
 	handler := buildHTTPHandler(srv, "/who", spaFS)
 
 	assertRootPublicEndpoints(t, handler)
-	assertBasePathSPARedirectAndAssets(t, handler, string(indexBytes))
+	assertBasePathSPARedirectAndPreAuth(t, handler)
 	assertBasePathAuthAPIAnd404s(t, handler)
 	assertHealthzExcludedFromAccessLogs(t, db, logger)
 }
@@ -170,7 +170,7 @@ func assertRootPublicEndpoints(t *testing.T, handler http.Handler) {
 	}
 }
 
-func assertBasePathSPARedirectAndAssets(t *testing.T, handler http.Handler, wantIndex string) {
+func assertBasePathSPARedirectAndPreAuth(t *testing.T, handler http.Handler) {
 	t.Helper()
 
 	rBase := httptest.NewRequest(http.MethodGet, "/who", nil)
@@ -191,11 +191,11 @@ func assertBasePathSPARedirectAndAssets(t *testing.T, handler http.Handler, want
 		req := httptest.NewRequest(http.MethodGet, p, nil)
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK || rec.Body.String() != wantIndex {
-			t.Fatalf("GET %s = %d %q, want 200 %q", p, rec.Code, rec.Body.String(), wantIndex)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200", p, rec.Code)
 		}
-		if got := rec.Header().Get("Cache-Control"); got != "no-cache" {
-			t.Fatalf("GET %s Cache-Control = %q, want no-cache", p, got)
+		if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("GET %s Cache-Control = %q, want no-store", p, got)
 		}
 		if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
 			t.Fatalf("GET %s X-Content-Type-Options = %q, want nosniff", p, got)
@@ -203,19 +203,22 @@ func assertBasePathSPARedirectAndAssets(t *testing.T, handler http.Handler, want
 		if got := rec.Header().Get("X-Frame-Options"); got != "DENY" {
 			t.Fatalf("GET %s X-Frame-Options = %q, want DENY", p, got)
 		}
+		body := rec.Body.String()
+		if strings.Contains(body, "/api/v1/") || strings.Contains(body, "/assets/") {
+			t.Fatalf("GET %s leaked SPA/API path in pre-auth HTML", p)
+		}
 	}
 
-	rAsset := httptest.NewRequest(http.MethodGet, "/who/assets/app-abc123.js", nil)
-	wAsset := httptest.NewRecorder()
-	handler.ServeHTTP(wAsset, rAsset)
-	if wAsset.Code != http.StatusOK {
-		t.Fatalf("GET /who/assets/app-abc123.js = %d, want 200", wAsset.Code)
-	}
-	if got := wAsset.Header().Get("Cache-Control"); got != "public, max-age=31536000, immutable" {
-		t.Fatalf("asset Cache-Control = %q, want immutable", got)
-	}
-	if got := wAsset.Header().Get("X-Content-Type-Options"); got != "nosniff" {
-		t.Fatalf("asset X-Content-Type-Options = %q, want nosniff", got)
+	for _, gated := range []string{"/who/assets/app-abc123.js", "/who/assets/missing.js", "/who/assets/", "/who/nonexistent"} {
+		req := httptest.NewRequest(http.MethodGet, gated, nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("GET %s = %d, want 401", gated, rec.Code)
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("GET %s Cache-Control = %q, want no-store", gated, got)
+		}
 	}
 }
 
@@ -243,7 +246,7 @@ func assertBasePathAuthAPIAnd404s(t *testing.T, handler http.Handler) {
 		t.Fatalf("GET /who/api/v1/overview without OIDC = %d, want 503", wAPI.Code)
 	}
 
-	for _, unknown := range []string{"/", "/other", "/who/nonexistent", "/who/assets/missing.js", "/who/assets/"} {
+	for _, unknown := range []string{"/", "/other"} {
 		req := httptest.NewRequest(http.MethodGet, unknown, nil)
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
@@ -282,10 +285,29 @@ func TestRootBasePathSPARoutingAndUnknownPath404(t *testing.T) {
 		_ = logger.Close(ctx)
 	})
 
-	authMgr, err := auth.NewManager(auth.Config{}, db, getClientIP)
+	authMgr, err := auth.NewManager(auth.Config{
+		Issuer:        "https://idp.example.org",
+		ClientID:      "who-admin",
+		AllowedEmails: []string{"owner@example.org"},
+	}, db, getClientIP)
 	if err != nil {
 		t.Fatalf("auth.NewManager: %v", err)
 	}
+
+	rawToken := "root-spa-session-token"
+	now := time.Now().Unix()
+	if sessErr := db.CreateSession(ctx, storage.Session{
+		TokenHash:     sha256Hex(rawToken),
+		Sub:           "sub-root",
+		Email:         "owner@example.org",
+		EmailVerified: true,
+		CreatedAt:     now - 30,
+		LastSeenAt:    now - 10,
+		ExpiresAt:     now + 3600,
+	}); sessErr != nil {
+		t.Fatalf("CreateSession: %v", sessErr)
+	}
+	sessCookie := &http.Cookie{Name: "who_session", Value: rawToken}
 
 	srv := &Server{
 		db:        db,
@@ -305,32 +327,275 @@ func TestRootBasePathSPARoutingAndUnknownPath404(t *testing.T) {
 
 	handler := buildHTTPHandler(srv, "", spaFS)
 
+	// Unauthenticated root returns sign-in HTML; static files return 401; POST / returns 405.
+	rUnauth := httptest.NewRequest(http.MethodGet, "/", nil)
+	wUnauth := httptest.NewRecorder()
+	handler.ServeHTTP(wUnauth, rUnauth)
+	if wUnauth.Code != http.StatusOK || strings.Contains(wUnauth.Body.String(), "<title>root</title>") || !strings.Contains(wUnauth.Body.String(), "./auth/oidc/login") {
+		t.Fatalf("unauthenticated GET / = %d %q", wUnauth.Code, wUnauth.Body.String())
+	}
+
+	rUnauthManifest := httptest.NewRequest(http.MethodGet, "/manifest.json", nil)
+	wUnauthManifest := httptest.NewRecorder()
+	handler.ServeHTTP(wUnauthManifest, rUnauthManifest)
+	if wUnauthManifest.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated GET /manifest.json = %d, want 401", wUnauthManifest.Code)
+	}
+
+	rPostUnauth := httptest.NewRequest(http.MethodPost, "/", nil)
+	wPostUnauth := httptest.NewRecorder()
+	handler.ServeHTTP(wPostUnauth, rPostUnauth)
+	if wPostUnauth.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("unauthenticated POST / = %d, want 405", wPostUnauth.Code)
+	}
+
+	// Authenticated requests serve embedded SPA, manifest.json, 405 on POST /, and 404 on missing paths.
+	assertAuthenticatedRootSPA(t, handler, sessCookie)
+}
+
+func assertAuthenticatedRootSPA(t *testing.T, handler http.Handler, sessCookie *http.Cookie) {
+	t.Helper()
+
 	rRoot := httptest.NewRequest(http.MethodGet, "/", nil)
+	rRoot.AddCookie(sessCookie)
 	wRoot := httptest.NewRecorder()
 	handler.ServeHTTP(wRoot, rRoot)
 	if wRoot.Code != http.StatusOK || !strings.Contains(wRoot.Body.String(), "<title>root</title>") {
-		t.Fatalf("GET / = %d %q", wRoot.Code, wRoot.Body.String())
+		t.Fatalf("authenticated GET / = %d %q", wRoot.Code, wRoot.Body.String())
+	}
+	if got := wRoot.Header().Get("Cache-Control"); got != "private, no-cache" {
+		t.Fatalf("authenticated GET / Cache-Control = %q, want private, no-cache", got)
+	}
+	if got := wRoot.Header().Get("Vary"); got != "Cookie" {
+		t.Fatalf("authenticated GET / Vary = %q, want Cookie", got)
 	}
 
 	rManifest := httptest.NewRequest(http.MethodGet, "/manifest.json", nil)
+	rManifest.AddCookie(sessCookie)
 	wManifest := httptest.NewRecorder()
 	handler.ServeHTTP(wManifest, rManifest)
 	if wManifest.Code != http.StatusOK || wManifest.Header().Get("X-Content-Type-Options") != "nosniff" {
-		t.Fatalf("GET /manifest.json = %d headers=%v", wManifest.Code, wManifest.Header())
+		t.Fatalf("authenticated GET /manifest.json = %d headers=%v", wManifest.Code, wManifest.Header())
 	}
 
 	rPost := httptest.NewRequest(http.MethodPost, "/", nil)
+	rPost.AddCookie(sessCookie)
 	wPost := httptest.NewRecorder()
 	handler.ServeHTTP(wPost, rPost)
 	if wPost.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("POST / = %d, want 405", wPost.Code)
+		t.Fatalf("authenticated POST / = %d, want 405", wPost.Code)
 	}
 
 	rMissing := httptest.NewRequest(http.MethodGet, "/nonexistent", nil)
+	rMissing.AddCookie(sessCookie)
 	wMissing := httptest.NewRecorder()
 	handler.ServeHTTP(wMissing, rMissing)
 	if wMissing.Code != http.StatusNotFound {
-		t.Fatalf("GET /nonexistent = %d, want 404", wMissing.Code)
+		t.Fatalf("authenticated GET /nonexistent = %d, want 404", wMissing.Code)
+	}
+}
+
+func TestSPAGatedBehindOIDC(t *testing.T) {
+	spaFS := fstest.MapFS{
+		"index.html":     {Data: []byte(`<!doctype html><script type="module" src="./assets/app.js"></script>`)},
+		"assets/app.js":  {Data: []byte(`console.log("/api/v1/records");`)},
+		"assets/app.css": {Data: []byte(`body{color:#000}`)},
+	}
+
+	t.Run("unconfigured OIDC serves setup HTML and 401s assets", func(t *testing.T) {
+		assertUnconfiguredOIDCSPAGating(t, spaFS)
+	})
+	t.Run("configured OIDC gates unauthenticated callers and serves authenticated SPA", func(t *testing.T) {
+		assertConfiguredOIDCSPAGating(t, spaFS)
+	})
+}
+
+func assertUnconfiguredOIDCSPAGating(t *testing.T, spaFS fstest.MapFS) {
+	t.Helper()
+
+	db, _ := openAccessLogTestDB(t)
+	authMgr, err := auth.NewManager(auth.Config{BasePath: "/who"}, db, getClientIP)
+	if err != nil {
+		t.Fatalf("auth.NewManager: %v", err)
+	}
+	srv := &Server{db: db, store: NewStore(), auth: authMgr}
+	handler := buildHTTPHandler(srv, "/who", spaFS)
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/who/", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /who/ = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "WHO_OIDC_ISSUER") || !strings.Contains(body, "WHO_OIDC_CLIENT_ID") {
+		t.Fatalf("expected OIDC setup guidance in body, got %q", body)
+	}
+	if strings.Contains(body, "/api/v1/") || strings.Contains(body, "/assets/") {
+		t.Fatalf("pre-auth setup HTML leaked /api/v1/ or /assets/: %s", body)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", got)
+	}
+
+	for _, assetPath := range []string{"/who/assets/app.js", "/who/assets/nonexistent.js"} {
+		assetRec := httptest.NewRecorder()
+		handler.ServeHTTP(assetRec, httptest.NewRequest(http.MethodGet, assetPath, nil))
+		if assetRec.Code != http.StatusUnauthorized {
+			t.Fatalf("GET %s = %d, want 401", assetPath, assetRec.Code)
+		}
+		if got := assetRec.Header().Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("GET %s Cache-Control = %q, want no-store", assetPath, got)
+		}
+	}
+}
+
+func assertConfiguredOIDCSPAGating(t *testing.T, spaFS fstest.MapFS) {
+	t.Helper()
+
+	db, _ := openAccessLogTestDB(t)
+	authMgr, err := auth.NewManager(auth.Config{
+		Issuer:        "https://idp.example.org",
+		ClientID:      "who-admin",
+		BasePath:      "/who",
+		AllowedEmails: []string{"owner@example.org"},
+	}, db, getClientIP)
+	if err != nil {
+		t.Fatalf("auth.NewManager: %v", err)
+	}
+	srv := &Server{db: db, store: NewStore(), auth: authMgr}
+	handler := buildHTTPHandler(srv, "/who", spaFS)
+
+	assertPreAuthSignInResponse(t, handler)
+	assertUnverifiedSessionRejectedAtSPAGate(t, db, handler)
+	assertAuthenticatedSPAServing(t, db, handler)
+}
+
+func assertPreAuthSignInResponse(t *testing.T, handler http.Handler) {
+	t.Helper()
+
+	loginRec := httptest.NewRecorder()
+	handler.ServeHTTP(loginRec, httptest.NewRequest(http.MethodGet, "/who/?auth_error=access_denied", nil))
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("GET /who/?auth_error=access_denied = %d, want 200", loginRec.Code)
+	}
+	loginBody := loginRec.Body.String()
+	if !strings.Contains(loginBody, "./auth/oidc/login") {
+		t.Fatalf("expected ./auth/oidc/login link in sign-in HTML, got %q", loginBody)
+	}
+	if !strings.Contains(loginBody, "allowlist") {
+		t.Fatalf("expected access_denied error banner in sign-in HTML, got %q", loginBody)
+	}
+	if strings.Contains(loginBody, "/api/v1/") || strings.Contains(loginBody, "/assets/") {
+		t.Fatalf("pre-auth sign-in HTML leaked /api/v1/ or /assets/: %s", loginBody)
+	}
+	if got := loginRec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", got)
+	}
+
+	unauthAssetRec := httptest.NewRecorder()
+	handler.ServeHTTP(unauthAssetRec, httptest.NewRequest(http.MethodGet, "/who/assets/app.js", nil))
+	if unauthAssetRec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated GET /who/assets/app.js = %d, want 401", unauthAssetRec.Code)
+	}
+
+	// Unknown/XSS auth_error values must never be reflected unescaped or raw.
+	xssRec := httptest.NewRecorder()
+	handler.ServeHTTP(xssRec, httptest.NewRequest(http.MethodGet, "/who/?auth_error=%3Cscript%3Ealert(1)%3C%2Fscript%3E", nil))
+	if xssRec.Code != http.StatusOK || strings.Contains(xssRec.Body.String(), "<script>alert(1)</script>") {
+		t.Fatalf("expected sanitized auth_error fallback without raw reflection, got %d %q", xssRec.Code, xssRec.Body.String())
+	}
+
+	// Known session_revoked error renders friendly banner and HEAD returns empty body with no-store.
+	revokedBannerRec := httptest.NewRecorder()
+	handler.ServeHTTP(revokedBannerRec, httptest.NewRequest(http.MethodGet, "/who/?auth_error=session_revoked", nil))
+	if revokedBannerRec.Code != http.StatusOK || !strings.Contains(revokedBannerRec.Body.String(), "no longer valid") {
+		t.Fatalf("expected session_revoked message, got %d %q", revokedBannerRec.Code, revokedBannerRec.Body.String())
+	}
+
+	headRec := httptest.NewRecorder()
+	handler.ServeHTTP(headRec, httptest.NewRequest(http.MethodHead, "/who/", nil))
+	if headRec.Code != http.StatusOK || headRec.Body.Len() != 0 || headRec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("HEAD /who/ = %d len=%d cc=%q", headRec.Code, headRec.Body.Len(), headRec.Header().Get("Cache-Control"))
+	}
+}
+
+func assertUnverifiedSessionRejectedAtSPAGate(t *testing.T, db *storage.DB, handler http.Handler) {
+	t.Helper()
+
+	now := time.Now().Unix()
+	unverifiedToken := "unverified-spa-token"
+	if sessErr := db.CreateSession(context.Background(), storage.Session{
+		TokenHash:     sha256Hex(unverifiedToken),
+		Sub:           "sub-unverified",
+		Email:         "owner@example.org",
+		EmailVerified: false,
+		CreatedAt:     now - 10,
+		LastSeenAt:    now - 10,
+		ExpiresAt:     now + 3600,
+	}); sessErr != nil {
+		t.Fatalf("CreateSession unverified: %v", sessErr)
+	}
+	revokedReq := httptest.NewRequest(http.MethodGet, "/who/assets/app.js", nil)
+	revokedReq.AddCookie(&http.Cookie{Name: "who_session", Value: unverifiedToken})
+	revokedRec := httptest.NewRecorder()
+	handler.ServeHTTP(revokedRec, revokedReq)
+	if revokedRec.Code != http.StatusUnauthorized {
+		t.Fatalf("unverified session GET /who/assets/app.js = %d, want 401", revokedRec.Code)
+	}
+}
+
+func assertAuthenticatedSPAServing(t *testing.T, db *storage.DB, handler http.Handler) {
+	t.Helper()
+
+	now := time.Now().Unix()
+	validToken := "verified-spa-token"
+	if sessErr := db.CreateSession(context.Background(), storage.Session{
+		TokenHash:     sha256Hex(validToken),
+		Sub:           "sub-owner",
+		Email:         "owner@example.org",
+		EmailVerified: true,
+		CreatedAt:     now - 10,
+		LastSeenAt:    now - 10,
+		ExpiresAt:     now + 3600,
+	}); sessErr != nil {
+		t.Fatalf("CreateSession verified: %v", sessErr)
+	}
+	validCookie := &http.Cookie{Name: "who_session", Value: validToken}
+
+	idxReq := httptest.NewRequest(http.MethodGet, "/who/", nil)
+	idxReq.AddCookie(validCookie)
+	idxRec := httptest.NewRecorder()
+	handler.ServeHTTP(idxRec, idxReq)
+	if idxRec.Code != http.StatusOK || !strings.Contains(idxRec.Body.String(), "./assets/app.js") {
+		t.Fatalf("authenticated GET /who/ = %d %q", idxRec.Code, idxRec.Body.String())
+	}
+	if got := idxRec.Header().Get("Cache-Control"); got != "private, no-cache" {
+		t.Fatalf("authenticated index Cache-Control = %q, want private, no-cache", got)
+	}
+	if got := idxRec.Header().Get("Vary"); got != "Cookie" {
+		t.Fatalf("authenticated index Vary = %q, want Cookie", got)
+	}
+
+	jsReq := httptest.NewRequest(http.MethodGet, "/who/assets/app.js", nil)
+	jsReq.AddCookie(validCookie)
+	jsRec := httptest.NewRecorder()
+	handler.ServeHTTP(jsRec, jsReq)
+	if jsRec.Code != http.StatusOK || !strings.Contains(jsRec.Body.String(), "/api/v1/records") {
+		t.Fatalf("authenticated GET /who/assets/app.js = %d %q", jsRec.Code, jsRec.Body.String())
+	}
+	if got := jsRec.Header().Get("Cache-Control"); got != "private, max-age=31536000, immutable" {
+		t.Fatalf("authenticated asset Cache-Control = %q, want private, max-age=31536000, immutable", got)
+	}
+	if got := jsRec.Header().Get("Vary"); got != "Cookie" {
+		t.Fatalf("authenticated asset Vary = %q, want Cookie", got)
+	}
+
+	missingReq := httptest.NewRequest(http.MethodGet, "/who/assets/nonexistent.js", nil)
+	missingReq.AddCookie(validCookie)
+	missingRec := httptest.NewRecorder()
+	handler.ServeHTTP(missingRec, missingReq)
+	if missingRec.Code != http.StatusNotFound {
+		t.Fatalf("authenticated GET /who/assets/nonexistent.js = %d, want 404", missingRec.Code)
 	}
 }
 

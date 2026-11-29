@@ -47,6 +47,54 @@ export function setUnauthorizedHandler(fn) {
 
 const MUTATING_METHODS = new Set(["POST", "PUT", "DELETE", "PATCH"]);
 
+function isUnauthorizedResponse(status, data) {
+  if (status === 401) return true;
+  if (status !== 403) return false;
+  const msg = typeof data?.error === "string" ? data.error.toLowerCase() : "";
+  return (
+    msg.includes("not permitted by allowlist") ||
+    msg.includes("no longer authorized")
+  );
+}
+
+function throwUnauthorizedError(status, data) {
+  unauthorizedHandler?.(status, data);
+  throw new ApiError(
+    data?.error ||
+      (status === 403
+        ? "Your account is not permitted by the administrator allowlist."
+        : "Your session has expired. Sign in again."),
+    status,
+    data,
+  );
+}
+
+export function parseContentDispositionFilename(
+  header,
+  fallback = "who-backup.json",
+) {
+  const raw = String(header ?? "");
+  if (!raw) return fallback;
+
+  const utfMatch = /filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;\r\n]+)/i.exec(raw);
+  if (utfMatch?.[1]) {
+    try {
+      const decoded = decodeURIComponent(
+        utfMatch[1].trim().replace(/^["']|["']$/g, ""),
+      );
+      const base = decoded.split(/[\\/]/).pop()?.trim();
+      if (base) return base;
+    } catch {}
+  }
+
+  const plainMatch = /filename\s*=\s*(?:"([^"\r\n]+)"|([^;\r\n]+))/i.exec(raw);
+  const candidate = (plainMatch?.[1] ?? plainMatch?.[2] ?? "")
+    .trim()
+    .replace(/^["']|["']$/g, "");
+  const base = candidate.split(/[\\/]/).pop()?.trim();
+  return base || fallback;
+}
+
 export async function fetchAuthStatus() {
   const res = await fetch(url("auth/status"), {
     method: "GET",
@@ -97,13 +145,8 @@ export async function api(method, path, body) {
   const res = await fetch(url(`api/v1/${clean}`), opts);
   const data = await res.json().catch(() => null);
 
-  if (res.status === 401) {
-    unauthorizedHandler?.();
-    throw new ApiError(
-      data?.error || "Your session has expired. Sign in again.",
-      401,
-      data,
-    );
+  if (isUnauthorizedResponse(res.status, data)) {
+    throwUnauthorizedError(res.status, data);
   }
   if (!res.ok) {
     throw new ApiError(
@@ -145,6 +188,12 @@ export const getRecordHistory = (iam, params = {}) =>
   api("GET", `/records/${encodeURIComponent(iam)}/history${qs(params)}`);
 
 // Shared helpers for Task 10 views
+export const listSecrets = () => api("GET", "/secrets");
+export const createSecret = (payload) => api("POST", "/secrets", payload);
+export const updateSecret = (id, payload) =>
+  api("PUT", `/secrets/${id}`, payload);
+export const deleteSecret = (id) => api("DELETE", `/secrets/${id}`);
+
 export const listDDNS = () => api("GET", "/ddns");
 export const createDDNS = (payload) => api("POST", "/ddns", payload);
 export const updateDDNS = (id, payload) => api("PUT", `/ddns/${id}`, payload);
@@ -183,8 +232,34 @@ export const listSessions = () => api("GET", "/sessions");
 export const revokeSession = (prefix) =>
   api("DELETE", `/sessions/${encodeURIComponent(prefix)}`);
 
-export const backupExportHref = (includeSecrets = false) =>
-  url(`api/v1/backup/export${qs({ include_secrets: includeSecrets ? "true" : "false" })}`);
+export async function exportBackup(includeSecrets = false) {
+  const query = qs({ include_secrets: includeSecrets ? "true" : "false" });
+  const res = await fetch(url(`api/v1/backup/export${query}`), {
+    method: "GET",
+    credentials: "same-origin",
+    cache: "no-store",
+    headers: { "X-Who-CSRF": "1" },
+  });
+
+  if (!res.ok) {
+    const data = await res.json().catch(() => null);
+    if (isUnauthorizedResponse(res.status, data)) {
+      throwUnauthorizedError(res.status, data);
+    }
+    throw new ApiError(
+      data?.error || `Failed to export backup (${res.status})`,
+      res.status,
+      data,
+    );
+  }
+
+  const blob = await res.blob();
+  const filename = parseContentDispositionFilename(
+    res.headers.get("Content-Disposition"),
+    "who-backup.json",
+  );
+  return { blob, filename };
+}
 
 export const importBackup = (mode, payload) =>
   api("POST", `/backup/import${qs({ mode })}`, payload);

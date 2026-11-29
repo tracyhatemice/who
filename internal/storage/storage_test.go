@@ -2,9 +2,11 @@ package storage_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"path/filepath"
 	"reflect"
@@ -90,13 +92,20 @@ func TestSeedIfEmptyRunsOnce(t *testing.T) {
 			{"iam": "juliav6"},
 			{"iam": "julia", "alias": ["juliav4", "juliav6"]}
 		],
+		"secrets": [{
+			"name": "aws-main",
+			"provider": "route53",
+			"credentials": {
+				"access_key": "AKIAEXAMPLE",
+				"secret_key": "secret-123"
+			}
+		}],
 		"ddns": [{
 			"provider": "route53",
+			"secret": "aws-main",
 			"domain": "julia.example.com",
 			"ip_version": "ipv4",
 			"iam": "juliav4",
-			"access_key": "AKIAEXAMPLE",
-			"secret_key": "secret-123",
 			"zone_id": "Z123",
 			"ttl": 300
 		}],
@@ -156,9 +165,20 @@ func verifySeededState(ctx context.Context, t *testing.T, db *storage.DB) {
 		t.Fatalf("unexpected juliav4 record: %+v", juliav4)
 	}
 
+	secList, err := db.ListDDNSSecrets(ctx)
+	mustNoErr(t, err, "ListDDNSSecrets")
+	if len(secList) != 1 || secList[0].Name != "aws-main" || secList[0].UsageCount != 1 {
+		t.Fatalf("unexpected ddns secrets: %+v", secList)
+	}
+	verifySeededIntegrations(ctx, t, db)
+}
+
+func verifySeededIntegrations(ctx context.Context, t *testing.T, db *storage.DB) {
+	t.Helper()
+
 	ddnsList, err := db.ListDDNSRecords(ctx)
 	mustNoErr(t, err, "ListDDNSRecords")
-	if len(ddnsList) != 1 || !ddnsList[0].Enabled || ddnsList[0].SecretKey != "secret-123" {
+	if len(ddnsList) != 1 || !ddnsList[0].Enabled || ddnsList[0].SecretName != "aws-main" || ddnsList[0].Credentials["secret_key"] != "secret-123" {
 		t.Fatalf("unexpected ddns records: %+v", ddnsList)
 	}
 
@@ -261,16 +281,72 @@ func TestMaskedSecretPreservedOnUpdate(t *testing.T) {
 	ctx := context.Background()
 	db := openTestDB(t)
 
+	sec, err := db.CreateDDNSSecret(ctx, storage.DDNSSecret{
+		Name:     "aws-primary",
+		Provider: "route53",
+		Credentials: map[string]string{
+			"access_key": "AKIA111",
+			"secret_key": "real-aws-secret",
+		},
+	})
+	mustNoErr(t, err, "CreateDDNSSecret")
+
+	// Duplicate secret name returns ErrConflict.
+	_, dupErr := db.CreateDDNSSecret(ctx, storage.DDNSSecret{
+		Name:        "aws-primary",
+		Provider:    "route53",
+		Credentials: map[string]string{"access_key": "AKIA222", "secret_key": "other"},
+	})
+	if !errors.Is(dupErr, storage.ErrConflict) {
+		t.Fatalf("expected ErrConflict on duplicate secret name, got %v", dupErr)
+	}
+
+	// Missing secret_id or mismatched provider on CreateDDNSRecord must fail cleanly.
+	if _, missingSecErr := db.CreateDDNSRecord(ctx, storage.DDNSRecord{
+		IAM:      "alice",
+		Provider: "route53",
+		SecretID: 9999,
+		Domain:   "alice.example.com",
+		ZoneID:   "Z111",
+		Enabled:  true,
+	}); !errors.Is(missingSecErr, storage.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing SecretID, got %v", missingSecErr)
+	}
+
+	cfSec, err := db.CreateDDNSSecret(ctx, storage.DDNSSecret{
+		Name:        "cf-token",
+		Provider:    "cloudflare",
+		Credentials: map[string]string{"api_token": storage.SecretMask},
+	})
+	mustNoErr(t, err, "CreateDDNSSecret(cf-token)")
+	if cfSec.Credentials["api_token"] != "" {
+		t.Fatalf("expected SecretMask stripped on create, got %q", cfSec.Credentials["api_token"])
+	}
+
+	if _, mismatchErr := db.CreateDDNSRecord(ctx, storage.DDNSRecord{
+		IAM:      "alice",
+		Provider: "route53",
+		SecretID: cfSec.ID,
+		Domain:   "alice.example.com",
+		ZoneID:   "Z111",
+		Enabled:  true,
+	}); !errors.Is(mismatchErr, storage.ErrProviderMismatch) {
+		t.Fatalf("expected ErrProviderMismatch on CreateDDNSRecord, got %v", mismatchErr)
+	}
+
 	ddnsRec, err := db.CreateDDNSRecord(ctx, storage.DDNSRecord{
 		IAM:       "alice",
+		Provider:  "route53",
+		SecretID:  sec.ID,
 		Domain:    "alice.example.com",
 		IPVersion: "ipv4",
 		ZoneID:    "Z111",
-		AccessKey: "AKIA111",
-		SecretKey: "real-aws-secret",
 		Enabled:   true,
 	})
 	mustNoErr(t, err, "CreateDDNSRecord")
+	if ddnsRec.SecretName != "aws-primary" || ddnsRec.Credentials["secret_key"] != "real-aws-secret" {
+		t.Fatalf("expected joined SecretName and Credentials on CreateDDNSRecord, got %+v", ddnsRec)
+	}
 
 	whRec, err := db.CreateWebhookRecord(ctx, storage.WebhookRecord{
 		IAM:     "alice",
@@ -280,29 +356,65 @@ func TestMaskedSecretPreservedOnUpdate(t *testing.T) {
 	})
 	mustNoErr(t, err, "CreateWebhookRecord")
 
-	// Update DDNS with SecretMask -> preserves "real-aws-secret".
-	ddnsRec.TTL = 60
-	ddnsRec.SecretKey = storage.SecretMask
-	mustNoErr(t, db.UpdateDDNSRecord(ctx, ddnsRec), "UpdateDDNSRecord(mask)")
+	// Update secret with SecretMask and empty string -> preserves "real-aws-secret".
+	sec.Credentials = map[string]string{
+		"access_key": "AKIA111-UPDATED",
+		"secret_key": storage.SecretMask,
+	}
+	mustNoErr(t, db.UpdateDDNSSecret(ctx, sec), "UpdateDDNSSecret(mask)")
 
-	gotDDNS, err := db.GetDDNSRecord(ctx, ddnsRec.ID)
-	mustNoErr(t, err, "GetDDNSRecord(mask)")
-	if gotDDNS.SecretKey != "real-aws-secret" || gotDDNS.TTL != 60 {
-		t.Fatalf("expected preserved secret & updated TTL, got %+v", gotDDNS)
+	gotSec, err := db.GetDDNSSecret(ctx, sec.ID)
+	mustNoErr(t, err, "GetDDNSSecret(mask)")
+	if gotSec.Credentials["secret_key"] != "real-aws-secret" || gotSec.Credentials["access_key"] != "AKIA111-UPDATED" || gotSec.UsageCount != 1 {
+		t.Fatalf("expected preserved secret & UsageCount=1, got %+v", gotSec)
 	}
 
-	// Update DDNS with empty SecretKey -> also preserves "real-aws-secret".
-	ddnsRec.TTL = 120
-	ddnsRec.SecretKey = ""
-	mustNoErr(t, db.UpdateDDNSRecord(ctx, ddnsRec), "UpdateDDNSRecord(empty)")
+	sec.Credentials = map[string]string{
+		"access_key": "AKIA111-UPDATED",
+		"secret_key": "",
+	}
+	mustNoErr(t, db.UpdateDDNSSecret(ctx, sec), "UpdateDDNSSecret(empty)")
+	gotSecByName, err := db.GetDDNSSecretByName(ctx, "aws-primary")
+	mustNoErr(t, err, "GetDDNSSecretByName")
+	if gotSecByName.Credentials["secret_key"] != "real-aws-secret" {
+		t.Fatalf("expected preserved secret on empty string, got %+v", gotSecByName)
+	}
 
-	gotDDNS, err = db.GetDDNSRecord(ctx, ddnsRec.ID)
-	mustNoErr(t, err, "GetDDNSRecord(empty)")
-	if gotDDNS.SecretKey != "real-aws-secret" || gotDDNS.TTL != 120 {
-		t.Fatalf("expected preserved secret on empty string, got %+v", gotDDNS)
+	// Changing provider on existing secret returns ErrProviderMismatch; renaming onto existing name returns ErrConflict.
+	badProvSec := sec
+	badProvSec.Provider = "cloudflare"
+	if !errors.Is(db.UpdateDDNSSecret(ctx, badProvSec), storage.ErrProviderMismatch) {
+		t.Fatal("expected ErrProviderMismatch when changing secret provider")
+	}
+	conflictRename := sec
+	conflictRename.Name = "cf-token"
+	if !errors.Is(db.UpdateDDNSSecret(ctx, conflictRename), storage.ErrConflict) {
+		t.Fatal("expected ErrConflict when renaming secret onto existing name")
+	}
+
+	// Update DDNS rule TTL & verify provider mismatch / missing secret checks on UpdateDDNSRecord.
+	ddnsRec.TTL = 120
+	mustNoErr(t, db.UpdateDDNSRecord(ctx, ddnsRec), "UpdateDDNSRecord")
+	badDDNS := ddnsRec
+	badDDNS.SecretID = cfSec.ID
+	if !errors.Is(db.UpdateDDNSRecord(ctx, badDDNS), storage.ErrProviderMismatch) {
+		t.Fatal("expected ErrProviderMismatch on UpdateDDNSRecord")
 	}
 
 	// Update Webhook with masked Authorization + new header, omitting X-Old.
+	verifyWebhookAndSecretLifecycle(ctx, t, db, sec, cfSec, &ddnsRec, whRec)
+}
+
+func verifyWebhookAndSecretLifecycle(
+	ctx context.Context,
+	t *testing.T,
+	db *storage.DB,
+	sec, cfSec storage.DDNSSecret,
+	ddnsRec *storage.DDNSRecord,
+	whRec storage.WebhookRecord,
+) {
+	t.Helper()
+
 	whRec.Headers = map[string]string{
 		"Authorization": storage.SecretMask,
 		"X-New":         "1",
@@ -319,18 +431,30 @@ func TestMaskedSecretPreservedOnUpdate(t *testing.T) {
 		t.Fatalf("webhook headers mismatch: got %+v, want %+v", gotWH.Headers, wantHeaders)
 	}
 
-	// Explicit secret replacement and delete paths.
-	ddnsRec.SecretKey = "rotated-aws-secret"
-	mustNoErr(t, db.UpdateDDNSRecord(ctx, ddnsRec), "UpdateDDNSRecord(rotate)")
-	gotDDNS, err = db.GetDDNSRecord(ctx, ddnsRec.ID)
+	// Explicit secret rotation propagates through GetDDNSRecord JOIN, and in-use secret deletion is blocked.
+	sec.Credentials = map[string]string{
+		"access_key": "AKIA111-UPDATED",
+		"secret_key": "rotated-aws-secret",
+	}
+	mustNoErr(t, db.UpdateDDNSSecret(ctx, sec), "UpdateDDNSSecret(rotate)")
+	gotDDNS, err := db.GetDDNSRecord(ctx, ddnsRec.ID)
 	mustNoErr(t, err, "GetDDNSRecord(rotate)")
-	if gotDDNS.SecretKey != "rotated-aws-secret" {
-		t.Fatalf("expected rotated secret, got %q", gotDDNS.SecretKey)
+	if gotDDNS.Credentials["secret_key"] != "rotated-aws-secret" || gotDDNS.TTL != 120 {
+		t.Fatalf("expected rotated secret via JOIN, got %+v", gotDDNS)
+	}
+
+	if delInUseErr := db.DeleteDDNSSecret(ctx, sec.ID); !errors.Is(delInUseErr, storage.ErrSecretInUse) {
+		t.Fatalf("expected ErrSecretInUse when deleting referenced secret, got %v", delInUseErr)
 	}
 
 	mustNoErr(t, db.DeleteDDNSRecord(ctx, ddnsRec.ID), "DeleteDDNSRecord")
 	mustNotFound(t, db.DeleteDDNSRecord(ctx, ddnsRec.ID), "DeleteDDNSRecord missing")
-	mustNotFound(t, db.UpdateDDNSRecord(ctx, ddnsRec), "UpdateDDNSRecord missing")
+	mustNotFound(t, db.UpdateDDNSRecord(ctx, *ddnsRec), "UpdateDDNSRecord missing")
+
+	mustNoErr(t, db.DeleteDDNSSecret(ctx, sec.ID), "DeleteDDNSSecret after rule deleted")
+	mustNoErr(t, db.DeleteDDNSSecret(ctx, cfSec.ID), "DeleteDDNSSecret(cf-token)")
+	mustNotFound(t, db.DeleteDDNSSecret(ctx, sec.ID), "DeleteDDNSSecret missing")
+	mustNotFound(t, db.UpdateDDNSSecret(ctx, sec), "UpdateDDNSSecret missing")
 
 	mustNoErr(t, db.DeleteWebhookRecord(ctx, whRec.ID), "DeleteWebhookRecord")
 	mustNotFound(t, db.DeleteWebhookRecord(ctx, whRec.ID), "DeleteWebhookRecord missing")
@@ -351,8 +475,13 @@ func TestExportBackupMasksSecretsByDefault(t *testing.T) {
 
 	maskedBackup, err := db.ExportBackup(ctx, false)
 	mustNoErr(t, err, "ExportBackup(false)")
-	if len(maskedBackup.DDNS) != 1 || maskedBackup.DDNS[0].SecretKey != storage.SecretMask {
-		t.Fatalf("expected masked DDNS secret_key, got %+v", maskedBackup.DDNS)
+	if len(maskedBackup.Secrets) != 1 ||
+		maskedBackup.Secrets[0].Credentials["access_key"] != "AKIA999" ||
+		maskedBackup.Secrets[0].Credentials["secret_key"] != storage.SecretMask {
+		t.Fatalf("expected visible access_key and masked secret_key, got %+v", maskedBackup.Secrets)
+	}
+	if len(maskedBackup.DDNS) != 1 || maskedBackup.DDNS[0].Secret != "aws-999" {
+		t.Fatalf("expected DDNS referencing aws-999, got %+v", maskedBackup.DDNS)
 	}
 	if len(maskedBackup.Webhooks) != 1 || maskedBackup.Webhooks[0].Headers["Authorization"] != storage.SecretMask {
 		t.Fatalf("expected masked webhook header, got %+v", maskedBackup.Webhooks)
@@ -363,11 +492,11 @@ func TestExportBackupMasksSecretsByDefault(t *testing.T) {
 
 	rawBackup, err := db.ExportBackup(ctx, true)
 	mustNoErr(t, err, "ExportBackup(true)")
-	if rawBackup.DDNS[0].SecretKey != "top-secret-aws" || rawBackup.Webhooks[0].Headers["Authorization"] != "Bearer secret-tok" {
+	if rawBackup.Secrets[0].Credentials["secret_key"] != "top-secret-aws" || rawBackup.Webhooks[0].Headers["Authorization"] != "Bearer secret-tok" {
 		t.Fatalf("expected raw secrets in ExportBackup(true), got %+v", rawBackup)
 	}
 
-	verifyImportMergeAndReplace(ctx, t, db, maskedBackup)
+	verifyImportMergeAndReplace(ctx, t, db, &maskedBackup)
 }
 
 func populateSampleConfig(ctx context.Context, t *testing.T, db *storage.DB) {
@@ -383,15 +512,24 @@ func populateSampleConfig(ctx context.Context, t *testing.T, db *storage.DB) {
 		Alias:   []string{"alice"},
 	}), "UpsertWhoRecord(group)")
 
-	_, err := db.CreateDDNSRecord(ctx, storage.DDNSRecord{
-		IAM:       "alice",
-		Provider:  "route53",
-		Domain:    "alice.example.com",
-		ZoneID:    "Z999",
-		AccessKey: "AKIA999",
-		SecretKey: "top-secret-aws",
-		TTL:       300,
-		Enabled:   true,
+	sec, err := db.CreateDDNSSecret(ctx, storage.DDNSSecret{
+		Name:     "aws-999",
+		Provider: "route53",
+		Credentials: map[string]string{
+			"access_key": "AKIA999",
+			"secret_key": "top-secret-aws",
+		},
+	})
+	mustNoErr(t, err, "CreateDDNSSecret")
+
+	_, err = db.CreateDDNSRecord(ctx, storage.DDNSRecord{
+		IAM:      "alice",
+		Provider: "route53",
+		SecretID: sec.ID,
+		Domain:   "alice.example.com",
+		ZoneID:   "Z999",
+		TTL:      300,
+		Enabled:  true,
 	})
 	mustNoErr(t, err, "CreateDDNSRecord")
 
@@ -412,14 +550,14 @@ func populateSampleConfig(ctx context.Context, t *testing.T, db *storage.DB) {
 	mustNoErr(t, err, "CreateTouchRecord")
 }
 
-func verifyImportMergeAndReplace(ctx context.Context, t *testing.T, db *storage.DB, maskedBackup storage.BackupPayload) {
+func verifyImportMergeAndReplace(ctx context.Context, t *testing.T, db *storage.DB, maskedBackup *storage.BackupPayload) {
 	t.Helper()
 
-	if badErr := db.ImportBackup(ctx, maskedBackup, "invalid"); badErr == nil {
+	if badErr := db.ImportBackup(ctx, *maskedBackup, "invalid"); badErr == nil {
 		t.Fatal("expected error for invalid import mode")
 	}
 
-	mergePayload := maskedBackup
+	mergePayload := *maskedBackup
 	mergePayload.Who = append([]storage.BackupWhoEntry(nil), maskedBackup.Who...)
 	for i := range mergePayload.Who {
 		if mergePayload.Who[i].IAM == "alice" {
@@ -437,7 +575,7 @@ func verifyImportMergeAndReplace(ctx context.Context, t *testing.T, db *storage.
 
 	ddnsAfterMerge, err := db.ListDDNSRecords(ctx)
 	mustNoErr(t, err, "ListDDNSRecords after merge")
-	if len(ddnsAfterMerge) != 1 || ddnsAfterMerge[0].SecretKey != "top-secret-aws" {
+	if len(ddnsAfterMerge) != 1 || ddnsAfterMerge[0].Credentials["secret_key"] != "top-secret-aws" {
 		t.Fatalf("expected 1 DDNS record with preserved secret after merge, got %+v", ddnsAfterMerge)
 	}
 	whAfterMerge, err := db.ListWebhookRecords(ctx)
@@ -449,6 +587,23 @@ func verifyImportMergeAndReplace(ctx context.Context, t *testing.T, db *storage.
 	mustNoErr(t, bobErr, "GetWhoRecord(bob)")
 	if bobRec.LastUpdate <= 0 {
 		t.Fatalf("expected fresh merge insert with IP and LastUpdate=0 to set LastUpdate > 0, got %d", bobRec.LastUpdate)
+	}
+
+	// Replace with masked backup onto DB that currently has FK-linked ddns_entries -> ddns_secrets:
+	// must delete in FK-safe order, insert secrets before ddns, and strip SecretMask to "".
+	mustNoErr(t, db.ImportBackup(ctx, *maskedBackup, "replace"), "ImportBackup(replace masked)")
+	secsAfterMaskedReplace, err := db.ListDDNSSecrets(ctx)
+	mustNoErr(t, err, "ListDDNSSecrets after masked replace")
+	if len(secsAfterMaskedReplace) != 1 || secsAfterMaskedReplace[0].Credentials["secret_key"] != "" {
+		t.Fatalf("expected masked secret stripped to empty string on replace, got %+v", secsAfterMaskedReplace)
+	}
+
+	// Importing DDNS referencing unknown secret must fail cleanly.
+	badRefErr := db.ImportBackup(ctx, storage.BackupPayload{
+		DDNS: []storage.BackupDDNSEntry{{IAM: "alice", Provider: "route53", Secret: "missing-sec", Domain: "alice.example.com", ZoneID: "Z1"}},
+	}, "replace")
+	if !errors.Is(badRefErr, storage.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing backup secret reference, got %v", badRefErr)
 	}
 
 	replacePayload := storage.BackupPayload{
@@ -465,6 +620,162 @@ func verifyImportMergeAndReplace(ctx context.Context, t *testing.T, db *storage.
 	mustNoErr(t, err, "ListDDNSRecords after replace")
 	if len(ddnsAfterReplace) != 0 {
 		t.Fatalf("expected 0 DDNS records after replace, got %d", len(ddnsAfterReplace))
+	}
+}
+
+func TestSchemaV1ToV2Migration(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "v1-upgrade")
+	rawDBPath := filepath.Join(dir, "who.db")
+
+	dbInit, err := storage.Open(dir)
+	mustNoErr(t, err, "initial Open")
+	mustNoErr(t, dbInit.UpsertWhoRecord(ctx, storage.WhoRecord{IAM: "keepme", IP: "198.51.100.42", LastUpdate: 1700000123}), "UpsertWhoRecord")
+	mustNoErr(t, dbInit.Close(), "Close initial")
+
+	// Downgrade meta['schema_version'] to '1' and replace ddns tables with v1 layout to simulate an existing v1 database.
+	rawSQL, err := sql.Open("sqlite", "file:"+filepath.ToSlash(rawDBPath))
+	mustNoErr(t, err, "sql.Open raw v1")
+	_, err = rawSQL.ExecContext(ctx, `
+		DROP TABLE IF EXISTS ddns_entries;
+		DROP TABLE IF EXISTS ddns_secrets;
+		CREATE TABLE ddns_entries (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			iam TEXT NOT NULL,
+			provider TEXT NOT NULL,
+			domain TEXT NOT NULL,
+			ip_version TEXT NOT NULL DEFAULT '',
+			zone_id TEXT NOT NULL DEFAULT '',
+			access_key TEXT NOT NULL DEFAULT '',
+			secret_key TEXT NOT NULL DEFAULT '',
+			ttl INTEGER NOT NULL DEFAULT 300,
+			enabled INTEGER NOT NULL DEFAULT 1,
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL
+		);
+		INSERT INTO ddns_entries (iam, provider, domain, zone_id, access_key, secret_key, ttl, enabled, created_at, updated_at)
+		VALUES ('keepme', 'route53', 'old.example.com', 'ZOLD', 'AKIAOLD', 'SECOLD', 300, 1, 1, 1);
+		INSERT INTO delivery_logs (iam, kind, target_id, target, status, http_status, error, duration_ms, created_at)
+		VALUES
+			('keepme', 'ddns', 1, 'old.example.com', 'error', 403, 'stale v1 ddns error', 12, 100),
+			('keepme', 'webhook', 1, 'https://hooks.example.com/v1', 'ok', 200, '', 8, 100);
+		UPDATE meta SET value = '1' WHERE key = 'schema_version';
+	`)
+	mustNoErr(t, err, "simulate v1 schema")
+	mustNoErr(t, rawSQL.Close(), "rawSQL.Close")
+
+	upgraded, err := storage.Open(dir)
+	mustNoErr(t, err, "Open upgraded v1->v2")
+	defer func() { _ = upgraded.Close() }()
+
+	kept, err := upgraded.GetWhoRecord(ctx, "keepme")
+	mustNoErr(t, err, "GetWhoRecord after v1->v2")
+	if kept.IP != "198.51.100.42" {
+		t.Fatalf("expected who_entries preserved across v1->v2, got %+v", kept)
+	}
+
+	latestByTarget, err := upgraded.LatestDeliveriesByTarget(ctx)
+	mustNoErr(t, err, "LatestDeliveriesByTarget")
+	if _, hasStaleDDNS := latestByTarget["ddns:1"]; hasStaleDDNS {
+		t.Fatalf("expected stale v1 ddns delivery_logs purged on v1->v2, got %+v", latestByTarget["ddns:1"])
+	}
+	if _, hasWH := latestByTarget["webhook:1"]; !hasWH {
+		t.Fatalf("expected non-ddns delivery_logs preserved on v1->v2, got %+v", latestByTarget)
+	}
+
+	sec, err := upgraded.CreateDDNSSecret(ctx, storage.DDNSSecret{
+		Name:        "v2-sec",
+		Provider:    "route53",
+		Credentials: map[string]string{"access_key": "AKIAV2", "secret_key": "SECV2"},
+	})
+	mustNoErr(t, err, "CreateDDNSSecret on migrated DB")
+	if sec.ID <= 0 {
+		t.Fatalf("expected positive secret ID, got %d", sec.ID)
+	}
+}
+
+func TestSchemaV2ToV3SessionsEmailVerified(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "v2-upgrade")
+	rawDBPath := filepath.Join(dir, "who.db")
+
+	dbInit, err := storage.Open(dir)
+	mustNoErr(t, err, "initial Open")
+	mustNoErr(t, dbInit.Close(), "Close initial")
+
+	// Downgrade sessions table and schema_version to v2 layout without email_verified.
+	futureExp := time.Now().Add(24 * time.Hour).Unix()
+	rawSQL, err := sql.Open("sqlite", "file:"+filepath.ToSlash(rawDBPath))
+	mustNoErr(t, err, "sql.Open raw v2")
+	_, err = rawSQL.ExecContext(ctx, `
+		DROP TABLE sessions;
+		CREATE TABLE sessions (
+			token_hash TEXT PRIMARY KEY,
+			sub TEXT NOT NULL,
+			email TEXT NOT NULL DEFAULT '',
+			name TEXT NOT NULL DEFAULT '',
+			ip TEXT NOT NULL DEFAULT '',
+			user_agent TEXT NOT NULL DEFAULT '',
+			created_at INTEGER NOT NULL,
+			last_seen_at INTEGER NOT NULL,
+			expires_at INTEGER NOT NULL
+		);
+		CREATE INDEX idx_sessions_expires_at ON sessions (expires_at);
+		INSERT INTO sessions (token_hash, sub, email, name, ip, user_agent, created_at, last_seen_at, expires_at)
+		VALUES ('v2-legacy-hash', 'sub-v2', 'legacy@example.org', 'Legacy User', '198.51.100.2', 'OldUA/1.0', 1700000000, 1700000100, ?);
+		UPDATE meta SET value = '2' WHERE key = 'schema_version';
+	`, futureExp)
+	mustNoErr(t, err, "simulate v2 sessions table")
+	mustNoErr(t, rawSQL.Close(), "rawSQL.Close")
+
+	upgraded, err := storage.Open(dir)
+	mustNoErr(t, err, "Open upgraded v2->v3")
+	defer func() { _ = upgraded.Close() }()
+
+	legacySess, err := upgraded.GetValidSession(ctx, "v2-legacy-hash")
+	mustNoErr(t, err, "GetValidSession(v2-legacy-hash)")
+	if legacySess.EmailVerified {
+		t.Fatalf("expected existing v2 session to default EmailVerified=false, got %+v", legacySess)
+	}
+	if legacySess.Email != "legacy@example.org" || legacySess.Sub != "sub-v2" {
+		t.Fatalf("unexpected legacy session fields: %+v", legacySess)
+	}
+
+	mustNoErr(t, upgraded.CreateSession(ctx, storage.Session{
+		TokenHash:     "v3-verified-hash",
+		Sub:           "sub-v3",
+		Email:         "verified@example.org",
+		EmailVerified: true,
+		Name:          "Verified User",
+		ExpiresAt:     futureExp,
+	}), "CreateSession(v3-verified-hash)")
+
+	verifiedSess, err := upgraded.GetValidSession(ctx, "v3-verified-hash")
+	mustNoErr(t, err, "GetValidSession(v3-verified-hash)")
+	if !verifiedSess.EmailVerified {
+		t.Fatalf("expected EmailVerified=true round-trip, got %+v", verifiedSess)
+	}
+
+	allSessions, err := upgraded.ListSessions(ctx)
+	mustNoErr(t, err, "ListSessions")
+	if len(allSessions) != 2 {
+		t.Fatalf("expected 2 sessions after v2->v3 upgrade, got %d", len(allSessions))
+	}
+	byHash := map[string]storage.Session{}
+	for _, s := range allSessions {
+		byHash[s.TokenHash] = s
+	}
+	if byHash["v2-legacy-hash"].EmailVerified || !byHash["v3-verified-hash"].EmailVerified {
+		t.Fatalf("unexpected ListSessions EmailVerified states: %+v", byHash)
+	}
+
+	checkSQL, err := sql.Open("sqlite", "file:"+filepath.ToSlash(rawDBPath))
+	mustNoErr(t, err, "sql.Open check schema_version")
+	defer func() { _ = checkSQL.Close() }()
+	var schemaVer string
+	mustNoErr(t, checkSQL.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&schemaVer), "read schema_version")
+	if schemaVer != "3" {
+		t.Fatalf("schema_version = %q, want \"3\"", schemaVer)
 	}
 }
 
@@ -928,4 +1239,350 @@ func TestConcurrentReadsAndWritesNoSQLiteBusy(t *testing.T) {
 	for err := range errCh {
 		t.Fatalf("concurrent DB operation failed: %v", err)
 	}
+}
+
+func TestLogsStructuredFiltersPaginationTopAndFacets(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t)
+
+	baseMs := int64(1700000000000)
+	verifyStructuredAccessLogs(ctx, t, db, baseMs)
+	verifyStructuredAuditLogs(ctx, t, db, baseMs)
+	verifyStructuredIPHistoryPage(ctx, t, db)
+}
+
+func verifyStructuredAccessLogs(ctx context.Context, t *testing.T, db *storage.DB, baseMs int64) {
+	t.Helper()
+
+	mustNoErr(t, db.BatchInsertAccessLogs(ctx, sampleStructuredAccessEntries(baseMs)), "BatchInsertAccessLogs(structured)")
+
+	verifyStructuredAccessFilters(ctx, t, db)
+	verifyStructuredAccessPagination(ctx, t, db, baseMs)
+	verifyStructuredAccessTopAndFacets(ctx, t, db, baseMs)
+}
+
+func sampleStructuredAccessEntries(baseMs int64) []storage.AccessLogEntry {
+	return []storage.AccessLogEntry{
+		{
+			Kind:       "iam",
+			Method:     http.MethodGet,
+			Path:       "/iam/alpha",
+			IAM:        "alpha",
+			ClientIP:   "198.51.100.1",
+			ResultIP:   "198.51.100.1",
+			StatusCode: http.StatusOK,
+			Changed:    true,
+			DurationUs: 100,
+			UserAgent:  "OpenWrt/23.05 uclient-fetch",
+			CreatedAt:  baseMs + 1000,
+		},
+		{
+			Kind:       "iam",
+			Method:     http.MethodGet,
+			Path:       "/iam/alpha",
+			IAM:        "alpha",
+			ClientIP:   "198.51.100.2",
+			StatusCode: http.StatusUnauthorized,
+			Changed:    false,
+			DurationUs: 50,
+			UserAgent:  "curl/8.5.0",
+			CreatedAt:  baseMs + 2000,
+		},
+		{
+			Kind:       "iam",
+			Method:     http.MethodHead,
+			Path:       "/iam/beta",
+			IAM:        "beta",
+			ClientIP:   "198.51.100.3",
+			StatusCode: http.StatusInternalServerError,
+			Changed:    false,
+			DurationUs: 70,
+			UserAgent:  "OpenWrt/22.03",
+			CreatedAt:  baseMs + 3000,
+		},
+		{
+			Kind:       "whois",
+			Method:     http.MethodGet,
+			Path:       "/whois/alpha",
+			IAM:        "alpha",
+			ClientIP:   "203.0.113.10",
+			ResultIP:   "2001:db8::1",
+			StatusCode: http.StatusNotFound,
+			Changed:    false,
+			DurationUs: 40,
+			UserAgent:  "curl/8.5.0",
+			CreatedAt:  baseMs + 4000,
+		},
+		{
+			Kind:       "whoami",
+			Method:     http.MethodGet,
+			Path:       "/whoami",
+			ClientIP:   "2001:db8::1",
+			ResultIP:   "2001:db8::1",
+			StatusCode: http.StatusOK,
+			Changed:    false,
+			DurationUs: 20,
+			UserAgent:  "Mozilla/5.0 (X11; Linux x86_64, rv:120.0)",
+			CreatedAt:  baseMs + 5000,
+		},
+		{
+			Kind:       "whoami_headers",
+			Method:     http.MethodGet,
+			Path:       "/whoami/headers",
+			ClientIP:   "203.0.113.20",
+			StatusCode: http.StatusOK,
+			Changed:    false,
+			DurationUs: 30,
+			UserAgent:  "Go-http-client/2.0",
+			CreatedAt:  baseMs + 6000,
+		},
+	}
+}
+
+func verifyStructuredAccessFilters(ctx context.Context, t *testing.T, db *storage.DB) {
+	t.Helper()
+
+	errClassPage, err := db.QueryAccessLogs(ctx, storage.AccessLogFilter{
+		Statuses: []string{"4xx", "5xx"},
+	})
+	mustNoErr(t, err, "QueryAccessLogs(4xx OR 5xx)")
+	if errClassPage.Total != 3 || len(errClassPage.Items) != 3 {
+		t.Fatalf("expected 3 rows for 4xx OR 5xx, got total=%d len=%d", errClassPage.Total, len(errClassPage.Items))
+	}
+
+	iamErrPage, err := db.QueryAccessLogs(ctx, storage.AccessLogFilter{
+		Endpoints: []string{"/iam"},
+		Statuses:  []string{"4xx", "5xx"},
+	})
+	mustNoErr(t, err, "QueryAccessLogs(/iam AND (4xx OR 5xx))")
+	if iamErrPage.Total != 2 || len(iamErrPage.Items) != 2 {
+		t.Fatalf("expected 2 rows for /iam errors, got total=%d len=%d", iamErrPage.Total, len(iamErrPage.Items))
+	}
+
+	uaPage, err := db.QueryAccessLogs(ctx, storage.AccessLogFilter{
+		UserAgents: []string{"openwrt"},
+	})
+	mustNoErr(t, err, "QueryAccessLogs(UserAgents=openwrt)")
+	if uaPage.Total != 2 || len(uaPage.Items) != 2 {
+		t.Fatalf("expected 2 OpenWrt rows, got total=%d len=%d", uaPage.Total, len(uaPage.Items))
+	}
+
+	ipPage, err := db.QueryAccessLogs(ctx, storage.AccessLogFilter{
+		IPs: []string{"2001:db8::1"},
+	})
+	mustNoErr(t, err, "QueryAccessLogs(IPs=2001:db8::1)")
+	if ipPage.Total != 2 || len(ipPage.Items) != 2 {
+		t.Fatalf("expected 2 rows matching 2001:db8::1 in client_ip or result_ip, got total=%d len=%d", ipPage.Total, len(ipPage.Items))
+	}
+}
+
+func verifyStructuredAccessPagination(ctx context.Context, t *testing.T, db *storage.DB, baseMs int64) {
+	t.Helper()
+
+	changedFalse := false
+	unchangedPage, err := db.QueryAccessLogs(ctx, storage.AccessLogFilter{
+		Changed:  &changedFalse,
+		Page:     99,
+		PageSize: 2,
+	})
+	mustNoErr(t, err, "QueryAccessLogs(Changed=false clamped page)")
+	if unchangedPage.Total != 5 || unchangedPage.TotalPages != 3 || unchangedPage.Page != 3 || len(unchangedPage.Items) != 1 || unchangedPage.NextCursor != 0 {
+		t.Fatalf("unexpected clamped unchanged page: total=%d totalPages=%d page=%d len=%d next=%d",
+			unchangedPage.Total, unchangedPage.TotalPages, unchangedPage.Page, len(unchangedPage.Items), unchangedPage.NextCursor)
+	}
+
+	clampedAll, err := db.QueryAccessLogs(ctx, storage.AccessLogFilter{
+		Page:     99,
+		PageSize: 2,
+	})
+	mustNoErr(t, err, "QueryAccessLogs(clamped page=99)")
+	if clampedAll.Total != 6 || clampedAll.TotalPages != 3 || clampedAll.Page != 3 || clampedAll.PageSize != 2 || len(clampedAll.Items) != 2 {
+		t.Fatalf("unexpected clamped page=99: total=%d totalPages=%d page=%d pageSize=%d len=%d",
+			clampedAll.Total, clampedAll.TotalPages, clampedAll.Page, clampedAll.PageSize, len(clampedAll.Items))
+	}
+	if clampedAll.Items[0].CreatedAt != baseMs+2000 || clampedAll.Items[1].CreatedAt != baseMs+1000 {
+		t.Fatalf("expected oldest 2 rows on last page, got %+v", clampedAll.Items)
+	}
+}
+
+func verifyStructuredAccessTopAndFacets(ctx context.Context, t *testing.T, db *storage.DB, baseMs int64) {
+	t.Helper()
+
+	topPage, err := db.QueryAccessLogs(ctx, storage.AccessLogFilter{
+		FromMs:        baseMs,
+		ToMs:          baseMs + 10_000,
+		View:          "top",
+		IncludeFacets: true,
+	})
+	mustNoErr(t, err, "QueryAccessLogs(view=top)")
+	if len(topPage.Items) != 0 || topPage.Top == nil || topPage.Top.Total != 6 {
+		t.Fatalf("unexpected Top page: items=%d top=%+v", len(topPage.Items), topPage.Top)
+	}
+	for _, groupKey := range []string{"endpoints", "iams", "clientIps", "statuses", "userAgents"} {
+		if len(topPage.Top.Groups[groupKey]) == 0 {
+			t.Fatalf("expected non-empty Top group %q, got %+v", groupKey, topPage.Top.Groups)
+		}
+	}
+	assertTopGroupPercentSum(t, "access endpoints", topPage.Top.Groups["endpoints"], 100.0)
+	assertTopGroupPercentSum(t, "access statuses", topPage.Top.Groups["statuses"], 100.0)
+	firstEP := topPage.Top.Groups["endpoints"][0]
+	if firstEP.Value != "iam" || firstEP.Count != 3 || firstEP.FilterKey != "endpoint" {
+		t.Fatalf("unexpected top endpoint[0]: %+v", firstEP)
+	}
+
+	for _, facetKey := range []string{"iam", "ip", "method", "status", "user-agent"} {
+		if len(topPage.Facets[facetKey]) == 0 {
+			t.Fatalf("expected non-empty access facet %q, got %+v", facetKey, topPage.Facets)
+		}
+	}
+
+	filteredTop, err := db.QueryAccessLogs(ctx, storage.AccessLogFilter{
+		FromMs:        baseMs,
+		ToMs:          baseMs + 10_000,
+		Endpoints:     []string{"/iam"},
+		View:          "top",
+		IncludeFacets: true,
+	})
+	mustNoErr(t, err, "QueryAccessLogs(filtered top + facets)")
+	if filteredTop.Top.Total != 3 {
+		t.Fatalf("expected filtered Top.Total=3, got %d", filteredTop.Top.Total)
+	}
+	if !containsString(filteredTop.Facets["status"], "404") {
+		t.Fatalf("expected facets to ignore active endpoint filter and include 404, got %+v", filteredTop.Facets["status"])
+	}
+}
+
+func verifyStructuredAuditLogs(ctx context.Context, t *testing.T, db *storage.DB, baseMs int64) {
+	t.Helper()
+
+	auditEntries := []storage.AuditLogEntry{
+		{ActorSub: "sub-1", ActorEmail: "admin@example.org", Category: "auth", Action: "login", Target: "session", IP: "198.51.100.1", Summary: "Login", CreatedAt: baseMs + 1000},
+		{ActorSub: "sub-1", ActorEmail: "admin@example.org", Category: "record", Action: "record.create", Target: "alpha", IP: "198.51.100.1", Summary: "Create alpha", CreatedAt: baseMs + 2000},
+		{ActorSub: "sub-2", ActorEmail: "ops@example.org", Category: "ddns", Action: "ddns.update", Target: "alpha.example.com", IP: "203.0.113.5", Summary: "Update DDNS", CreatedAt: baseMs + 3000},
+		{ActorSub: "sub-2", ActorEmail: "ops@example.org", Category: "record", Action: "record.delete", Target: "beta", IP: "203.0.113.5", Summary: "Delete beta", CreatedAt: baseMs + 4000},
+		{ActorSub: "", ActorEmail: "", Category: "settings", Action: "settings.prune", Target: "logs", IP: "", Summary: "Pruned logs", CreatedAt: baseMs + 5000},
+	}
+	for i := range auditEntries {
+		mustNoErr(t, db.InsertAuditLog(ctx, auditEntries[i]), fmt.Sprintf("InsertAuditLog %d", i))
+	}
+
+	verifyStructuredAuditFiltersAndPage(ctx, t, db, baseMs)
+	verifyStructuredAuditTopAndFacets(ctx, t, db, baseMs)
+}
+
+func verifyStructuredAuditFiltersAndPage(ctx context.Context, t *testing.T, db *storage.DB, baseMs int64) {
+	t.Helper()
+
+	winPage, err := db.QueryAuditLogsPage(ctx, storage.AuditLogFilter{
+		FromMs: baseMs + 2000,
+		ToMs:   baseMs + 4000,
+	})
+	mustNoErr(t, err, "QueryAuditLogsPage(time window)")
+	if winPage.Total != 3 || len(winPage.Items) != 3 {
+		t.Fatalf("expected 3 audit entries in window, got total=%d len=%d", winPage.Total, len(winPage.Items))
+	}
+
+	comboPage, err := db.QueryAuditLogsPage(ctx, storage.AuditLogFilter{
+		Categories: []string{"record", "ddns"},
+		Actors:     []string{"ops@example.org"},
+	})
+	mustNoErr(t, err, "QueryAuditLogsPage(category OR + actor AND)")
+	if comboPage.Total != 2 || len(comboPage.Items) != 2 {
+		t.Fatalf("expected 2 audit rows for (record|ddns) AND ops, got total=%d len=%d", comboPage.Total, len(comboPage.Items))
+	}
+
+	sysPage, err := db.QueryAuditLogsPage(ctx, storage.AuditLogFilter{
+		Actors: []string{"system"},
+	})
+	mustNoErr(t, err, "QueryAuditLogsPage(actor=system)")
+	if sysPage.Total != 1 || len(sysPage.Items) != 1 || sysPage.Items[0].Action != "settings.prune" {
+		t.Fatalf("expected system actor row, got %+v", sysPage)
+	}
+
+	clampedAudit, err := db.QueryAuditLogsPage(ctx, storage.AuditLogFilter{
+		Page:     99,
+		PageSize: 2,
+	})
+	mustNoErr(t, err, "QueryAuditLogsPage(clamped)")
+	if clampedAudit.Total != 5 || clampedAudit.TotalPages != 3 || clampedAudit.Page != 3 || len(clampedAudit.Items) != 1 {
+		t.Fatalf("unexpected clamped audit page: total=%d totalPages=%d page=%d len=%d",
+			clampedAudit.Total, clampedAudit.TotalPages, clampedAudit.Page, len(clampedAudit.Items))
+	}
+}
+
+func verifyStructuredAuditTopAndFacets(ctx context.Context, t *testing.T, db *storage.DB, baseMs int64) {
+	t.Helper()
+
+	topAudit, err := db.QueryAuditLogsPage(ctx, storage.AuditLogFilter{
+		FromMs:        baseMs,
+		ToMs:          baseMs + 10_000,
+		View:          "top",
+		IncludeFacets: true,
+	})
+	mustNoErr(t, err, "QueryAuditLogsPage(view=top)")
+	if len(topAudit.Items) != 0 || topAudit.Top == nil || topAudit.Top.Total != 5 {
+		t.Fatalf("unexpected audit top page: items=%d top=%+v", len(topAudit.Items), topAudit.Top)
+	}
+	for _, groupKey := range []string{"categories", "actions", "actors", "targets", "ips"} {
+		if len(topAudit.Top.Groups[groupKey]) == 0 {
+			t.Fatalf("expected non-empty audit Top group %q, got %+v", groupKey, topAudit.Top.Groups)
+		}
+	}
+	assertTopGroupPercentSum(t, "audit categories", topAudit.Top.Groups["categories"], 100.0)
+	assertTopGroupPercentSum(t, "audit actors", topAudit.Top.Groups["actors"], 100.0)
+	for _, facetKey := range []string{"action", "actor", "target", "ip"} {
+		if len(topAudit.Facets[facetKey]) == 0 {
+			t.Fatalf("expected non-empty audit facet %q, got %+v", facetKey, topAudit.Facets)
+		}
+	}
+	if !containsString(topAudit.Facets["actor"], "system") {
+		t.Fatalf("expected audit actor facets to include system for empty actor row, got %+v", topAudit.Facets["actor"])
+	}
+}
+
+func verifyStructuredIPHistoryPage(ctx context.Context, t *testing.T, db *storage.DB) {
+	t.Helper()
+
+	for i := range 3 {
+		_, err := db.RecordIPChange(ctx, storage.IPHistoryEntry{
+			IAM:       "paginated-host",
+			OldIP:     fmt.Sprintf("198.51.100.%d", i),
+			NewIP:     fmt.Sprintf("198.51.100.%d", i+1),
+			Source:    "iam",
+			CreatedAt: int64(1700001000 + i*10),
+		})
+		mustNoErr(t, err, fmt.Sprintf("RecordIPChange %d", i))
+	}
+
+	p1, err := db.QueryIPHistoryPage(ctx, "paginated-host", nil, 1, 2, 0)
+	mustNoErr(t, err, "QueryIPHistoryPage(page 1)")
+	if p1.Total != 3 || p1.Page != 1 || p1.PageSize != 2 || p1.TotalPages != 2 || len(p1.Items) != 2 || p1.NextCursor == 0 {
+		t.Fatalf("unexpected ip history page 1: %+v", p1)
+	}
+
+	pLast, err := db.QueryIPHistoryPage(ctx, "paginated-host", nil, 99, 2, 0)
+	mustNoErr(t, err, "QueryIPHistoryPage(clamped)")
+	if pLast.Total != 3 || pLast.Page != 2 || pLast.PageSize != 2 || pLast.TotalPages != 2 || len(pLast.Items) != 1 || pLast.NextCursor != 0 {
+		t.Fatalf("unexpected clamped ip history page: %+v", pLast)
+	}
+}
+
+func assertTopGroupPercentSum(t *testing.T, label string, items []storage.TopItem, want float64) {
+	t.Helper()
+	var sum float64
+	for _, it := range items {
+		sum += it.Percent
+	}
+	if math.Abs(sum-want) > 0.5 {
+		t.Fatalf("%s percent sum = %.1f, want ~%.1f (%+v)", label, sum, want, items)
+	}
+}
+
+func containsString(items []string, target string) bool {
+	for _, item := range items {
+		if item == target {
+			return true
+		}
+	}
+	return false
 }

@@ -1,9 +1,12 @@
 <script>
+import ActionMenu from "../components/ActionMenu.svelte";
 import Button from "../components/Button.svelte";
 import CopyText from "../components/CopyText.svelte";
 import Empty from "../components/Empty.svelte";
+import FilterBar from "../components/FilterBar.svelte";
 import Icon from "../components/Icon.svelte";
 import PageHeader from "../components/PageHeader.svelte";
+import Pagination from "../components/Pagination.svelte";
 import Tag from "../components/Tag.svelte";
 import {
   clearRecordToken,
@@ -13,18 +16,93 @@ import {
   rotateRecordToken,
   syncRecord,
 } from "../lib/api.js";
+import { matchesClientFilters } from "../lib/filterQuery.js";
 import {
   formatDateTime,
-  formatNumber,
   formatRelative,
+  isIPv6,
   recordBadges,
 } from "../lib/format.js";
+import { paginateSlice } from "../lib/pagination.js";
 import {
   app,
   bumpDataVersion,
   openRecordDrawer,
 } from "../lib/state.svelte.js";
 import { confirmDialog, toast } from "../lib/toast.svelte.js";
+
+const FILTER_SCHEMA = [
+  {
+    key: "state",
+    label: "State",
+    description: "Storage persistence",
+    options: [
+      { value: "persisted", label: "persisted", description: "Stored in SQLite" },
+      { value: "ephemeral", label: "ephemeral", description: "In-memory only" },
+    ],
+  },
+  {
+    key: "type",
+    label: "Type",
+    description: "Record kind or IP family",
+    options: [
+      { value: "ipv4", label: "ipv4", description: "IPv4 host" },
+      { value: "ipv6", label: "ipv6", description: "IPv6 host" },
+      { value: "alias", label: "alias", description: "Alias group" },
+      { value: "unset", label: "unset", description: "No IP assigned" },
+    ],
+  },
+  {
+    key: "auth",
+    label: "Auth",
+    description: "/iam bearer token requirement",
+    options: [
+      { value: "token", label: "token", description: "Bearer token required" },
+      { value: "open", label: "open", description: "Open /iam endpoint" },
+    ],
+  },
+  { key: "iam", label: "IAM", description: "Record name" },
+  { key: "ip", label: "IP", description: "Current IP address" },
+  { key: "member", label: "Member", description: "Alias member name" },
+];
+
+const RECORD_MATCHERS = {
+  state: (r, v) => {
+    const q = v.toLowerCase();
+    if (q === "persisted") return !r.ephemeral;
+    if (q === "ephemeral") return Boolean(r.ephemeral);
+    return false;
+  },
+  type: (r, v) => {
+    const q = v.toLowerCase();
+    if (q === "alias") return Boolean(r.isAlias);
+    if (r.isAlias) return false;
+    const ip = r.ip || r.ips?.[0] || "";
+    if (q === "unset") return !ip;
+    if (!ip) return false;
+    if (q === "ipv6") return isIPv6(ip);
+    if (q === "ipv4") return !isIPv6(ip);
+    return false;
+  },
+  auth: (r, v) => {
+    const q = v.toLowerCase();
+    if (r.isAlias) return false;
+    if (q === "token") return Boolean(r.hasToken);
+    if (q === "open") return !r.hasToken;
+    return false;
+  },
+  iam: (r, v) => r.iam.toLowerCase().includes(v.toLowerCase()),
+  ip: (r, v) => {
+    const q = v.toLowerCase();
+    return (
+      (r.ip || "").toLowerCase().includes(q) ||
+      (r.ips ?? []).some((addr) => addr.toLowerCase().includes(q))
+    );
+  },
+  member: (r, v) =>
+    (r.alias ?? []).some((m) => m.toLowerCase().includes(v.toLowerCase())),
+  text: (r) => [r.iam, r.ip, ...(r.ips ?? []), ...(r.alias ?? [])],
+};
 
 let {
   onopenmodal = undefined,
@@ -35,9 +113,12 @@ let records = $state([]);
 let loading = $state(true);
 let refreshing = $state(false);
 let loadError = $state("");
-let query = $state("");
-let filter = $state("all");
+let filterChips = $state([]);
+let filterText = $state("");
+let page = $state(1);
+let pageSize = $state(25);
 let busyIam = $state(null);
+let syncingIam = $state(null);
 
 let reqSeq = 0;
 
@@ -68,41 +149,53 @@ $effect(() => {
   load(false);
 });
 
-const counts = $derived({
-  all: records.length,
-  plain: records.filter((r) => !r.isAlias && !r.ephemeral).length,
-  alias: records.filter((r) => r.isAlias).length,
-  ephemeral: records.filter((r) => r.ephemeral).length,
-  token: records.filter((r) => r.hasToken).length,
+const facets = $derived.by(() => {
+  const iams = new Set();
+  const ips = new Set();
+  const members = new Set();
+  for (const r of records) {
+    if (r.iam) iams.add(r.iam);
+    if (r.ip) ips.add(r.ip);
+    for (const addr of r.ips ?? []) {
+      if (addr) ips.add(addr);
+    }
+    for (const m of r.alias ?? []) {
+      if (m) members.add(m);
+    }
+  }
+  return {
+    iam: [...iams].sort(),
+    ip: [...ips].sort(),
+    member: [...members].sort(),
+  };
 });
 
-const FILTER_TABS = $derived([
-  { id: "all", label: "All", count: counts.all },
-  { id: "plain", label: "Persisted", count: counts.plain },
-  { id: "alias", label: "Aliases", count: counts.alias },
-  { id: "ephemeral", label: "Ephemeral", count: counts.ephemeral },
-  { id: "token", label: "Token Protected", count: counts.token },
-]);
+const filteredRecords = $derived.by(() =>
+  records.filter((r) =>
+    matchesClientFilters(r, filterChips, filterText, RECORD_MATCHERS),
+  ),
+);
 
-const filteredRecords = $derived.by(() => {
-  const q = query.trim().toLowerCase();
-  return records.filter((r) => {
-    if (filter === "plain" && (r.isAlias || r.ephemeral)) return false;
-    if (filter === "alias" && !r.isAlias) return false;
-    if (filter === "ephemeral" && !r.ephemeral) return false;
-    if (filter === "token" && !r.hasToken) return false;
+const paged = $derived(paginateSlice(filteredRecords, page, pageSize));
 
-    if (!q) return true;
-    if (r.iam.toLowerCase().includes(q)) return true;
-    if ((r.ip || "").toLowerCase().includes(q)) return true;
-    if ((r.ips ?? []).some((ip) => ip.toLowerCase().includes(q))) return true;
-    if ((r.alias ?? []).some((m) => m.toLowerCase().includes(q))) return true;
-    return false;
-  });
+$effect(() => {
+  if (page !== paged.page) {
+    page = paged.page;
+  }
 });
+
+const hasActiveFilters = $derived(
+  filterChips.length > 0 || Boolean(filterText.trim()),
+);
+
+function resetFilters() {
+  filterChips = [];
+  filterText = "";
+  page = 1;
+}
 
 async function handlePersist(e, r) {
-  e.stopPropagation();
+  e?.stopPropagation?.();
   busyIam = r.iam;
   try {
     await persistRecord(r.iam);
@@ -116,8 +209,9 @@ async function handlePersist(e, r) {
 }
 
 async function handleSync(e, r) {
-  e.stopPropagation();
+  e?.stopPropagation?.();
   busyIam = r.iam;
+  syncingIam = r.iam;
   try {
     const res = await syncRecord(r.iam);
     toast.success(
@@ -129,11 +223,12 @@ async function handleSync(e, r) {
     toast.error(`Sync failed for ${r.iam}`, err?.message);
   } finally {
     busyIam = null;
+    syncingIam = null;
   }
 }
 
 async function handleRotateToken(e, r) {
-  e.stopPropagation();
+  e?.stopPropagation?.();
   if (r.hasToken) {
     const ok = await confirmDialog({
       title: `Rotate bearer token for ${r.iam}?`,
@@ -157,7 +252,7 @@ async function handleRotateToken(e, r) {
 }
 
 async function handleClearToken(e, r) {
-  e.stopPropagation();
+  e?.stopPropagation?.();
   const ok = await confirmDialog({
     title: `Clear bearer token for ${r.iam}?`,
     description: `Anyone able to reach /iam/${r.iam} will be able to update this record without a token.`,
@@ -171,14 +266,14 @@ async function handleClearToken(e, r) {
     toast.success(`Cleared token on ${r.iam}`);
     bumpDataVersion();
   } catch (err) {
-    toast.error(`Failed to clear token`, err?.message);
+    toast.error("Failed to clear token", err?.message);
   } finally {
     busyIam = null;
   }
 }
 
 async function handleDelete(e, r) {
-  e.stopPropagation();
+  e?.stopPropagation?.();
   const ok = await confirmDialog({
     title: `Delete ${r.iam}?`,
     description: r.ephemeral
@@ -201,6 +296,55 @@ async function handleDelete(e, r) {
   }
 }
 
+function buildRowMenuItems(r, busy) {
+  const items = [
+    {
+      id: "history",
+      label: "Inspect History",
+      icon: "history",
+      disabled: busy,
+      onclick: () => openRecordDrawer(r.iam),
+    },
+  ];
+  if (r.ephemeral) {
+    items.push({
+      id: "persist",
+      label: "Persist to SQLite",
+      icon: "persist",
+      disabled: busy,
+      dividerBefore: true,
+      onclick: () => handlePersist(null, r),
+    });
+  } else if (!r.isAlias) {
+    items.push({
+      id: "token",
+      label: r.hasToken ? "Rotate Token" : "Add Token",
+      icon: "key",
+      disabled: busy,
+      dividerBefore: true,
+      onclick: () => handleRotateToken(null, r),
+    });
+    if (r.hasToken) {
+      items.push({
+        id: "clear-token",
+        label: "Clear Token",
+        icon: "unlock",
+        danger: true,
+        disabled: busy,
+        onclick: () => handleClearToken(null, r),
+      });
+    }
+  }
+  return items;
+}
+
+function syncTooltip(r) {
+  if (r.isAlias) return "Aliases cannot be synced directly — sync member records instead";
+  if (r.ephemeral) return "Persist this ephemeral record before syncing side effects";
+  if (!r.ip) return "Set an IP address before syncing";
+  return "Trigger DDNS, webhook, and touch deliveries now";
+}
+
 function handleRowKeydown(e, iam) {
   if (e.target !== e.currentTarget) return;
   if (e.key === "Enter" || e.key === " ") {
@@ -211,7 +355,7 @@ function handleRowKeydown(e, iam) {
 </script>
 
 <PageHeader
-  title="Records & Aliases"
+  title="Records"
   description="Manage persisted IAM hosts, multi-record aliases, ephemeral entries, and bearer tokens."
 >
   {#snippet actions()}
@@ -234,69 +378,18 @@ function handleRowKeydown(e, iam) {
     </Button>
   {/snippet}
 
-  <!-- Search & Filter Toolbar -->
-  <div class="flex w-full flex-wrap items-center justify-between gap-2.5">
-    <div class="relative min-w-[15rem] flex-1 sm:max-w-xs">
-      <Icon
-        name="search"
-        size={14}
-        class="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-faint-foreground"
-      />
-      <input
-        id="record-search"
-        data-search-input
-        type="search"
-        autocomplete="off"
-        spellcheck="false"
-        placeholder="Search name, IP, or member…"
-        bind:value={query}
-        class="h-8.5 w-full rounded-lg border border-input bg-card pr-8 pl-8.5 text-sm text-foreground shadow-2xs outline-none placeholder:text-faint-foreground focus:border-ring focus:ring-2 focus:ring-ring/40"
-      />
-      {#if query}
-        <button
-          type="button"
-          aria-label="Clear search"
-          onclick={() => (query = "")}
-          class="absolute top-1/2 right-2 -translate-y-1/2 rounded p-0.5 text-faint-foreground hover:text-foreground"
-        >
-          <Icon name="x" size={13} />
-        </button>
-      {:else}
-        <kbd
-          aria-hidden="true"
-          class="pointer-events-none absolute top-1/2 right-2.5 -translate-y-1/2 rounded border border-border bg-sidebar px-1.5 py-0.5 font-sans text-[10.5px] font-medium text-faint-foreground"
-        >
-          /
-        </kbd>
-      {/if}
-    </div>
-
-    <div
-      role="tablist"
-      aria-label="Record type filter"
-      class="flex flex-wrap items-center gap-1 rounded-lg border border-border bg-sidebar p-0.5"
-    >
-      {#each FILTER_TABS as tab (tab.id)}
-        <button
-          type="button"
-          role="tab"
-          aria-selected={filter === tab.id}
-          onclick={() => (filter = tab.id)}
-          class="inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors {filter === tab.id
-            ? 'bg-background text-foreground shadow-2xs'
-            : 'text-muted-foreground hover:text-foreground'}"
-        >
-          <span>{tab.label}</span>
-          <span class="tabular-nums text-[11px] text-faint-foreground">
-            {formatNumber(tab.count)}
-          </span>
-        </button>
-      {/each}
-    </div>
-  </div>
+  <FilterBar
+    schema={FILTER_SCHEMA}
+    bind:chips={filterChips}
+    bind:text={filterText}
+    {facets}
+    label="Filter records"
+    placeholder="Filter records (state: type: auth: iam: ip: member:) or search…"
+    onchange={() => (page = 1)}
+  />
 </PageHeader>
 
-<div class="px-4 pt-4 pb-8 md:px-6">
+<div class="flex flex-col gap-3 px-4 pt-4 pb-8 md:px-6">
   {#if loading && records.length === 0}
     <div class="rounded-xl border border-border bg-card p-6 shadow-panel" aria-busy="true">
       <div class="flex flex-col gap-3">
@@ -334,14 +427,9 @@ function handleRowKeydown(e, iam) {
       <Empty icon="search" title="No matching records">
         No records matched your current search or filter criteria.
         {#snippet action()}
-          <Button
-            onclick={() => {
-              query = "";
-              filter = "all";
-            }}
-          >
-            Reset filters
-          </Button>
+          {#if hasActiveFilters}
+            <Button onclick={resetFilters}>Reset filters</Button>
+          {/if}
         {/snippet}
       </Empty>
     </div>
@@ -352,24 +440,27 @@ function handleRowKeydown(e, iam) {
       tabindex="0"
       role="region"
       aria-label="IAM records and aliases"
-      class="records-table-wrapper overflow-x-auto rounded-xl border border-border bg-card shadow-panel outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
+      class="who-table-region overflow-x-auto rounded-xl border border-border bg-card shadow-panel outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
     >
-      <table class="records-table w-full text-left text-sm">
+      <table class="who-resp-table w-full text-left text-sm">
+        <caption class="sr-only">IAM records and aliases</caption>
         <thead class="border-b border-border bg-sidebar/75 text-xs font-medium text-muted-foreground">
           <tr>
             <th scope="col" class="px-4 py-2.5 font-medium">IAM Name</th>
-            <th scope="col" class="px-3 py-2.5 font-medium">Type</th>
+            <th scope="col" class="px-3 py-2.5 font-medium">State &amp; Type</th>
             <th scope="col" class="px-3 py-2.5 font-medium">Current IP(s)</th>
             <th scope="col" class="px-3 py-2.5 font-medium">Last Change</th>
-            <th scope="col" class="px-3 py-2.5 font-medium">Integrations</th>
+            <th scope="col" class="px-3 py-2.5 font-medium">Side Effects</th>
             <th scope="col" class="px-3 py-2.5 font-medium">/iam Auth</th>
             <th scope="col" class="px-4 py-2.5 text-right font-medium">Actions</th>
           </tr>
         </thead>
         <tbody class="divide-y divide-border">
-          {#each filteredRecords as r (r.iam)}
-            {@const totalInt = (r.ddnsCount ?? 0) + (r.webhookCount ?? 0) + (r.touchCount ?? 0)}
+          {#each paged.items as r (r.iam)}
+            {@const totalSideEffects = (r.ddnsCount ?? 0) + (r.webhookCount ?? 0) + (r.touchCount ?? 0)}
             {@const busy = busyIam === r.iam}
+            {@const syncing = syncingIam === r.iam}
+            {@const syncDisabled = busy || r.isAlias || r.ephemeral || !r.ip}
             <tr
               tabindex="0"
               aria-label="Inspect history for {r.iam}"
@@ -391,11 +482,11 @@ function handleRowKeydown(e, iam) {
                 </div>
               </th>
 
-              <!-- Type Badges -->
-              <td data-col="Type" class="px-3 py-3">
+              <!-- State & Type Badges -->
+              <td data-col="State & Type" class="px-3 py-3">
                 <div class="flex flex-wrap items-center gap-1">
                   {#each recordBadges(r) as b (b.label)}
-                    <Tag tone={b.tone}>{b.label}</Tag>
+                    <Tag tone={b.tone} dot={Boolean(b.dot)}>{b.label}</Tag>
                   {/each}
                 </div>
               </td>
@@ -432,9 +523,9 @@ function handleRowKeydown(e, iam) {
                 {/if}
               </td>
 
-              <!-- Integrations -->
-              <td data-col="Integrations" class="px-3 py-3 whitespace-nowrap tabular-nums">
-                {#if totalInt > 0}
+              <!-- Side Effects -->
+              <td data-col="Side Effects" class="px-3 py-3 whitespace-nowrap tabular-nums">
+                {#if totalSideEffects > 0}
                   <div class="flex items-center gap-1.5 text-xs text-muted-foreground">
                     {#if r.lastDelivery}
                       <span
@@ -470,77 +561,50 @@ function handleRowKeydown(e, iam) {
                 {/if}
               </td>
 
-              <!-- Actions -->
+              <!-- Aligned Row Actions: Sync, Edit, ActionMenu, Delete -->
               <td
                 data-col="Actions"
                 class="px-4 py-3 text-right whitespace-nowrap"
                 onclick={(e) => e.stopPropagation()}
               >
-                <div class="inline-flex flex-wrap items-center justify-end gap-1">
-                  {#if r.ephemeral}
-                    <Button
-                      variant="primary"
-                      size="xs"
-                      loading={busy}
-                      onclick={(e) => handlePersist(e, r)}
-                    >
-                      <Icon name="persist" size={12.5} />
-                      Persist
-                    </Button>
-                  {:else}
-                    <Button
-                      variant="secondary"
-                      size="xs"
-                      disabled={busy}
-                      onclick={(e) => {
-                        e.stopPropagation();
-                        onopenmodal?.("edit", r, records);
-                      }}
-                    >
-                      <Icon name="edit" size={12.5} />
-                      {r.isAlias ? "Edit" : "Set IP"}
-                    </Button>
+                <div class="inline-flex items-center justify-end gap-1">
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    loading={syncing}
+                    disabled={syncDisabled}
+                    aria-label="Sync {r.iam}"
+                    title={syncTooltip(r)}
+                    onclick={(e) => handleSync(e, r)}
+                  >
+                    <Icon name="bolt" size={12.5} />
+                    Sync
+                  </Button>
 
-                    {#if !r.isAlias}
-                      <Button
-                        variant="ghost"
-                        size="xs"
-                        disabled={busy || !r.ip}
-                        title={r.ip
-                          ? "Trigger Route53, webhook, and touch deliveries now"
-                          : "Set an IP before syncing"}
-                        onclick={(e) => handleSync(e, r)}
-                      >
-                        <Icon name="bolt" size={13} />
-                        Sync
-                      </Button>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    disabled={busy}
+                    aria-label="Edit {r.iam}"
+                    title={r.ephemeral
+                      ? "Persist and edit this ephemeral record"
+                      : r.isAlias
+                        ? "Edit alias members"
+                        : "Edit IP address"}
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      onopenmodal?.(r.ephemeral ? "create" : "edit", r, records);
+                    }}
+                  >
+                    <Icon name="edit" size={12.5} />
+                    Edit
+                  </Button>
 
-                      <Button
-                        variant="ghost"
-                        size="xs"
-                        disabled={busy}
-                        title={r.hasToken ? "Rotate bearer token" : "Generate bearer token"}
-                        onclick={(e) => handleRotateToken(e, r)}
-                      >
-                        <Icon name="key" size={13} />
-                        {r.hasToken ? "Rotate" : "Token"}
-                      </Button>
-
-                      {#if r.hasToken}
-                        <Button
-                          variant="ghost"
-                          size="xs"
-                          icon
-                          disabled={busy}
-                          aria-label="Clear token for {r.iam}"
-                          title="Remove token requirement"
-                          onclick={(e) => handleClearToken(e, r)}
-                        >
-                          <Icon name="unlock" size={13} />
-                        </Button>
-                      {/if}
-                    {/if}
-                  {/if}
+                  <ActionMenu
+                    label="More actions for {r.iam}"
+                    disabled={busy}
+                    items={buildRowMenuItems(r, busy)}
+                  />
 
                   <Button
                     variant="danger-ghost"
@@ -560,20 +624,31 @@ function handleRowKeydown(e, iam) {
         </tbody>
       </table>
     </div>
+
+    <Pagination
+      total={paged.total}
+      page={paged.page}
+      pageSize={paged.pageSize}
+      onpagechange={(nextPage) => (page = nextPage)}
+      onpagesizechange={(nextSize) => {
+        pageSize = nextSize;
+        page = 1;
+      }}
+    />
   {/if}
 </div>
 
 <style>
-  .records-table-wrapper {
+  .who-table-region {
     container-type: inline-size;
   }
 
-  .records-table {
+  .who-resp-table {
     border-collapse: separate;
     border-spacing: 0;
   }
 
-  .records-table thead {
+  .who-resp-table thead {
     position: sticky;
     inset-block-start: 0;
     z-index: 1;
@@ -581,27 +656,27 @@ function handleRowKeydown(e, iam) {
 
   /* Responsive stacked card layout on narrow containers per modern-web-guidance `responsive-table` */
   @container (width < 680px) {
-    .records-table,
-    .records-table tbody,
-    .records-table tr,
-    .records-table th,
-    .records-table td {
+    .who-resp-table,
+    .who-resp-table tbody,
+    .who-resp-table tr,
+    .who-resp-table th,
+    .who-resp-table td {
       display: block;
     }
 
-    .records-table thead {
+    .who-resp-table thead {
       display: none;
     }
 
-    .records-table tbody tr {
+    .who-resp-table tbody tr {
       padding-block: 0.35rem;
     }
 
-    .records-table tbody th {
+    .who-resp-table tbody th {
       padding-bottom: 0.35rem;
     }
 
-    .records-table tbody td {
+    .who-resp-table tbody td {
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -610,7 +685,7 @@ function handleRowKeydown(e, iam) {
       text-align: right;
     }
 
-    .records-table tbody td::before {
+    .who-resp-table tbody td::before {
       content: attr(data-col);
       font-size: 0.72rem;
       font-weight: 500;
