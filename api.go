@@ -1924,7 +1924,7 @@ func parseAccessLogFilter(r *http.Request) storage.AccessLogFilter {
 		Methods:       parseCSVOrRepeat(q, "method"),
 		Statuses:      parseCSVOrRepeat(q, "status"),
 		IPs:           ips,
-		UserAgents:    parseRepeatValues(q, "userAgent", "user_agent", "ua"),
+		UserAgents:    parseRepeatValues(q, "userAgent", "user_agent", "user-agent", "ua"),
 		Changed:       changed,
 		Page:          page,
 		PageSize:      pageSize,

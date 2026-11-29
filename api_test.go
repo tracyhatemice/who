@@ -1552,6 +1552,18 @@ func verifyAccessLogsFilteredListHTTP(t *testing.T, h *apiTestHarness) {
 	if uaPage.Total != 1 {
 		t.Fatalf("expected exactly 1 row for comma-containing userAgent, got %d", uaPage.Total)
 	}
+
+	// Ensure TopItem.FilterKey / Facets key "user-agent" works as a query parameter.
+	uaDashURL := "/api/v1/access-logs?user-agent=" + url.QueryEscape("OpenWrt/23.05")
+	uaDashRec := h.doJSON(http.MethodGet, uaDashURL, nil)
+	assertAPIStatus(t, uaDashRec, http.StatusOK, "GET /access-logs user-agent")
+	var uaDashPage struct {
+		Total int64 `json:"total"`
+	}
+	decodeAPIJSON(t, uaDashRec, &uaDashPage, "decode user-agent query")
+	if uaDashPage.Total != 1 {
+		t.Fatalf("expected exactly 1 row for user-agent=OpenWrt/23.05, got %d", uaDashPage.Total)
+	}
 }
 
 func verifyAccessLogsTopHTTP(t *testing.T, h *apiTestHarness) {
