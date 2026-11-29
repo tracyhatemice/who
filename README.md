@@ -64,6 +64,7 @@ Every CLI flag has a matching `WHO_*` environment variable (CLI flags take prece
 | `--data-dir` | `WHO_DATA_DIR` | `./data` (`/data` in Docker) | Directory holding the `who.db` SQLite database |
 | `--config` | `WHO_CONFIG` | *(empty)* | Optional seed `config.json` imported once when `who.db` is empty |
 | `--base-path` | `WHO_BASE_PATH` | `/` | Sub-path prefix for Admin UI, `/auth/*`, and `/api/v1/*` (e.g. `/admin`) |
+| `--ddns-endpoint` | `WHO_DDNS_ENDPOINT` | *(empty)* | Optional DDNS provider endpoint override (defaults to AWS Route53; used for local/E2E mock endpoints) |
 | `--oidc-issuer` | `WHO_OIDC_ISSUER` | *(empty)* | OIDC provider issuer URL (e.g. Pocket ID, Authelia, Authentik, Keycloak) |
 | `--oidc-client-id` | `WHO_OIDC_CLIENT_ID` | *(empty)* | OIDC relying-party client ID |
 | `--oidc-client-secret` | `WHO_OIDC_CLIENT_SECRET` | *(empty)* | OIDC client secret (optional for public PKCE clients) |
@@ -317,3 +318,29 @@ $ make
 # Build container image locally
 $ make image
 ```
+
+## End-to-End Testing (`make e2e`)
+
+The `e2e/` workspace runs full-stack browser and API verification with Playwright Chromium against a self-contained Docker Compose stack (`e2e/docker-compose.yml`):
+
+- **Traefik (`traefik:v3.6`)**: TLS termination on `https://app.who.localhost:18443` and `https://auth.who.localhost:18443` using ephemerally generated CA and server certificates in `e2e/.generated/`.
+- **GLAuth (`ghcr.io/glauth/glauth:v2.5.4`)**: Lightweight LDAP directory backing `admin@who.localhost` and `denied@who.localhost`.
+- **Authelia (`authelia/authelia:4.39`)**: OIDC Identity Provider (Authorization Code + `S256` PKCE + `UserInfo`) backed by GLAuth and generated RSA JWKS.
+- **`who` (built from root `Dockerfile`)**: Configured with `WHO_BASE_PATH=/who`, `WHO_OIDC_ALLOWED_EMAILS=admin@who.localhost`, and `WHO_DDNS_ENDPOINT=http://mock-sink:9999`.
+- **`mock-sink` (`node:24-alpine`)**: HTTP sink capturing outbound Route53 XML `UPSERT` requests and webhook deliveries on `http://127.0.0.1:19999`.
+
+```console
+# One-time Playwright setup (installs e2e deps and Chromium browser binary)
+$ pnpm --dir e2e install --frozen-lockfile
+$ pnpm --dir e2e exec playwright install --with-deps chromium
+
+# Cold-boot the full Compose stack, run all 5 Playwright projects, and tear down cleanly
+$ make e2e
+
+# Keep stack running while iterating on individual Playwright specs
+$ make e2e-up
+$ NODE_EXTRA_CA_CERTS=e2e/.generated/certs/ca.crt pnpm --dir e2e exec playwright test tests/mobile-layout.spec.mjs
+$ make e2e-down
+```
+
+GitHub Actions (`.github/workflows/docker-build.yml`) runs both `test` (`go test -race -v ./...` and `pnpm --dir ui run check`) and `e2e` (`bash e2e/scripts/run.sh`, uploading `e2e/playwright-report`, `e2e/test-results`, and `e2e/.generated/compose-logs.txt` on failure) before `build-and-push`.
