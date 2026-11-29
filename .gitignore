@@ -4,5 +4,9 @@ vendor/
 /who
 /dist/
 config.json
+/data/
+*.db
+*.db-shm
+*.db-wal
 .claude
 docs/
