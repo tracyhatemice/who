@@ -250,15 +250,16 @@ type AuditLogFilter struct {
 
 // Session represents an authenticated OIDC admin session (timestamps in Unix seconds).
 type Session struct {
-	TokenHash  string `json:"-"`
-	Sub        string `json:"sub"`
-	Email      string `json:"email"`
-	Name       string `json:"name"`
-	IP         string `json:"ip"`
-	UserAgent  string `json:"user_agent"`
-	CreatedAt  int64  `json:"created_at"`
-	LastSeenAt int64  `json:"last_seen_at"`
-	ExpiresAt  int64  `json:"expires_at"`
+	TokenHash     string `json:"-"`
+	Sub           string `json:"sub"`
+	Email         string `json:"email"`
+	EmailVerified bool   `json:"email_verified"`
+	Name          string `json:"name"`
+	IP            string `json:"ip"`
+	UserAgent     string `json:"user_agent"`
+	CreatedAt     int64  `json:"created_at"`
+	LastSeenAt    int64  `json:"last_seen_at"`
+	ExpiresAt     int64  `json:"expires_at"`
 }
 
 // OverviewSummary aggregates dashboard KPI counts, recent transitions, recent errors, and 24h traffic.

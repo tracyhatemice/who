@@ -320,6 +320,9 @@ func (s *Server) AdminAPIHandler(basePath string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s == nil || s.auth == nil {
 			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("X-Frame-Options", "DENY")
+			w.Header().Set("Referrer-Policy", "same-origin")
 			writeAPIError(w, http.StatusServiceUnavailable, "oidc authentication is not configured")
 			return
 		}
@@ -2124,6 +2127,11 @@ func isValidSessionHexPrefix(prefix string) bool {
 }
 
 func (s *Server) handleAPIBackupExport(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get(auth.CSRFHeader) != "1" {
+		writeAPIError(w, http.StatusForbidden, "missing or invalid CSRF header")
+		return
+	}
+
 	q := r.URL.Query()
 	includeSecrets := parseBoolParam(coalesceStr(q.Get("include_secrets"), q.Get("includeSecrets")))
 

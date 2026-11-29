@@ -60,15 +60,16 @@ func newAPITestHarness(t *testing.T, basePath, ddnsEndpoint string) *apiTestHarn
 	sessHash := sha256Hex(testSessionRaw)
 	now := time.Now().Unix()
 	if sessErr := db.CreateSession(ctx, storage.Session{
-		TokenHash:  sessHash,
-		Sub:        testAdminSub,
-		Email:      testAdminEmail,
-		Name:       testAdminName,
-		IP:         "198.51.100.42",
-		UserAgent:  "who-api-test/1.0",
-		CreatedAt:  now - 120,
-		LastSeenAt: now - 10,
-		ExpiresAt:  now + 86400,
+		TokenHash:     sessHash,
+		Sub:           testAdminSub,
+		Email:         testAdminEmail,
+		EmailVerified: true,
+		Name:          testAdminName,
+		IP:            "198.51.100.42",
+		UserAgent:     "who-api-test/1.0",
+		CreatedAt:     now - 120,
+		LastSeenAt:    now - 10,
+		ExpiresAt:     now + 86400,
 	}); sessErr != nil {
 		t.Fatalf("CreateSession: %v", sessErr)
 	}
@@ -113,6 +114,15 @@ func newAPITestHarness(t *testing.T, basePath, ddnsEndpoint string) *apiTestHarn
 
 func (h *apiTestHarness) doJSON(method, target string, body any) *httptest.ResponseRecorder {
 	h.t.Helper()
+	return h.doJSONWithHeaders(method, target, body, nil)
+}
+
+func (h *apiTestHarness) doJSONWithHeaders(
+	method, target string,
+	body any,
+	headers map[string]string,
+) *httptest.ResponseRecorder {
+	h.t.Helper()
 	var reader io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
@@ -131,6 +141,9 @@ func (h *apiTestHarness) doJSON(method, target string, body any) *httptest.Respo
 	}
 	if method != http.MethodGet && method != http.MethodHead {
 		req.Header.Set(auth.CSRFHeader, "1")
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
 	}
 
 	rec := httptest.NewRecorder()
@@ -1085,15 +1098,21 @@ func verifySettingsPruneAndSessions(t *testing.T, h *apiTestHarness) {
 func verifyBackupExport(t *testing.T, h *apiTestHarness) {
 	t.Helper()
 
+	// GET /backup/export without X-Who-CSRF: 1 must be rejected with 403.
+	noCSRFExp := h.doJSON(http.MethodGet, "/api/v1/backup/export", nil)
+	assertAPIStatus(t, noCSRFExp, http.StatusForbidden, "GET /backup/export without CSRF header")
+
+	csrfHeaders := map[string]string{auth.CSRFHeader: "1"}
+
 	// Export without secrets masks secret_key and webhook headers and does NOT audit secret export.
-	expMasked := h.doJSON(http.MethodGet, "/api/v1/backup/export", nil)
+	expMasked := h.doJSONWithHeaders(http.MethodGet, "/api/v1/backup/export", nil, csrfHeaders)
 	assertAPIStatus(t, expMasked, http.StatusOK, "GET /backup/export masked")
 	if strings.Contains(expMasked.Body.String(), "bk-secret-key") || strings.Contains(expMasked.Body.String(), "wh-secret-val") {
 		t.Fatalf("masked export leaked secrets: %s", expMasked.Body.String())
 	}
 
 	// Export with include_secrets=true reveals secrets AND writes an audit log entry.
-	expFull := h.doJSON(http.MethodGet, "/api/v1/backup/export?include_secrets=true", nil)
+	expFull := h.doJSONWithHeaders(http.MethodGet, "/api/v1/backup/export?include_secrets=true", nil, csrfHeaders)
 	assertAPIStatus(t, expFull, http.StatusOK, "GET /backup/export include_secrets=true")
 	var fullBackup storage.BackupPayload
 	decodeAPIJSON(t, expFull, &fullBackup, "decode full backup")
@@ -1111,7 +1130,8 @@ func verifyBackupExport(t *testing.T, h *apiTestHarness) {
 	var maskedBackup storage.BackupPayload
 	decodeAPIJSON(t, expMasked, &maskedBackup, "decode masked backup")
 	assertAPIStatus(t, h.doJSON(http.MethodPost, "/api/v1/backup/import?mode=merge", maskedBackup), http.StatusOK, "POST /backup/import masked merge")
-	expAfterMerge := h.doJSON(http.MethodGet, "/api/v1/backup/export?include_secrets=1", nil)
+	expAfterMerge := h.doJSONWithHeaders(http.MethodGet, "/api/v1/backup/export?include_secrets=1", nil, csrfHeaders)
+	assertAPIStatus(t, expAfterMerge, http.StatusOK, "GET /backup/export after merge")
 	var afterMerge storage.BackupPayload
 	decodeAPIJSON(t, expAfterMerge, &afterMerge, "decode export after masked merge")
 	if len(afterMerge.Secrets) != 1 || afterMerge.Secrets[0].Credentials["secret_key"] != "bk-secret-key" {
@@ -1307,6 +1327,27 @@ func TestAdminAPIAuthAndBasePathGuards(t *testing.T) {
 
 	okRec := h.doJSON(http.MethodGet, "/who/api/v1/overview", nil)
 	assertAPIStatus(t, okRec, http.StatusOK, "authenticated /who/api/v1/overview")
+	for _, hdr := range []struct {
+		key  string
+		want string
+	}{
+		{"Cache-Control", "no-store"},
+		{"X-Content-Type-Options", "nosniff"},
+		{"X-Frame-Options", "DENY"},
+		{"Referrer-Policy", "same-origin"},
+	} {
+		if got := okRec.Header().Get(hdr.key); got != hdr.want {
+			t.Fatalf("GET /who/api/v1/overview header %s = %q, want %q", hdr.key, got, hdr.want)
+		}
+	}
+
+	crossSiteRec := h.doJSONWithHeaders(http.MethodGet, "/who/api/v1/overview", nil, map[string]string{
+		"Sec-Fetch-Site": "cross-site",
+	})
+	assertAPIStatus(t, crossSiteRec, http.StatusForbidden, "cross-site GET /who/api/v1/overview")
+	if gotCC := crossSiteRec.Header().Get("Cache-Control"); gotCC != "no-store" {
+		t.Fatalf("expected Cache-Control=no-store on cross-site 403, got %q", gotCC)
+	}
 
 	assertAPIStatus(t, h.doJSON(http.MethodGet, "/who/api/v1/nonexistent", nil), http.StatusNotFound, "unknown endpoint 404")
 	assertAPIStatus(t, h.doJSON(http.MethodDelete, "/who/api/v1/records/missing", nil), http.StatusNotFound, "missing record 404")

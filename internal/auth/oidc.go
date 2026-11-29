@@ -192,18 +192,50 @@ func (m *Manager) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST "+m.basePath+"/auth/logout", m.handleLogout)
 }
 
-// RequireAdmin enforces OIDC enablement, a valid session cookie, and X-Who-CSRF: 1 on mutating requests.
+type sessionAuthResult int
+
+const (
+	sessionAuthOK sessionAuthResult = iota
+	sessionAuthMissing
+	sessionAuthDenied
+)
+
+// IsAuthenticatedRequest validates that OIDC is enabled and r carries an active,
+// allowlist-permitted session cookie. Disallowed sessions are revoked, cleared
+// via cookie, and audited as session_denied.
+func (m *Manager) IsAuthenticatedRequest(w http.ResponseWriter, r *http.Request) bool {
+	if !m.Enabled() {
+		return false
+	}
+	sess, res := m.checkRequestSession(w, r)
+	if res != sessionAuthOK {
+		return false
+	}
+	m.maybeTouchSession(r.Context(), sess.TokenHash, sess.LastSeenAt)
+	return true
+}
+
+// RequireAdmin enforces OIDC enablement, same-site fetch checks, a valid
+// allowlist-permitted session cookie, and X-Who-CSRF: 1 on mutating requests.
 func (m *Manager) RequireAdmin(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
+		setSecurityHeaders(w)
 		if !m.Enabled() {
 			writeJSONError(w, http.StatusServiceUnavailable, "oidc authentication is not configured")
 			return
 		}
+		if isCrossSiteFetch(r) {
+			writeJSONError(w, http.StatusForbidden, "cross-site request rejected")
+			return
+		}
 
-		sess, ok := m.lookupRequestSession(r)
-		if !ok {
+		sess, res := m.checkRequestSession(w, r)
+		switch res {
+		case sessionAuthMissing:
 			writeJSONError(w, http.StatusUnauthorized, "authentication required")
+			return
+		case sessionAuthDenied:
+			writeJSONError(w, http.StatusForbidden, "account is not permitted by allowlist")
 			return
 		}
 
@@ -226,7 +258,7 @@ func (m *Manager) RequireAdmin(next http.Handler) http.Handler {
 }
 
 func (m *Manager) handleStatus(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
+	setSecurityHeaders(w)
 	if !m.Enabled() {
 		writeJSON(w, http.StatusOK, statusResponse{
 			OIDCEnabled:   false,
@@ -236,8 +268,8 @@ func (m *Manager) handleStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sess, ok := m.lookupRequestSession(r)
-	if !ok {
+	sess, res := m.checkRequestSession(w, r)
+	if res != sessionAuthOK {
 		writeJSON(w, http.StatusOK, statusResponse{
 			OIDCEnabled:   true,
 			Authenticated: false,
@@ -259,6 +291,7 @@ func (m *Manager) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *Manager) handleLogin(w http.ResponseWriter, r *http.Request) {
+	setSecurityHeaders(w)
 	if !m.Enabled() {
 		writeJSONError(w, http.StatusServiceUnavailable, "oidc authentication is not configured")
 		return
@@ -315,6 +348,7 @@ func (m *Manager) handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *Manager) handleCallback(w http.ResponseWriter, r *http.Request) {
+	setSecurityHeaders(w)
 	if !m.Enabled() {
 		writeJSONError(w, http.StatusServiceUnavailable, "oidc authentication is not configured")
 		return
@@ -373,8 +407,13 @@ func (m *Manager) handleCallback(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *Manager) handleLogout(w http.ResponseWriter, r *http.Request) {
+	setSecurityHeaders(w)
 	if !m.Enabled() {
 		writeJSONError(w, http.StatusServiceUnavailable, "oidc authentication is not configured")
+		return
+	}
+	if isCrossSiteFetch(r) {
+		writeJSONError(w, http.StatusForbidden, "cross-site request rejected")
 		return
 	}
 	if r.Header.Get(CSRFHeader) != "1" {
@@ -525,13 +564,24 @@ func (m *Manager) exchangeAndVerify(
 }
 
 func (m *Manager) isAllowed(sub, email string, emailVerified *bool) bool {
+	return m.isIdentityAllowed(sub, email, emailVerified != nil && *emailVerified)
+}
+
+func (m *Manager) isSessionAllowed(sess *storage.Session) bool {
+	if sess == nil {
+		return false
+	}
+	return m.isIdentityAllowed(sess.Sub, sess.Email, sess.EmailVerified)
+}
+
+func (m *Manager) isIdentityAllowed(sub, email string, emailVerified bool) bool {
 	if len(m.allowedEmails) == 0 && len(m.allowedSubs) == 0 {
 		return true
 	}
 	if _, ok := m.allowedSubs[sub]; ok {
 		return true
 	}
-	if emailVerified != nil && *emailVerified {
+	if emailVerified {
 		cleanEmail := strings.ToLower(strings.TrimSpace(email))
 		if _, ok := m.allowedEmails[cleanEmail]; ok {
 			return true
@@ -558,15 +608,16 @@ func (m *Manager) establishSession(
 	expiresAt := now + sessionMaxAgeSeconds
 
 	if err := m.db.CreateSession(r.Context(), storage.Session{
-		TokenHash:  tokenHash,
-		Sub:        sub,
-		Email:      claims.Email,
-		Name:       claims.Name,
-		IP:         m.clientIPFn(r),
-		UserAgent:  r.UserAgent(),
-		CreatedAt:  now,
-		LastSeenAt: now,
-		ExpiresAt:  expiresAt,
+		TokenHash:     tokenHash,
+		Sub:           sub,
+		Email:         claims.Email,
+		EmailVerified: claims.EmailVerified != nil && *claims.EmailVerified,
+		Name:          claims.Name,
+		IP:            m.clientIPFn(r),
+		UserAgent:     r.UserAgent(),
+		CreatedAt:     now,
+		LastSeenAt:    now,
+		ExpiresAt:     expiresAt,
 	}); err != nil {
 		return err
 	}
@@ -584,6 +635,35 @@ func (m *Manager) establishSession(
 		Secure:   isSecureRequest(r),
 	})
 	return nil
+}
+
+func (m *Manager) checkRequestSession(w http.ResponseWriter, r *http.Request) (storage.Session, sessionAuthResult) {
+	sess, ok := m.lookupRequestSession(r)
+	if !ok {
+		return storage.Session{}, sessionAuthMissing
+	}
+	if !m.isSessionAllowed(&sess) {
+		m.revokeDisallowedSession(w, r, &sess)
+		return storage.Session{}, sessionAuthDenied
+	}
+	return sess, sessionAuthOK
+}
+
+func (m *Manager) revokeDisallowedSession(w http.ResponseWriter, r *http.Request, sess *storage.Session) {
+	if m.db != nil {
+		_ = m.db.DeleteSession(r.Context(), sess.TokenHash)
+	}
+	m.forgetTouch(sess.TokenHash)
+	if w != nil {
+		m.clearCookie(w, r, sessionCookieName)
+	}
+	m.recordAudit(
+		r,
+		sess.Sub,
+		sess.Email,
+		"session_denied",
+		"Session revoked: account no longer permitted by allowlist or email unverified",
+	)
 }
 
 func (m *Manager) lookupRequestSession(r *http.Request) (storage.Session, bool) {
@@ -714,6 +794,17 @@ func normalizeBasePath(raw string) string {
 
 func isSecureRequest(r *http.Request) bool {
 	return r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+}
+
+func isCrossSiteFetch(r *http.Request) bool {
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site")
+}
+
+func setSecurityHeaders(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "same-origin")
 }
 
 func isMutatingMethod(method string) bool {

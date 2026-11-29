@@ -693,6 +693,91 @@ func TestSchemaV1ToV2Migration(t *testing.T) {
 	}
 }
 
+func TestSchemaV2ToV3SessionsEmailVerified(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "v2-upgrade")
+	rawDBPath := filepath.Join(dir, "who.db")
+
+	dbInit, err := storage.Open(dir)
+	mustNoErr(t, err, "initial Open")
+	mustNoErr(t, dbInit.Close(), "Close initial")
+
+	// Downgrade sessions table and schema_version to v2 layout without email_verified.
+	futureExp := time.Now().Add(24 * time.Hour).Unix()
+	rawSQL, err := sql.Open("sqlite", "file:"+filepath.ToSlash(rawDBPath))
+	mustNoErr(t, err, "sql.Open raw v2")
+	_, err = rawSQL.ExecContext(ctx, `
+		DROP TABLE sessions;
+		CREATE TABLE sessions (
+			token_hash TEXT PRIMARY KEY,
+			sub TEXT NOT NULL,
+			email TEXT NOT NULL DEFAULT '',
+			name TEXT NOT NULL DEFAULT '',
+			ip TEXT NOT NULL DEFAULT '',
+			user_agent TEXT NOT NULL DEFAULT '',
+			created_at INTEGER NOT NULL,
+			last_seen_at INTEGER NOT NULL,
+			expires_at INTEGER NOT NULL
+		);
+		CREATE INDEX idx_sessions_expires_at ON sessions (expires_at);
+		INSERT INTO sessions (token_hash, sub, email, name, ip, user_agent, created_at, last_seen_at, expires_at)
+		VALUES ('v2-legacy-hash', 'sub-v2', 'legacy@example.org', 'Legacy User', '198.51.100.2', 'OldUA/1.0', 1700000000, 1700000100, ?);
+		UPDATE meta SET value = '2' WHERE key = 'schema_version';
+	`, futureExp)
+	mustNoErr(t, err, "simulate v2 sessions table")
+	mustNoErr(t, rawSQL.Close(), "rawSQL.Close")
+
+	upgraded, err := storage.Open(dir)
+	mustNoErr(t, err, "Open upgraded v2->v3")
+	defer func() { _ = upgraded.Close() }()
+
+	legacySess, err := upgraded.GetValidSession(ctx, "v2-legacy-hash")
+	mustNoErr(t, err, "GetValidSession(v2-legacy-hash)")
+	if legacySess.EmailVerified {
+		t.Fatalf("expected existing v2 session to default EmailVerified=false, got %+v", legacySess)
+	}
+	if legacySess.Email != "legacy@example.org" || legacySess.Sub != "sub-v2" {
+		t.Fatalf("unexpected legacy session fields: %+v", legacySess)
+	}
+
+	mustNoErr(t, upgraded.CreateSession(ctx, storage.Session{
+		TokenHash:     "v3-verified-hash",
+		Sub:           "sub-v3",
+		Email:         "verified@example.org",
+		EmailVerified: true,
+		Name:          "Verified User",
+		ExpiresAt:     futureExp,
+	}), "CreateSession(v3-verified-hash)")
+
+	verifiedSess, err := upgraded.GetValidSession(ctx, "v3-verified-hash")
+	mustNoErr(t, err, "GetValidSession(v3-verified-hash)")
+	if !verifiedSess.EmailVerified {
+		t.Fatalf("expected EmailVerified=true round-trip, got %+v", verifiedSess)
+	}
+
+	allSessions, err := upgraded.ListSessions(ctx)
+	mustNoErr(t, err, "ListSessions")
+	if len(allSessions) != 2 {
+		t.Fatalf("expected 2 sessions after v2->v3 upgrade, got %d", len(allSessions))
+	}
+	byHash := map[string]storage.Session{}
+	for _, s := range allSessions {
+		byHash[s.TokenHash] = s
+	}
+	if byHash["v2-legacy-hash"].EmailVerified || !byHash["v3-verified-hash"].EmailVerified {
+		t.Fatalf("unexpected ListSessions EmailVerified states: %+v", byHash)
+	}
+
+	checkSQL, err := sql.Open("sqlite", "file:"+filepath.ToSlash(rawDBPath))
+	mustNoErr(t, err, "sql.Open check schema_version")
+	defer func() { _ = checkSQL.Close() }()
+	var schemaVer string
+	mustNoErr(t, checkSQL.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&schemaVer), "read schema_version")
+	if schemaVer != "3" {
+		t.Fatalf("schema_version = %q, want \"3\"", schemaVer)
+	}
+}
+
 func TestIPHistoryHydratesDeliveriesAndAliases(t *testing.T) {
 	ctx := context.Background()
 	db := openTestDB(t)
