@@ -202,6 +202,41 @@ type AuditLogDTO struct {
 	CreatedAt  int64  `json:"createdAt"`
 }
 
+// AccessLogPageDTO is the camelCase JSON response returned by GET /api/v1/access-logs.
+type AccessLogPageDTO struct {
+	Items      []AccessLogDTO        `json:"items"`
+	Total      int64                 `json:"total"`
+	Page       int                   `json:"page"`
+	PageSize   int                   `json:"pageSize"`
+	TotalPages int                   `json:"totalPages"`
+	NextCursor int64                 `json:"nextCursor"`
+	Histogram  []HistogramBucketDTO  `json:"histogram"`
+	Top        *storage.TopBreakdown `json:"top,omitempty"`
+	Facets     map[string][]string   `json:"facets,omitempty"`
+}
+
+// AuditLogPageDTO is the camelCase JSON response returned by GET /api/v1/audit-logs.
+type AuditLogPageDTO struct {
+	Items      []AuditLogDTO         `json:"items"`
+	Total      int64                 `json:"total"`
+	Page       int                   `json:"page"`
+	PageSize   int                   `json:"pageSize"`
+	TotalPages int                   `json:"totalPages"`
+	NextCursor int64                 `json:"nextCursor"`
+	Top        *storage.TopBreakdown `json:"top,omitempty"`
+	Facets     map[string][]string   `json:"facets,omitempty"`
+}
+
+// IPHistoryPageDTO is the camelCase JSON response returned by record and global IP history endpoints.
+type IPHistoryPageDTO struct {
+	Items      []IPChangeDTO `json:"items"`
+	Total      int64         `json:"total"`
+	Page       int           `json:"page"`
+	PageSize   int           `json:"pageSize"`
+	TotalPages int           `json:"totalPages"`
+	NextCursor int64         `json:"nextCursor"`
+}
+
 // SessionDTO is the safe JSON representation of an active admin session without raw or full hashed tokens.
 type SessionDTO struct {
 	IDPrefix   string `json:"idPrefix"`
@@ -1019,22 +1054,26 @@ func (s *Server) handleAPISyncRecord(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAPIRecordHistory(w http.ResponseWriter, r *http.Request) {
 	iam := strings.TrimSpace(r.PathValue("iam"))
-	limit, cursor := parsePageParams(r)
+	pageNum, pageSize, cursor := parsePaginationParams(r)
 
 	var members []string
 	if aliasList, isAlias := s.aliasMembers(iam); isAlias {
 		members = aliasList
 	}
 
-	items, nextCursor, err := s.db.QueryIPHistory(r.Context(), iam, members, limit, cursor)
+	page, err := s.db.QueryIPHistoryPage(r.Context(), iam, members, pageNum, pageSize, cursor)
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "failed to query record history")
 		return
 	}
 
-	writeAPIJSON(w, http.StatusOK, map[string]any{
-		"items":      toIPChangeDTOs(items),
-		"nextCursor": nextCursor,
+	writeAPIJSON(w, http.StatusOK, IPHistoryPageDTO{
+		Items:      toIPChangeDTOs(page.Items),
+		Total:      page.Total,
+		Page:       page.Page,
+		PageSize:   page.PageSize,
+		TotalPages: page.TotalPages,
+		NextCursor: page.NextCursor,
 	})
 }
 
@@ -1842,40 +1881,55 @@ func (s *Server) handleAPIAccessLogs(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	writeAPIJSON(w, http.StatusOK, map[string]any{
-		"items":      items,
-		"nextCursor": page.NextCursor,
-		"histogram":  toHistogramDTOs(page.Histogram),
+	writeAPIJSON(w, http.StatusOK, AccessLogPageDTO{
+		Items:      items,
+		Total:      page.Total,
+		Page:       page.Page,
+		PageSize:   page.PageSize,
+		TotalPages: page.TotalPages,
+		NextCursor: page.NextCursor,
+		Histogram:  toHistogramDTOs(page.Histogram),
+		Top:        page.Top,
+		Facets:     page.Facets,
 	})
 }
 
 func parseAccessLogFilter(r *http.Request) storage.AccessLogFilter {
 	q := r.URL.Query()
-	limit, cursor := parsePageParams(r)
+	page, pageSize, cursor := parsePaginationParams(r)
 	buckets, _ := strconv.Atoi(q.Get("buckets"))
+	fromMs, toMs := parseTimeWindow(q)
+	changed, changedOnly := parseChangedFilter(q)
 
-	fromMs, _ := strconv.ParseInt(coalesceStr(q.Get("from"), q.Get("fromMs")), 10, 64)
-	toMs, _ := strconv.ParseInt(coalesceStr(q.Get("to"), q.Get("toMs")), 10, 64)
-	if fromMs <= 0 {
-		fromMs = rangeParamToFromMs(q.Get("range"))
+	ips := parseCSVOrRepeat(q, "ip")
+	clientIPs := parseCSVOrRepeat(q, "clientIp", "client_ip")
+	var clientIP string
+	if len(clientIPs) == 1 {
+		clientIP = clientIPs[0]
+	} else if len(clientIPs) > 1 {
+		ips = append(ips, clientIPs...)
 	}
 
-	statusParam := strings.ToLower(strings.TrimSpace(q.Get("status")))
-	errorsOnly := parseBoolParam(coalesceStr(q.Get("errors"), q.Get("errorsOnly"))) ||
-		statusParam == "error" || statusParam == "errors" || statusParam == "4xx"
-
 	return storage.AccessLogFilter{
-		FromMs:      fromMs,
-		ToMs:        toMs,
-		Kind:        strings.TrimSpace(q.Get("kind")),
-		IAM:         strings.TrimSpace(q.Get("iam")),
-		ClientIP:    strings.TrimSpace(coalesceStr(q.Get("clientIp"), q.Get("client_ip"))),
-		Query:       strings.TrimSpace(coalesceStr(q.Get("q"), q.Get("query"))),
-		ChangedOnly: parseBoolParam(coalesceStr(q.Get("changed"), q.Get("changedOnly"))),
-		ErrorsOnly:  errorsOnly,
-		Limit:       limit,
-		Cursor:      cursor,
-		Buckets:     buckets,
+		FromMs:        fromMs,
+		ToMs:          toMs,
+		ClientIP:      clientIP,
+		Query:         strings.TrimSpace(coalesceStr(q.Get("q"), q.Get("query"))),
+		ChangedOnly:   changedOnly,
+		ErrorsOnly:    parseBoolParam(coalesceStr(q.Get("errors"), q.Get("errorsOnly"))),
+		Cursor:        cursor,
+		Buckets:       buckets,
+		Endpoints:     parseCSVOrRepeat(q, "endpoint", "kind"),
+		IAMs:          parseCSVOrRepeat(q, "iam"),
+		Methods:       parseCSVOrRepeat(q, "method"),
+		Statuses:      parseCSVOrRepeat(q, "status"),
+		IPs:           ips,
+		UserAgents:    parseRepeatValues(q, "userAgent", "user_agent", "ua"),
+		Changed:       changed,
+		Page:          page,
+		PageSize:      pageSize,
+		View:          strings.ToLower(strings.TrimSpace(q.Get("view"))),
+		IncludeFacets: parseBoolParam(q.Get("facets")),
 	}
 }
 
@@ -1897,7 +1951,7 @@ func rangeParamToFromMs(raw string) int64 {
 
 func (s *Server) handleAPIIPHistory(w http.ResponseWriter, r *http.Request) {
 	iam := strings.TrimSpace(r.URL.Query().Get("iam"))
-	limit, cursor := parsePageParams(r)
+	pageNum, pageSize, cursor := parsePaginationParams(r)
 
 	var members []string
 	if iam != "" {
@@ -1906,36 +1960,33 @@ func (s *Server) handleAPIIPHistory(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	items, nextCursor, err := s.db.QueryIPHistory(r.Context(), iam, members, limit, cursor)
+	page, err := s.db.QueryIPHistoryPage(r.Context(), iam, members, pageNum, pageSize, cursor)
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "failed to query ip history")
 		return
 	}
 
-	writeAPIJSON(w, http.StatusOK, map[string]any{
-		"items":      toIPChangeDTOs(items),
-		"nextCursor": nextCursor,
+	writeAPIJSON(w, http.StatusOK, IPHistoryPageDTO{
+		Items:      toIPChangeDTOs(page.Items),
+		Total:      page.Total,
+		Page:       page.Page,
+		PageSize:   page.PageSize,
+		TotalPages: page.TotalPages,
+		NextCursor: page.NextCursor,
 	})
 }
 
 func (s *Server) handleAPIAuditLogs(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	limit, cursor := parsePageParams(r)
-
-	entries, nextCursor, err := s.db.QueryAuditLogs(r.Context(), storage.AuditLogFilter{
-		Category: strings.TrimSpace(q.Get("category")),
-		Query:    strings.TrimSpace(coalesceStr(q.Get("q"), q.Get("query"))),
-		Limit:    limit,
-		Cursor:   cursor,
-	})
+	filter := parseAuditLogFilter(r)
+	page, err := s.db.QueryAuditLogsPage(r.Context(), filter)
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "failed to query audit logs")
 		return
 	}
 
-	items := make([]AuditLogDTO, 0, len(entries))
-	for i := range entries {
-		e := &entries[i]
+	items := make([]AuditLogDTO, 0, len(page.Items))
+	for i := range page.Items {
+		e := &page.Items[i]
 		items = append(items, AuditLogDTO{
 			ID:         e.ID,
 			ActorSub:   e.ActorSub,
@@ -1950,10 +2001,38 @@ func (s *Server) handleAPIAuditLogs(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	writeAPIJSON(w, http.StatusOK, map[string]any{
-		"items":      items,
-		"nextCursor": nextCursor,
+	writeAPIJSON(w, http.StatusOK, AuditLogPageDTO{
+		Items:      items,
+		Total:      page.Total,
+		Page:       page.Page,
+		PageSize:   page.PageSize,
+		TotalPages: page.TotalPages,
+		NextCursor: page.NextCursor,
+		Top:        page.Top,
+		Facets:     page.Facets,
 	})
+}
+
+func parseAuditLogFilter(r *http.Request) storage.AuditLogFilter {
+	q := r.URL.Query()
+	page, pageSize, cursor := parsePaginationParams(r)
+	fromMs, toMs := parseTimeWindow(q)
+
+	return storage.AuditLogFilter{
+		FromMs:        fromMs,
+		ToMs:          toMs,
+		Categories:    parseCSVOrRepeat(q, "category"),
+		Actions:       parseCSVOrRepeat(q, "action"),
+		Actors:        parseCSVOrRepeat(q, "actor"),
+		Targets:       parseCSVOrRepeat(q, "target"),
+		IPs:           parseCSVOrRepeat(q, "ip"),
+		Query:         strings.TrimSpace(coalesceStr(q.Get("q"), q.Get("query"))),
+		Page:          page,
+		PageSize:      pageSize,
+		Cursor:        cursor,
+		View:          strings.ToLower(strings.TrimSpace(q.Get("view"))),
+		IncludeFacets: parseBoolParam(q.Get("facets")),
+	}
 }
 
 func (s *Server) handleAPIGetSettings(w http.ResponseWriter, r *http.Request) {
@@ -3312,11 +3391,86 @@ func parsePathID(r *http.Request, param string) (int64, error) {
 	return id, nil
 }
 
-func parsePageParams(r *http.Request) (limit int, cursor int64) {
+func parsePaginationParams(r *http.Request) (page, pageSize int, cursor int64) {
 	q := r.URL.Query()
-	limit, _ = strconv.Atoi(q.Get("limit"))
+	page, _ = strconv.Atoi(q.Get("page"))
+	if rawSize := strings.TrimSpace(q.Get("pageSize")); rawSize != "" {
+		pageSize, _ = strconv.Atoi(rawSize)
+	}
+	if pageSize <= 0 {
+		if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+			pageSize, _ = strconv.Atoi(rawLimit)
+		}
+	}
 	cursor, _ = strconv.ParseInt(q.Get("cursor"), 10, 64)
-	return limit, cursor
+	return page, pageSize, cursor
+}
+
+func parseTimeWindow(q url.Values) (fromMs, toMs int64) {
+	fromMs, _ = strconv.ParseInt(coalesceStr(q.Get("from"), q.Get("fromMs")), 10, 64)
+	toMs, _ = strconv.ParseInt(coalesceStr(q.Get("to"), q.Get("toMs")), 10, 64)
+	if fromMs <= 0 {
+		fromMs = rangeParamToFromMs(q.Get("range"))
+	}
+	return fromMs, toMs
+}
+
+func parseCSVOrRepeat(q url.Values, keys ...string) []string {
+	return collectQueryValues(q, true, keys...)
+}
+
+func parseRepeatValues(q url.Values, keys ...string) []string {
+	return collectQueryValues(q, false, keys...)
+}
+
+func collectQueryValues(q url.Values, splitComma bool, keys ...string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	for _, key := range keys {
+		for _, raw := range q[key] {
+			if !splitComma {
+				v := strings.TrimSpace(raw)
+				if v != "" && !seen[v] {
+					seen[v] = true
+					out = append(out, v)
+				}
+				continue
+			}
+			for _, part := range strings.Split(raw, ",") {
+				v := strings.TrimSpace(part)
+				if v != "" && !seen[v] {
+					seen[v] = true
+					out = append(out, v)
+				}
+			}
+		}
+	}
+	return out
+}
+
+func parseChangedFilter(q url.Values) (changed *bool, changedOnly bool) {
+	vals := parseCSVOrRepeat(q, "changed")
+	var sawTrue, sawFalse bool
+	for _, raw := range vals {
+		switch strings.ToLower(raw) {
+		case "1", "true", "yes":
+			sawTrue = true
+		case "0", "false", "no":
+			sawFalse = true
+		}
+	}
+	if sawTrue && !sawFalse {
+		v := true
+		return &v, false
+	}
+	if sawFalse && !sawTrue {
+		v := false
+		return &v, false
+	}
+	if !sawTrue && !sawFalse && parseBoolParam(q.Get("changedOnly")) {
+		return nil, true
+	}
+	return nil, false
 }
 
 func parseBoolParam(raw string) bool {

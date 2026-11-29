@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"math"
+	"net"
 	"strconv"
 	"strings"
 	"time"
@@ -11,7 +13,10 @@ import (
 
 const (
 	defaultPageLimit  = 50
+	maxPageSize       = 200
 	maxPageLimit      = 500
+	maxTopItems       = 15
+	maxFacetItems     = 20
 	defaultBuckets    = 24
 	maxBuckets        = 120
 	pruneBatchSize    = 5000
@@ -115,42 +120,53 @@ func (db *DB) QueryIPHistory(
 	limit int,
 	cursor int64,
 ) ([]IPHistoryWithDeliveries, int64, error) {
-	limit = clampLimit(limit)
+	page, err := db.QueryIPHistoryPage(ctx, iam, members, 1, limit, cursor)
+	if err != nil {
+		return nil, 0, err
+	}
+	return page.Items, page.NextCursor, nil
+}
 
-	var conds []string
-	var args []any
-
-	if len(members) > 0 {
-		placeholders := make([]string, len(members))
-		for i, m := range members {
-			placeholders[i] = "?"
-			args = append(args, m)
-		}
-		conds = append(conds, "iam IN ("+strings.Join(placeholders, ",")+")")
-	} else if iam != "" {
-		conds = append(conds, "iam = ?")
-		args = append(args, iam)
+// QueryIPHistoryPage returns offset- or cursor-paginated ip_history entries hydrated with deliveries alongside totals.
+func (db *DB) QueryIPHistoryPage(
+	ctx context.Context,
+	iam string,
+	members []string,
+	page, pageSize int,
+	cursor int64,
+) (IPHistoryPage, error) {
+	baseConds, baseArgs := buildIPHistoryConds(iam, members)
+	total, err := db.countRows(ctx, "ip_history", baseConds, baseArgs)
+	if err != nil {
+		return IPHistoryPage{}, err
+	}
+	bounds := clampPagination(page, pageSize, 0, total)
+	if total == 0 {
+		return IPHistoryPage{
+			Items:      []IPHistoryWithDeliveries{},
+			Total:      0,
+			Page:       bounds.page,
+			PageSize:   bounds.pageSize,
+			TotalPages: 0,
+		}, nil
 	}
 
-	if cursor > 0 {
-		cClause, cArgs, cErr := db.cursorClause(ctx, "ip_history", cursor)
-		if cErr != nil {
-			return nil, 0, cErr
-		}
-		conds = append(conds, cClause)
-		args = append(args, cArgs...)
+	query, args, err := db.preparePagedQuery(
+		ctx,
+		"ip_history",
+		`SELECT id, iam, old_ip, new_ip, source, client_ip, created_at FROM ip_history`,
+		baseConds,
+		baseArgs,
+		bounds,
+		cursor,
+	)
+	if err != nil {
+		return IPHistoryPage{}, err
 	}
-
-	query := `SELECT id, iam, old_ip, new_ip, source, client_ip, created_at FROM ip_history`
-	if len(conds) > 0 {
-		query += " WHERE " + strings.Join(conds, " AND ")
-	}
-	query += " ORDER BY created_at DESC, id DESC LIMIT ?"
-	args = append(args, limit+1)
 
 	rows, err := db.sql.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, 0, err
+		return IPHistoryPage{}, err
 	}
 	defer func() { _ = rows.Close() }()
 
@@ -158,7 +174,7 @@ func (db *DB) QueryIPHistory(
 	for rows.Next() {
 		var h IPHistoryEntry
 		if scanErr := rows.Scan(&h.ID, &h.IAM, &h.OldIP, &h.NewIP, &h.Source, &h.ClientIP, &h.CreatedAt); scanErr != nil {
-			return nil, 0, scanErr
+			return IPHistoryPage{}, scanErr
 		}
 		items = append(items, IPHistoryWithDeliveries{
 			IPHistoryEntry: h,
@@ -166,20 +182,44 @@ func (db *DB) QueryIPHistory(
 		})
 	}
 	if rowsErr := rows.Err(); rowsErr != nil {
-		return nil, 0, rowsErr
+		return IPHistoryPage{}, rowsErr
 	}
 	_ = rows.Close()
 
 	var nextCursor int64
-	if len(items) > limit {
-		items = items[:limit]
-		nextCursor = items[limit-1].ID
+	if len(items) > bounds.pageSize {
+		items = items[:bounds.pageSize]
+		nextCursor = items[bounds.pageSize-1].ID
 	}
 
 	if hydErr := db.hydrateHistoryDeliveries(ctx, items); hydErr != nil {
-		return nil, 0, hydErr
+		return IPHistoryPage{}, hydErr
 	}
-	return items, nextCursor, nil
+	return IPHistoryPage{
+		Items:      items,
+		Total:      total,
+		Page:       bounds.page,
+		PageSize:   bounds.pageSize,
+		TotalPages: bounds.totalPages,
+		NextCursor: nextCursor,
+	}, nil
+}
+
+func buildIPHistoryConds(iam string, members []string) (conds []string, args []any) {
+	if len(members) > 0 {
+		placeholders := make([]string, len(members))
+		for i, m := range members {
+			placeholders[i] = "?"
+			args = append(args, m)
+		}
+		conds = append(conds, "iam IN ("+strings.Join(placeholders, ",")+")")
+		return conds, args
+	}
+	if iam != "" {
+		conds = append(conds, "iam = ?")
+		args = append(args, iam)
+	}
+	return conds, args
 }
 
 func (db *DB) hydrateHistoryDeliveries(ctx context.Context, items []IPHistoryWithDeliveries) error {
@@ -268,36 +308,83 @@ func (db *DB) BatchInsertAccessLogs(ctx context.Context, entries []AccessLogEntr
 	return tx.Commit()
 }
 
-// QueryAccessLogs returns filtered access log items with keyset pagination and a time-bucketed histogram.
+// QueryAccessLogs returns filtered access log items with offset or keyset pagination,
+// a time-bucketed histogram, and optional Top breakdowns and autocomplete facets.
 //
 //nolint:gocritic // hugeParam: value semantics match storage API contract.
 func (db *DB) QueryAccessLogs(ctx context.Context, filter AccessLogFilter) (AccessLogPage, error) {
-	limit := clampLimit(filter.Limit)
 	buckets := clampBuckets(filter.Buckets)
-
 	baseConds, baseArgs := buildAccessFilterConds(&filter)
 
-	itemConds := append([]string{}, baseConds...)
-	itemArgs := append([]any{}, baseArgs...)
-	if filter.Cursor > 0 {
-		cClause, cArgs, cErr := db.cursorClause(ctx, "access_logs", filter.Cursor)
-		if cErr != nil {
-			return AccessLogPage{}, cErr
-		}
-		itemConds = append(itemConds, cClause)
-		itemArgs = append(itemArgs, cArgs...)
-	}
-
-	query := `SELECT id, kind, method, path, iam, client_ip, result_ip, status_code, changed, duration_us, user_agent, created_at FROM access_logs`
-	if len(itemConds) > 0 {
-		query += " WHERE " + strings.Join(itemConds, " AND ")
-	}
-	query += " ORDER BY created_at DESC, id DESC LIMIT ?"
-	itemArgs = append(itemArgs, limit+1)
-
-	rows, err := db.sql.QueryContext(ctx, query, itemArgs...)
+	total, err := db.countRows(ctx, "access_logs", baseConds, baseArgs)
 	if err != nil {
 		return AccessLogPage{}, err
+	}
+	bounds := clampPagination(filter.Page, filter.PageSize, filter.Limit, total)
+
+	hist, err := db.queryAccessHistogram(ctx, filter.FromMs, filter.ToMs, buckets, baseConds, baseArgs)
+	if err != nil {
+		return AccessLogPage{}, err
+	}
+
+	page := AccessLogPage{
+		Items:      []AccessLogEntry{},
+		Total:      total,
+		Page:       bounds.page,
+		PageSize:   bounds.pageSize,
+		TotalPages: bounds.totalPages,
+		Histogram:  hist,
+	}
+
+	if strings.EqualFold(strings.TrimSpace(filter.View), "top") {
+		top, topErr := db.queryAccessTop(ctx, total, baseConds, baseArgs)
+		if topErr != nil {
+			return AccessLogPage{}, topErr
+		}
+		page.Top = top
+	} else if total > 0 {
+		items, nextCursor, fetchErr := db.fetchAccessLogItems(ctx, baseConds, baseArgs, bounds, filter.Cursor)
+		if fetchErr != nil {
+			return AccessLogPage{}, fetchErr
+		}
+		page.Items = items
+		page.NextCursor = nextCursor
+	}
+
+	if filter.IncludeFacets {
+		facets, facetErr := db.queryAccessFacets(ctx, filter.FromMs, filter.ToMs)
+		if facetErr != nil {
+			return AccessLogPage{}, facetErr
+		}
+		page.Facets = facets
+	}
+
+	return page, nil
+}
+
+func (db *DB) fetchAccessLogItems(
+	ctx context.Context,
+	baseConds []string,
+	baseArgs []any,
+	bounds pageBounds,
+	cursor int64,
+) ([]AccessLogEntry, int64, error) {
+	query, args, err := db.preparePagedQuery(
+		ctx,
+		"access_logs",
+		`SELECT id, kind, method, path, iam, client_ip, result_ip, status_code, changed, duration_us, user_agent, created_at FROM access_logs`,
+		baseConds,
+		baseArgs,
+		bounds,
+		cursor,
+	)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	rows, err := db.sql.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, 0, err
 	}
 	defer func() { _ = rows.Close() }()
 
@@ -319,43 +406,26 @@ func (db *DB) QueryAccessLogs(ctx context.Context, filter AccessLogFilter) (Acce
 			&e.UserAgent,
 			&e.CreatedAt,
 		); scanErr != nil {
-			return AccessLogPage{}, scanErr
+			return nil, 0, scanErr
 		}
 		e.Changed = changedInt != 0
 		items = append(items, e)
 	}
 	if rowsErr := rows.Err(); rowsErr != nil {
-		return AccessLogPage{}, rowsErr
+		return nil, 0, rowsErr
 	}
 	_ = rows.Close()
 
 	var nextCursor int64
-	if len(items) > limit {
-		items = items[:limit]
-		nextCursor = items[limit-1].ID
+	if len(items) > bounds.pageSize {
+		items = items[:bounds.pageSize]
+		nextCursor = items[bounds.pageSize-1].ID
 	}
-
-	hist, err := db.queryAccessHistogram(ctx, filter.FromMs, filter.ToMs, buckets, baseConds, baseArgs)
-	if err != nil {
-		return AccessLogPage{}, err
-	}
-
-	return AccessLogPage{
-		Items:      items,
-		NextCursor: nextCursor,
-		Histogram:  hist,
-	}, nil
+	return items, nextCursor, nil
 }
 
 func buildAccessFilterConds(f *AccessLogFilter) (conds []string, args []any) {
-	if f.FromMs > 0 {
-		conds = append(conds, "created_at >= ?")
-		args = append(args, f.FromMs)
-	}
-	if f.ToMs > 0 {
-		conds = append(conds, "created_at <= ?")
-		args = append(args, f.ToMs)
-	}
+	conds, args = buildTimeConds(f.FromMs, f.ToMs)
 	if f.Kind != "" {
 		conds = append(conds, "kind = ?")
 		args = append(args, f.Kind)
@@ -368,18 +438,193 @@ func buildAccessFilterConds(f *AccessLogFilter) (conds []string, args []any) {
 		conds = append(conds, "client_ip = ?")
 		args = append(args, f.ClientIP)
 	}
-	if f.ChangedOnly {
-		conds = append(conds, "changed = 1")
-	}
+	appendAccessChangedCond(&conds, f.Changed, f.ChangedOnly)
 	if f.ErrorsOnly {
 		conds = append(conds, "status_code >= 400")
 	}
+	appendOrGroup(&conds, &args, f.Endpoints, buildEndpointCond)
+	appendExactOrGroup(&conds, &args, "iam", f.IAMs, false)
+	appendExactOrGroup(&conds, &args, "method", f.Methods, true)
+	appendOrGroup(&conds, &args, f.Statuses, buildStatusCond)
+	appendOrGroup(&conds, &args, f.IPs, buildAccessIPCond)
+	appendOrGroup(&conds, &args, f.UserAgents, buildUserAgentCond)
 	if f.Query != "" {
 		pat := "%" + escapeLike(f.Query) + "%"
-		conds = append(conds, `(iam LIKE ? ESCAPE '\' OR client_ip LIKE ? ESCAPE '\' OR result_ip LIKE ? ESCAPE '\' OR path LIKE ? ESCAPE '\')`)
-		args = append(args, pat, pat, pat, pat)
+		conds = append(conds, `(iam LIKE ? ESCAPE '\' OR client_ip LIKE ? ESCAPE '\' OR result_ip LIKE ? ESCAPE '\' OR path LIKE ? ESCAPE '\' OR user_agent LIKE ? ESCAPE '\')`)
+		args = append(args, pat, pat, pat, pat, pat)
 	}
 	return conds, args
+}
+
+func appendAccessChangedCond(conds *[]string, changed *bool, changedOnly bool) {
+	if changed != nil {
+		if *changed {
+			*conds = append(*conds, "changed = 1")
+		} else {
+			*conds = append(*conds, "changed = 0")
+		}
+		return
+	}
+	if changedOnly {
+		*conds = append(*conds, "changed = 1")
+	}
+}
+
+func buildEndpointCond(raw string) (clause string, args []any, ok bool) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return "", nil, false
+	}
+	switch strings.ToLower(v) {
+	case "iam", "/iam":
+		return "kind = ?", []any{"iam"}, true
+	case "whois", "/whois":
+		return "kind = ?", []any{"whois"}, true
+	case "whoami", "/whoami":
+		return "kind = ?", []any{"whoami"}, true
+	case "whoami_headers", "/whoami/headers", "whoami/headers":
+		return "kind = ?", []any{"whoami_headers"}, true
+	default:
+		return `path LIKE ? ESCAPE '\'`, []any{"%" + escapeLike(v) + "%"}, true
+	}
+}
+
+func buildStatusCond(raw string) (clause string, args []any, ok bool) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return "", nil, false
+	}
+	if s == "error" || s == "errors" {
+		return "status_code >= 400", nil, true
+	}
+	if len(s) == 3 && s[0] >= '1' && s[0] <= '5' && s[1:] == "xx" {
+		base := int(s[0]-'0') * 100
+		return "status_code BETWEEN ? AND ?", []any{base, base + 99}, true
+	}
+	if code, err := strconv.Atoi(s); err == nil && code > 0 {
+		return "status_code = ?", []any{code}, true
+	}
+	return "1 = 0", nil, true
+}
+
+func buildAccessIPCond(raw string) (clause string, args []any, ok bool) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return "", nil, false
+	}
+	if parsed := net.ParseIP(v); parsed != nil {
+		canon := parsed.String()
+		if canon != v {
+			return "(client_ip = ? OR client_ip = ? OR result_ip = ? OR result_ip = ?)", []any{v, canon, v, canon}, true
+		}
+		return "(client_ip = ? OR result_ip = ?)", []any{v, v}, true
+	}
+	pat := "%" + escapeLike(v) + "%"
+	return `(client_ip LIKE ? ESCAPE '\' OR result_ip LIKE ? ESCAPE '\')`, []any{pat, pat}, true
+}
+
+func buildUserAgentCond(raw string) (clause string, args []any, ok bool) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return "", nil, false
+	}
+	pat := "%" + escapeLike(strings.ToLower(v)) + "%"
+	return `LOWER(user_agent) LIKE ? ESCAPE '\'`, []any{pat}, true
+}
+
+func (db *DB) queryAccessTop(ctx context.Context, total int64, baseConds []string, baseArgs []any) (*TopBreakdown, error) {
+	specs := []topGroupSpec{
+		{
+			groupKey:  "endpoints",
+			selectCol: "kind",
+			nonEmpty:  "kind != ''",
+			filterKey: "endpoint",
+			labelFn:   accessEndpointLabel,
+		},
+		{
+			groupKey:  "iams",
+			selectCol: "iam",
+			nonEmpty:  "iam != ''",
+			filterKey: "iam",
+		},
+		{
+			groupKey:  "clientIps",
+			selectCol: "client_ip",
+			nonEmpty:  "client_ip != ''",
+			filterKey: "ip",
+		},
+		{
+			groupKey:  "statuses",
+			selectCol: "CAST(status_code AS TEXT)",
+			groupCol:  "status_code",
+			orderCol:  "status_code",
+			filterKey: "status",
+		},
+		{
+			groupKey:  "userAgents",
+			selectCol: "user_agent",
+			nonEmpty:  "user_agent != ''",
+			filterKey: "user-agent",
+		},
+	}
+	return db.queryTopGroups(ctx, "access_logs", total, baseConds, baseArgs, specs)
+}
+
+func accessEndpointLabel(kind string) string {
+	switch kind {
+	case "iam":
+		return "/iam"
+	case "whois":
+		return "/whois"
+	case "whoami":
+		return "/whoami"
+	case "whoami_headers":
+		return "/whoami/headers"
+	default:
+		return kind
+	}
+}
+
+func (db *DB) queryAccessFacets(ctx context.Context, fromMs, toMs int64) (map[string][]string, error) {
+	timeConds, timeArgs := buildTimeConds(fromMs, toMs)
+	specs := []facetSpec{
+		{key: "iam", selectCol: "iam", groupCol: "iam", nonEmpty: "iam != ''"},
+		{key: "method", selectCol: "method", groupCol: "method", nonEmpty: "method != ''"},
+		{key: "status", selectCol: "CAST(status_code AS TEXT)", groupCol: "status_code", orderCol: "status_code"},
+		{key: "user-agent", selectCol: "user_agent", groupCol: "user_agent", nonEmpty: "user_agent != ''"},
+	}
+
+	facets, err := db.queryFacetSpecs(ctx, "access_logs", timeConds, timeArgs, specs)
+	if err != nil {
+		return nil, err
+	}
+	ips, err := db.queryAccessIPFacets(ctx, timeConds, timeArgs)
+	if err != nil {
+		return nil, err
+	}
+	facets["ip"] = ips
+	return facets, nil
+}
+
+func (db *DB) queryAccessIPFacets(ctx context.Context, timeConds []string, timeArgs []any) ([]string, error) {
+	clientConds := append(append([]string{}, timeConds...), "client_ip != ''")
+	resultConds := append(append([]string{}, timeConds...), "result_ip != ''")
+
+	query := `SELECT ip_val, SUM(c) AS total_c FROM (
+		SELECT client_ip AS ip_val, COUNT(*) AS c FROM access_logs WHERE ` + strings.Join(clientConds, " AND ") + ` GROUP BY client_ip
+		UNION ALL
+		SELECT result_ip AS ip_val, COUNT(*) AS c FROM access_logs WHERE ` + strings.Join(resultConds, " AND ") + ` GROUP BY result_ip
+	)
+	GROUP BY ip_val
+	ORDER BY total_c DESC, ip_val ASC
+	LIMIT ?`
+
+	args := make([]any, 0, len(timeArgs)*2+1)
+	args = append(args, timeArgs...)
+	args = append(args, timeArgs...)
+	args = append(args, maxFacetItems)
+
+	return db.queryFacetStrings(ctx, query, args)
 }
 
 func (db *DB) resolveHistogramWindow(
@@ -521,36 +766,82 @@ func (db *DB) InsertAuditLog(ctx context.Context, entry AuditLogEntry) error {
 }
 
 // QueryAuditLogs returns filtered audit_logs rows ordered newest-first with cursor pagination.
+//
+//nolint:gocritic // hugeParam: value semantics match storage API contract.
 func (db *DB) QueryAuditLogs(ctx context.Context, filter AuditLogFilter) ([]AuditLogEntry, int64, error) {
-	limit := clampLimit(filter.Limit)
-
-	var conds []string
-	var args []any
-
-	if filter.Category != "" {
-		conds = append(conds, "category = ?")
-		args = append(args, filter.Category)
+	page, err := db.QueryAuditLogsPage(ctx, filter)
+	if err != nil {
+		return nil, 0, err
 	}
-	if filter.Query != "" {
-		pat := "%" + escapeLike(filter.Query) + "%"
-		conds = append(conds, `(summary LIKE ? ESCAPE '\' OR action LIKE ? ESCAPE '\' OR target LIKE ? ESCAPE '\' OR actor_email LIKE ? ESCAPE '\' OR ip LIKE ? ESCAPE '\')`)
-		args = append(args, pat, pat, pat, pat, pat)
+	return page.Items, page.NextCursor, nil
+}
+
+// QueryAuditLogsPage returns filtered audit_logs rows with offset or keyset pagination,
+// total counts, and optional Top breakdowns and autocomplete facets.
+//
+//nolint:gocritic // hugeParam: value semantics match storage API contract.
+func (db *DB) QueryAuditLogsPage(ctx context.Context, filter AuditLogFilter) (AuditLogPage, error) {
+	baseConds, baseArgs := buildAuditFilterConds(&filter)
+
+	total, err := db.countRows(ctx, "audit_logs", baseConds, baseArgs)
+	if err != nil {
+		return AuditLogPage{}, err
 	}
-	if filter.Cursor > 0 {
-		cClause, cArgs, cErr := db.cursorClause(ctx, "audit_logs", filter.Cursor)
-		if cErr != nil {
-			return nil, 0, cErr
+	bounds := clampPagination(filter.Page, filter.PageSize, filter.Limit, total)
+
+	page := AuditLogPage{
+		Items:      []AuditLogEntry{},
+		Total:      total,
+		Page:       bounds.page,
+		PageSize:   bounds.pageSize,
+		TotalPages: bounds.totalPages,
+	}
+
+	if strings.EqualFold(strings.TrimSpace(filter.View), "top") {
+		top, topErr := db.queryAuditTop(ctx, total, baseConds, baseArgs)
+		if topErr != nil {
+			return AuditLogPage{}, topErr
 		}
-		conds = append(conds, cClause)
-		args = append(args, cArgs...)
+		page.Top = top
+	} else if total > 0 {
+		items, nextCursor, fetchErr := db.fetchAuditLogItems(ctx, baseConds, baseArgs, bounds, filter.Cursor)
+		if fetchErr != nil {
+			return AuditLogPage{}, fetchErr
+		}
+		page.Items = items
+		page.NextCursor = nextCursor
 	}
 
-	query := `SELECT id, actor_sub, actor_email, category, action, target, summary, ip, user_agent, created_at FROM audit_logs`
-	if len(conds) > 0 {
-		query += " WHERE " + strings.Join(conds, " AND ")
+	if filter.IncludeFacets {
+		facets, facetErr := db.queryAuditFacets(ctx, filter.FromMs, filter.ToMs)
+		if facetErr != nil {
+			return AuditLogPage{}, facetErr
+		}
+		page.Facets = facets
 	}
-	query += " ORDER BY created_at DESC, id DESC LIMIT ?"
-	args = append(args, limit+1)
+
+	return page, nil
+}
+
+func (db *DB) fetchAuditLogItems(
+	ctx context.Context,
+	baseConds []string,
+	baseArgs []any,
+	bounds pageBounds,
+	cursor int64,
+) ([]AuditLogEntry, int64, error) {
+	query, args, err := db.preparePagedQuery(
+		ctx,
+		"audit_logs",
+		`SELECT id, actor_sub, actor_email, category, action, target, summary, ip, user_agent, created_at FROM audit_logs`,
+		baseConds,
+		baseArgs,
+		bounds,
+		cursor,
+	)
+	if err != nil {
+		return nil, 0, err
+	}
 
 	rows, err := db.sql.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -583,11 +874,104 @@ func (db *DB) QueryAuditLogs(ctx context.Context, filter AuditLogFilter) ([]Audi
 	_ = rows.Close()
 
 	var nextCursor int64
-	if len(items) > limit {
-		items = items[:limit]
-		nextCursor = items[limit-1].ID
+	if len(items) > bounds.pageSize {
+		items = items[:bounds.pageSize]
+		nextCursor = items[bounds.pageSize-1].ID
 	}
 	return items, nextCursor, nil
+}
+
+func buildAuditFilterConds(f *AuditLogFilter) (conds []string, args []any) {
+	conds, args = buildTimeConds(f.FromMs, f.ToMs)
+	if f.Category != "" {
+		conds = append(conds, "category = ?")
+		args = append(args, f.Category)
+	}
+	appendExactOrGroup(&conds, &args, "category", f.Categories, false)
+	appendExactOrGroup(&conds, &args, "action", f.Actions, false)
+	appendOrGroup(&conds, &args, f.Actors, buildAuditActorCond)
+	appendExactOrGroup(&conds, &args, "target", f.Targets, false)
+	appendOrGroup(&conds, &args, f.IPs, buildAuditIPCond)
+	if f.Query != "" {
+		pat := "%" + escapeLike(f.Query) + "%"
+		conds = append(conds, `(summary LIKE ? ESCAPE '\' OR action LIKE ? ESCAPE '\' OR target LIKE ? ESCAPE '\' OR actor_email LIKE ? ESCAPE '\' OR actor_sub LIKE ? ESCAPE '\' OR ip LIKE ? ESCAPE '\')`)
+		args = append(args, pat, pat, pat, pat, pat, pat)
+	}
+	return conds, args
+}
+
+func buildAuditActorCond(raw string) (clause string, args []any, ok bool) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return "", nil, false
+	}
+	if strings.EqualFold(v, "system") {
+		return "((actor_email = '' AND actor_sub = '') OR LOWER(actor_email) = 'system' OR LOWER(actor_sub) = 'system')", nil, true
+	}
+	return "(LOWER(actor_email) = LOWER(?) OR actor_sub = ?)", []any{v, v}, true
+}
+
+func buildAuditIPCond(raw string) (clause string, args []any, ok bool) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return "", nil, false
+	}
+	if parsed := net.ParseIP(v); parsed != nil {
+		canon := parsed.String()
+		if canon != v {
+			return "(ip = ? OR ip = ?)", []any{v, canon}, true
+		}
+		return "ip = ?", []any{v}, true
+	}
+	return `ip LIKE ? ESCAPE '\'`, []any{"%" + escapeLike(v) + "%"}, true
+}
+
+func (db *DB) queryAuditTop(ctx context.Context, total int64, baseConds []string, baseArgs []any) (*TopBreakdown, error) {
+	specs := []topGroupSpec{
+		{
+			groupKey:  "categories",
+			selectCol: "category",
+			nonEmpty:  "category != ''",
+			filterKey: "category",
+		},
+		{
+			groupKey:  "actions",
+			selectCol: "action",
+			nonEmpty:  "action != ''",
+			filterKey: "action",
+		},
+		{
+			groupKey:  "actors",
+			selectCol: "COALESCE(NULLIF(actor_email, ''), NULLIF(actor_sub, ''), 'system')",
+			groupCol:  "val",
+			orderCol:  "val",
+			filterKey: "actor",
+		},
+		{
+			groupKey:  "targets",
+			selectCol: "target",
+			nonEmpty:  "target != ''",
+			filterKey: "target",
+		},
+		{
+			groupKey:  "ips",
+			selectCol: "ip",
+			nonEmpty:  "ip != ''",
+			filterKey: "ip",
+		},
+	}
+	return db.queryTopGroups(ctx, "audit_logs", total, baseConds, baseArgs, specs)
+}
+
+func (db *DB) queryAuditFacets(ctx context.Context, fromMs, toMs int64) (map[string][]string, error) {
+	timeConds, timeArgs := buildTimeConds(fromMs, toMs)
+	specs := []facetSpec{
+		{key: "action", selectCol: "action", groupCol: "action", nonEmpty: "action != ''"},
+		{key: "actor", selectCol: "COALESCE(NULLIF(actor_email, ''), NULLIF(actor_sub, ''), 'system')", groupCol: "val", orderCol: "val"},
+		{key: "target", selectCol: "target", groupCol: "target", nonEmpty: "target != ''"},
+		{key: "ip", selectCol: "ip", groupCol: "ip", nonEmpty: "ip != ''"},
+	}
+	return db.queryFacetSpecs(ctx, "audit_logs", timeConds, timeArgs, specs)
 }
 
 // OverviewStats computes KPI counts, recent transitions, recent delivery failures, and traffic buckets since sinceMs.
@@ -818,14 +1202,328 @@ func scanDeliveryLog(s rowScanner) (DeliveryLogEntry, error) {
 	return d, nil
 }
 
-func clampLimit(limit int) int {
-	if limit <= 0 {
-		return defaultPageLimit
+type pageBounds struct {
+	page       int
+	pageSize   int
+	totalPages int
+	offset     int
+}
+
+type topGroupSpec struct {
+	groupKey  string
+	selectCol string
+	groupCol  string
+	orderCol  string
+	nonEmpty  string
+	filterKey string
+	labelFn   func(string) string
+}
+
+type facetSpec struct {
+	key       string
+	selectCol string
+	groupCol  string
+	orderCol  string
+	nonEmpty  string
+}
+
+func (db *DB) countRows(ctx context.Context, table string, conds []string, args []any) (int64, error) {
+	query := "SELECT COUNT(*) FROM " + table
+	if len(conds) > 0 {
+		query += " WHERE " + strings.Join(conds, " AND ")
 	}
-	if limit > maxPageLimit {
-		return maxPageLimit
+	var total int64
+	err := db.sql.QueryRowContext(ctx, query, args...).Scan(&total)
+	return total, err
+}
+
+func (db *DB) preparePagedQuery(
+	ctx context.Context,
+	table, baseSelect string,
+	baseConds []string,
+	baseArgs []any,
+	bounds pageBounds,
+	cursor int64,
+) (query string, args []any, err error) {
+	conds := append([]string{}, baseConds...)
+	args = append([]any{}, baseArgs...)
+	if cursor > 0 {
+		cClause, cArgs, cErr := db.cursorClause(ctx, table, cursor)
+		if cErr != nil {
+			return "", nil, cErr
+		}
+		conds = append(conds, cClause)
+		args = append(args, cArgs...)
 	}
-	return limit
+
+	query = baseSelect
+	if len(conds) > 0 {
+		query += " WHERE " + strings.Join(conds, " AND ")
+	}
+	query += " ORDER BY created_at DESC, id DESC LIMIT ?"
+	args = append(args, bounds.pageSize+1)
+	if cursor <= 0 && bounds.offset > 0 {
+		query += " OFFSET ?"
+		args = append(args, bounds.offset)
+	}
+	return query, args, nil
+}
+
+func (db *DB) queryTopGroups(
+	ctx context.Context,
+	table string,
+	total int64,
+	baseConds []string,
+	baseArgs []any,
+	specs []topGroupSpec,
+) (*TopBreakdown, error) {
+	groups := make(map[string][]TopItem, len(specs))
+	for i := range specs {
+		groups[specs[i].groupKey] = []TopItem{}
+	}
+	if total <= 0 {
+		return &TopBreakdown{Total: 0, Groups: groups}, nil
+	}
+
+	for i := range specs {
+		items, err := db.queryOneTopGroup(ctx, table, total, baseConds, baseArgs, &specs[i])
+		if err != nil {
+			return nil, err
+		}
+		groups[specs[i].groupKey] = items
+	}
+	return &TopBreakdown{
+		Total:  total,
+		Groups: groups,
+	}, nil
+}
+
+func (db *DB) queryOneTopGroup(
+	ctx context.Context,
+	table string,
+	total int64,
+	baseConds []string,
+	baseArgs []any,
+	spec *topGroupSpec,
+) ([]TopItem, error) {
+	conds := append([]string{}, baseConds...)
+	if spec.nonEmpty != "" {
+		conds = append(conds, spec.nonEmpty)
+	}
+	groupBy := spec.groupCol
+	if groupBy == "" {
+		groupBy = spec.selectCol
+	}
+	orderBy := spec.orderCol
+	if orderBy == "" {
+		orderBy = groupBy
+	}
+
+	query := "SELECT " + spec.selectCol + " AS val, COUNT(*) AS c FROM " + table
+	if len(conds) > 0 {
+		query += " WHERE " + strings.Join(conds, " AND ")
+	}
+	query += " GROUP BY " + groupBy + " ORDER BY c DESC, " + orderBy + " ASC LIMIT ?"
+
+	args := append([]any{}, baseArgs...)
+	args = append(args, maxTopItems)
+
+	rows, err := db.sql.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	items := []TopItem{}
+	for rows.Next() {
+		var val string
+		var cnt int64
+		if scanErr := rows.Scan(&val, &cnt); scanErr != nil {
+			return nil, scanErr
+		}
+		var label string
+		if spec.labelFn != nil {
+			label = spec.labelFn(val)
+		}
+		items = append(items, TopItem{
+			Value:       val,
+			Label:       label,
+			FilterKey:   spec.filterKey,
+			FilterValue: val,
+			Count:       cnt,
+			Percent:     roundPercent(cnt, total),
+		})
+	}
+	return items, rows.Err()
+}
+
+func (db *DB) queryFacetSpecs(
+	ctx context.Context,
+	table string,
+	timeConds []string,
+	timeArgs []any,
+	specs []facetSpec,
+) (map[string][]string, error) {
+	facets := make(map[string][]string, len(specs)+1)
+	for i := range specs {
+		spec := &specs[i]
+		conds := append([]string{}, timeConds...)
+		if spec.nonEmpty != "" {
+			conds = append(conds, spec.nonEmpty)
+		}
+		groupBy := spec.groupCol
+		if groupBy == "" {
+			groupBy = spec.selectCol
+		}
+		orderBy := spec.orderCol
+		if orderBy == "" {
+			orderBy = groupBy
+		}
+
+		query := "SELECT " + spec.selectCol + " AS val, COUNT(*) AS c FROM " + table
+		if len(conds) > 0 {
+			query += " WHERE " + strings.Join(conds, " AND ")
+		}
+		query += " GROUP BY " + groupBy + " ORDER BY c DESC, " + orderBy + " ASC LIMIT ?"
+
+		args := append([]any{}, timeArgs...)
+		args = append(args, maxFacetItems)
+		vals, err := db.queryFacetStrings(ctx, query, args)
+		if err != nil {
+			return nil, err
+		}
+		facets[spec.key] = vals
+	}
+	return facets, nil
+}
+
+func (db *DB) queryFacetStrings(ctx context.Context, query string, args []any) ([]string, error) {
+	rows, err := db.sql.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := []string{}
+	for rows.Next() {
+		var val string
+		var cnt int64
+		if scanErr := rows.Scan(&val, &cnt); scanErr != nil {
+			return nil, scanErr
+		}
+		out = append(out, val)
+	}
+	return out, rows.Err()
+}
+
+func buildTimeConds(fromMs, toMs int64) (conds []string, args []any) {
+	if fromMs > 0 {
+		conds = append(conds, "created_at >= ?")
+		args = append(args, fromMs)
+	}
+	if toMs > 0 {
+		conds = append(conds, "created_at <= ?")
+		args = append(args, toMs)
+	}
+	return conds, args
+}
+
+func appendOrGroup(conds *[]string, args *[]any, values []string, fn func(string) (string, []any, bool)) {
+	var parts []string
+	for _, raw := range values {
+		clause, cArgs, ok := fn(raw)
+		if !ok {
+			continue
+		}
+		parts = append(parts, clause)
+		*args = append(*args, cArgs...)
+	}
+	if len(parts) == 1 {
+		*conds = append(*conds, parts[0])
+	} else if len(parts) > 1 {
+		*conds = append(*conds, "("+strings.Join(parts, " OR ")+")")
+	}
+}
+
+func appendExactOrGroup(conds *[]string, args *[]any, column string, values []string, upper bool) {
+	var clean []string
+	for _, raw := range values {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			continue
+		}
+		if upper {
+			v = strings.ToUpper(v)
+		}
+		clean = append(clean, v)
+	}
+	if len(clean) == 0 {
+		return
+	}
+	if len(clean) == 1 {
+		*conds = append(*conds, column+" = ?")
+		*args = append(*args, clean[0])
+		return
+	}
+	placeholders := make([]string, len(clean))
+	for i, v := range clean {
+		placeholders[i] = "?"
+		*args = append(*args, v)
+	}
+	*conds = append(*conds, column+" IN ("+strings.Join(placeholders, ",")+")")
+}
+
+func resolvePageSize(page, pageSize, limit int) int {
+	if pageSize > 0 {
+		if pageSize > maxPageSize {
+			return maxPageSize
+		}
+		return pageSize
+	}
+	if limit > 0 {
+		if page > 0 && limit > maxPageSize {
+			return maxPageSize
+		}
+		if limit > maxPageLimit {
+			return maxPageLimit
+		}
+		return limit
+	}
+	return defaultPageLimit
+}
+
+func clampPagination(page, pageSize, limit int, total int64) pageBounds {
+	effSize := resolvePageSize(page, pageSize, limit)
+	if total <= 0 {
+		return pageBounds{
+			page:       1,
+			pageSize:   effSize,
+			totalPages: 0,
+			offset:     0,
+		}
+	}
+	totalPages := int((total + int64(effSize) - 1) / int64(effSize))
+	effPage := page
+	if effPage < 1 {
+		effPage = 1
+	} else if effPage > totalPages {
+		effPage = totalPages
+	}
+	return pageBounds{
+		page:       effPage,
+		pageSize:   effSize,
+		totalPages: totalPages,
+		offset:     (effPage - 1) * effSize,
+	}
+}
+
+func roundPercent(count, total int64) float64 {
+	if total <= 0 {
+		return 0
+	}
+	const percentScale = 1000
+	const decimalScale = 10
+	return math.Round(float64(count)*percentScale/float64(total)) / decimalScale
 }
 
 func clampBuckets(buckets int) int {

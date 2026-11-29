@@ -180,6 +180,32 @@ type IPHistoryWithDeliveries struct {
 	Deliveries []DeliveryLogEntry `json:"deliveries"`
 }
 
+// IPHistoryPage holds a paginated slice of IP transitions with total counts and pagination metadata.
+type IPHistoryPage struct {
+	Items      []IPHistoryWithDeliveries `json:"items"`
+	Total      int64                     `json:"total"`
+	Page       int                       `json:"page"`
+	PageSize   int                       `json:"page_size"`
+	TotalPages int                       `json:"total_pages"`
+	NextCursor int64                     `json:"next_cursor"`
+}
+
+// TopItem represents a ranked aggregate entry inside a TopBreakdown group.
+type TopItem struct {
+	Value       string  `json:"value"`
+	Label       string  `json:"label,omitempty"`
+	FilterKey   string  `json:"filterKey"`
+	FilterValue string  `json:"filterValue"`
+	Count       int64   `json:"count"`
+	Percent     float64 `json:"percent"`
+}
+
+// TopBreakdown holds SQL-grouped ranked distributions across a filtered log query.
+type TopBreakdown struct {
+	Total  int64                `json:"total"`
+	Groups map[string][]TopItem `json:"groups"`
+}
+
 // AccessLogEntry represents a recorded public HTTP request (CreatedAt in Unix milliseconds).
 type AccessLogEntry struct {
 	ID         int64  `json:"id"`
@@ -196,19 +222,30 @@ type AccessLogEntry struct {
 	CreatedAt  int64  `json:"created_at"`
 }
 
-// AccessLogFilter specifies filtering, pagination, and histogram options for QueryAccessLogs.
+// AccessLogFilter specifies filtering, pagination, view, facet, and histogram options for QueryAccessLogs.
 type AccessLogFilter struct {
-	FromMs      int64
-	ToMs        int64
-	Kind        string
-	IAM         string
-	ClientIP    string
-	Query       string
-	ChangedOnly bool
-	ErrorsOnly  bool
-	Limit       int
-	Cursor      int64
-	Buckets     int
+	FromMs        int64
+	ToMs          int64
+	Kind          string
+	IAM           string
+	ClientIP      string
+	Query         string
+	ChangedOnly   bool
+	ErrorsOnly    bool
+	Limit         int
+	Cursor        int64
+	Buckets       int
+	Endpoints     []string
+	IAMs          []string
+	Methods       []string
+	Statuses      []string
+	IPs           []string
+	UserAgents    []string
+	Changed       *bool
+	Page          int
+	PageSize      int
+	View          string
+	IncludeFacets bool
 }
 
 // HistogramBucket aggregates public endpoint request counts within a time slice.
@@ -219,11 +256,17 @@ type HistogramBucket struct {
 	Whoami        int64 `json:"whoami"`
 }
 
-// AccessLogPage holds a paginated access log slice alongside its time-bucketed histogram.
+// AccessLogPage holds a paginated access log slice alongside its time-bucketed histogram, optional Top breakdown, and facets.
 type AccessLogPage struct {
-	Items      []AccessLogEntry  `json:"items"`
-	NextCursor int64             `json:"next_cursor"`
-	Histogram  []HistogramBucket `json:"histogram"`
+	Items      []AccessLogEntry    `json:"items"`
+	Total      int64               `json:"total"`
+	Page       int                 `json:"page"`
+	PageSize   int                 `json:"page_size"`
+	TotalPages int                 `json:"total_pages"`
+	NextCursor int64               `json:"next_cursor"`
+	Histogram  []HistogramBucket   `json:"histogram"`
+	Top        *TopBreakdown       `json:"top,omitempty"`
+	Facets     map[string][]string `json:"facets,omitempty"`
 }
 
 // AuditLogEntry records an authentication or administrative configuration event (CreatedAt in Unix milliseconds).
@@ -240,12 +283,35 @@ type AuditLogEntry struct {
 	CreatedAt  int64  `json:"created_at"`
 }
 
-// AuditLogFilter specifies filtering and cursor pagination options for QueryAuditLogs.
+// AuditLogFilter specifies filtering, pagination, view, and facet options for QueryAuditLogsPage and QueryAuditLogs.
 type AuditLogFilter struct {
-	Category string
-	Query    string
-	Limit    int
-	Cursor   int64
+	FromMs        int64
+	ToMs          int64
+	Category      string
+	Categories    []string
+	Actions       []string
+	Actors        []string
+	Targets       []string
+	IPs           []string
+	Query         string
+	Page          int
+	PageSize      int
+	Limit         int
+	Cursor        int64
+	View          string
+	IncludeFacets bool
+}
+
+// AuditLogPage holds a paginated audit log slice alongside totals, optional Top breakdown, and facets.
+type AuditLogPage struct {
+	Items      []AuditLogEntry     `json:"items"`
+	Total      int64               `json:"total"`
+	Page       int                 `json:"page"`
+	PageSize   int                 `json:"page_size"`
+	TotalPages int                 `json:"total_pages"`
+	NextCursor int64               `json:"next_cursor"`
+	Top        *TopBreakdown       `json:"top,omitempty"`
+	Facets     map[string][]string `json:"facets,omitempty"`
 }
 
 // Session represents an authenticated OIDC admin session (timestamps in Unix seconds).

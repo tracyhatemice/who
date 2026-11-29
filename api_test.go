@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -1442,5 +1443,221 @@ func verifyAPIValidationCases(t *testing.T, h *apiTestHarness) {
 
 	for _, rng := range []string{"1h", "7d", "30d", "all"} {
 		assertAPIStatus(t, h.doJSON(http.MethodGet, "/who/api/v1/access-logs?range="+rng+"&status=errors", nil), http.StatusOK, "access-logs range "+rng)
+	}
+}
+
+func TestLogsAndHistoryStructuredAPI(t *testing.T) {
+	ctx := context.Background()
+	h := newAPITestHarness(t, "", "")
+
+	nowMs := time.Now().UnixMilli()
+	if err := h.db.BatchInsertAccessLogs(ctx, []storage.AccessLogEntry{
+		{
+			Kind:       "iam",
+			Method:     http.MethodGet,
+			Path:       "/iam/alpha",
+			IAM:        "alpha",
+			ClientIP:   "198.51.100.1",
+			ResultIP:   "198.51.100.1",
+			StatusCode: http.StatusOK,
+			Changed:    true,
+			UserAgent:  "Mozilla/5.0 (X11; Linux x86_64, rv:120.0)",
+			CreatedAt:  nowMs - 4000,
+		},
+		{
+			Kind:       "iam",
+			Method:     http.MethodGet,
+			Path:       "/iam/alpha",
+			IAM:        "alpha",
+			ClientIP:   "198.51.100.2",
+			StatusCode: http.StatusUnauthorized,
+			UserAgent:  "OpenWrt/23.05",
+			CreatedAt:  nowMs - 3000,
+		},
+		{
+			Kind:       "iam",
+			Method:     http.MethodGet,
+			Path:       "/iam/beta",
+			IAM:        "beta",
+			ClientIP:   "198.51.100.3",
+			StatusCode: http.StatusInternalServerError,
+			UserAgent:  "curl/8.5.0",
+			CreatedAt:  nowMs - 2000,
+		},
+		{
+			Kind:       "whois",
+			Method:     http.MethodGet,
+			Path:       "/whois/beta",
+			IAM:        "beta",
+			ClientIP:   "203.0.113.9",
+			StatusCode: http.StatusNotFound,
+			UserAgent:  "curl/8.5.0",
+			CreatedAt:  nowMs - 1000,
+		},
+	}); err != nil {
+		t.Fatalf("BatchInsertAccessLogs: %v", err)
+	}
+
+	verifyAccessLogsStructuredHTTP(t, h)
+	verifyAuditLogsStructuredHTTP(ctx, t, h, nowMs)
+	verifyRecordHistoryPaginatedHTTP(ctx, t, h)
+}
+
+func verifyAccessLogsStructuredHTTP(t *testing.T, h *apiTestHarness) {
+	t.Helper()
+
+	verifyAccessLogsFilteredListHTTP(t, h)
+	verifyAccessLogsTopHTTP(t, h)
+}
+
+func verifyAccessLogsFilteredListHTTP(t *testing.T, h *apiTestHarness) {
+	t.Helper()
+
+	rec := h.doJSON(http.MethodGet, "/api/v1/access-logs?endpoint=iam&status=4xx&status=5xx&page=1&pageSize=2&facets=1", nil)
+	assertAPIStatus(t, rec, http.StatusOK, "GET /access-logs structured")
+
+	var page struct {
+		Items []struct {
+			ID         int64  `json:"id"`
+			Kind       string `json:"kind"`
+			IAM        string `json:"iam"`
+			StatusCode int    `json:"statusCode"`
+		} `json:"items"`
+		Total      int64               `json:"total"`
+		Page       int                 `json:"page"`
+		PageSize   int                 `json:"pageSize"`
+		TotalPages int                 `json:"totalPages"`
+		NextCursor int64               `json:"nextCursor"`
+		Histogram  []map[string]any    `json:"histogram"`
+		Facets     map[string][]string `json:"facets"`
+	}
+	decodeAPIJSON(t, rec, &page, "decode structured access-logs")
+	if page.Total != 2 || page.Page != 1 || page.PageSize != 2 || page.TotalPages != 1 {
+		t.Fatalf("unexpected pagination fields in access-logs: %+v", page)
+	}
+	if len(page.Items) != 2 || len(page.Histogram) == 0 {
+		t.Fatalf("unexpected items/histogram in access-logs: %+v", page)
+	}
+	if len(page.Facets["iam"]) == 0 || len(page.Facets["status"]) == 0 || len(page.Facets["user-agent"]) == 0 {
+		t.Fatalf("expected populated access-log facets, got %+v", page.Facets)
+	}
+
+	uaURL := "/api/v1/access-logs?userAgent=" + url.QueryEscape("Mozilla/5.0 (X11; Linux x86_64, rv:120.0)")
+	uaRec := h.doJSON(http.MethodGet, uaURL, nil)
+	assertAPIStatus(t, uaRec, http.StatusOK, "GET /access-logs comma userAgent")
+	var uaPage struct {
+		Total int64 `json:"total"`
+	}
+	decodeAPIJSON(t, uaRec, &uaPage, "decode comma userAgent")
+	if uaPage.Total != 1 {
+		t.Fatalf("expected exactly 1 row for comma-containing userAgent, got %d", uaPage.Total)
+	}
+}
+
+func verifyAccessLogsTopHTTP(t *testing.T, h *apiTestHarness) {
+	t.Helper()
+
+	topRec := h.doJSON(http.MethodGet, "/api/v1/access-logs?view=top", nil)
+	assertAPIStatus(t, topRec, http.StatusOK, "GET /access-logs?view=top")
+	var topResp struct {
+		Items      []any `json:"items"`
+		Total      int64 `json:"total"`
+		Page       int   `json:"page"`
+		PageSize   int   `json:"pageSize"`
+		TotalPages int   `json:"totalPages"`
+		Top        *struct {
+			Total  int64 `json:"total"`
+			Groups map[string][]struct {
+				Value       string  `json:"value"`
+				Label       string  `json:"label"`
+				FilterKey   string  `json:"filterKey"`
+				FilterValue string  `json:"filterValue"`
+				Count       int64   `json:"count"`
+				Percent     float64 `json:"percent"`
+			} `json:"groups"`
+		} `json:"top"`
+	}
+	decodeAPIJSON(t, topRec, &topResp, "decode access-logs view=top")
+	if len(topResp.Items) != 0 || topResp.Total != 4 || topResp.Top == nil || topResp.Top.Total != 4 {
+		t.Fatalf("unexpected access-logs top payload: %+v", topResp)
+	}
+	if len(topResp.Top.Groups["endpoints"]) == 0 || topResp.Top.Groups["endpoints"][0].FilterKey != "endpoint" {
+		t.Fatalf("unexpected access-logs top endpoints: %+v", topResp.Top.Groups["endpoints"])
+	}
+}
+
+func verifyAuditLogsStructuredHTTP(ctx context.Context, t *testing.T, h *apiTestHarness, nowMs int64) {
+	t.Helper()
+
+	for _, entry := range []storage.AuditLogEntry{
+		{ActorSub: testAdminSub, ActorEmail: testAdminEmail, Category: "record", Action: "record.create", Target: "alpha", IP: "198.51.100.1", Summary: "Created alpha", CreatedAt: nowMs - 2000},
+		{ActorSub: testAdminSub, ActorEmail: testAdminEmail, Category: "ddns", Action: "ddns.create", Target: "alpha.example.com", IP: "198.51.100.1", Summary: "Created DDNS", CreatedAt: nowMs - 1000},
+		{ActorSub: testAdminSub, ActorEmail: testAdminEmail, Category: "auth", Action: "login", Target: "session", IP: "198.51.100.2", Summary: "Logged in", CreatedAt: nowMs - 500},
+	} {
+		if err := h.db.InsertAuditLog(ctx, entry); err != nil {
+			t.Fatalf("InsertAuditLog: %v", err)
+		}
+	}
+
+	rec := h.doJSON(http.MethodGet, "/api/v1/audit-logs?range=24h&category=record&category=ddns&view=top&facets=1", nil)
+	assertAPIStatus(t, rec, http.StatusOK, "GET /audit-logs structured top+facets")
+
+	var resp struct {
+		Items      []any `json:"items"`
+		Total      int64 `json:"total"`
+		Page       int   `json:"page"`
+		PageSize   int   `json:"pageSize"`
+		TotalPages int   `json:"totalPages"`
+		NextCursor int64 `json:"nextCursor"`
+		Top        *struct {
+			Total  int64 `json:"total"`
+			Groups map[string][]struct {
+				Value       string  `json:"value"`
+				FilterKey   string  `json:"filterKey"`
+				FilterValue string  `json:"filterValue"`
+				Count       int64   `json:"count"`
+				Percent     float64 `json:"percent"`
+			} `json:"groups"`
+		} `json:"top"`
+		Facets map[string][]string `json:"facets"`
+	}
+	decodeAPIJSON(t, rec, &resp, "decode audit-logs structured")
+	if len(resp.Items) != 0 || resp.Total != 2 || resp.Top == nil || resp.Top.Total != 2 {
+		t.Fatalf("unexpected audit-logs structured response: %+v", resp)
+	}
+	if len(resp.Top.Groups["categories"]) != 2 || len(resp.Facets["action"]) < 3 {
+		t.Fatalf("unexpected audit-logs top/facets: top=%+v facets=%+v", resp.Top, resp.Facets)
+	}
+}
+
+func verifyRecordHistoryPaginatedHTTP(ctx context.Context, t *testing.T, h *apiTestHarness) {
+	t.Helper()
+
+	for i := range 2 {
+		if _, err := h.db.RecordIPChange(ctx, storage.IPHistoryEntry{
+			IAM:       "hist-node",
+			OldIP:     fmt.Sprintf("198.51.100.%d", i),
+			NewIP:     fmt.Sprintf("198.51.100.%d", i+1),
+			Source:    "iam",
+			CreatedAt: int64(1700002000 + i*10),
+		}); err != nil {
+			t.Fatalf("RecordIPChange: %v", err)
+		}
+	}
+
+	rec := h.doJSON(http.MethodGet, "/api/v1/records/hist-node/history?page=1&pageSize=1", nil)
+	assertAPIStatus(t, rec, http.StatusOK, "GET /records/hist-node/history paginated")
+
+	var page struct {
+		Items      []any `json:"items"`
+		Total      int64 `json:"total"`
+		Page       int   `json:"page"`
+		PageSize   int   `json:"pageSize"`
+		TotalPages int   `json:"totalPages"`
+		NextCursor int64 `json:"nextCursor"`
+	}
+	decodeAPIJSON(t, rec, &page, "decode record history paginated")
+	if page.Total != 2 || page.Page != 1 || page.PageSize != 1 || page.TotalPages != 2 || len(page.Items) != 1 || page.NextCursor == 0 {
+		t.Fatalf("unexpected paginated record history response: %+v", page)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"path/filepath"
 	"reflect"
@@ -1238,4 +1239,350 @@ func TestConcurrentReadsAndWritesNoSQLiteBusy(t *testing.T) {
 	for err := range errCh {
 		t.Fatalf("concurrent DB operation failed: %v", err)
 	}
+}
+
+func TestLogsStructuredFiltersPaginationTopAndFacets(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t)
+
+	baseMs := int64(1700000000000)
+	verifyStructuredAccessLogs(ctx, t, db, baseMs)
+	verifyStructuredAuditLogs(ctx, t, db, baseMs)
+	verifyStructuredIPHistoryPage(ctx, t, db)
+}
+
+func verifyStructuredAccessLogs(ctx context.Context, t *testing.T, db *storage.DB, baseMs int64) {
+	t.Helper()
+
+	mustNoErr(t, db.BatchInsertAccessLogs(ctx, sampleStructuredAccessEntries(baseMs)), "BatchInsertAccessLogs(structured)")
+
+	verifyStructuredAccessFilters(ctx, t, db)
+	verifyStructuredAccessPagination(ctx, t, db, baseMs)
+	verifyStructuredAccessTopAndFacets(ctx, t, db, baseMs)
+}
+
+func sampleStructuredAccessEntries(baseMs int64) []storage.AccessLogEntry {
+	return []storage.AccessLogEntry{
+		{
+			Kind:       "iam",
+			Method:     http.MethodGet,
+			Path:       "/iam/alpha",
+			IAM:        "alpha",
+			ClientIP:   "198.51.100.1",
+			ResultIP:   "198.51.100.1",
+			StatusCode: http.StatusOK,
+			Changed:    true,
+			DurationUs: 100,
+			UserAgent:  "OpenWrt/23.05 uclient-fetch",
+			CreatedAt:  baseMs + 1000,
+		},
+		{
+			Kind:       "iam",
+			Method:     http.MethodGet,
+			Path:       "/iam/alpha",
+			IAM:        "alpha",
+			ClientIP:   "198.51.100.2",
+			StatusCode: http.StatusUnauthorized,
+			Changed:    false,
+			DurationUs: 50,
+			UserAgent:  "curl/8.5.0",
+			CreatedAt:  baseMs + 2000,
+		},
+		{
+			Kind:       "iam",
+			Method:     http.MethodHead,
+			Path:       "/iam/beta",
+			IAM:        "beta",
+			ClientIP:   "198.51.100.3",
+			StatusCode: http.StatusInternalServerError,
+			Changed:    false,
+			DurationUs: 70,
+			UserAgent:  "OpenWrt/22.03",
+			CreatedAt:  baseMs + 3000,
+		},
+		{
+			Kind:       "whois",
+			Method:     http.MethodGet,
+			Path:       "/whois/alpha",
+			IAM:        "alpha",
+			ClientIP:   "203.0.113.10",
+			ResultIP:   "2001:db8::1",
+			StatusCode: http.StatusNotFound,
+			Changed:    false,
+			DurationUs: 40,
+			UserAgent:  "curl/8.5.0",
+			CreatedAt:  baseMs + 4000,
+		},
+		{
+			Kind:       "whoami",
+			Method:     http.MethodGet,
+			Path:       "/whoami",
+			ClientIP:   "2001:db8::1",
+			ResultIP:   "2001:db8::1",
+			StatusCode: http.StatusOK,
+			Changed:    false,
+			DurationUs: 20,
+			UserAgent:  "Mozilla/5.0 (X11; Linux x86_64, rv:120.0)",
+			CreatedAt:  baseMs + 5000,
+		},
+		{
+			Kind:       "whoami_headers",
+			Method:     http.MethodGet,
+			Path:       "/whoami/headers",
+			ClientIP:   "203.0.113.20",
+			StatusCode: http.StatusOK,
+			Changed:    false,
+			DurationUs: 30,
+			UserAgent:  "Go-http-client/2.0",
+			CreatedAt:  baseMs + 6000,
+		},
+	}
+}
+
+func verifyStructuredAccessFilters(ctx context.Context, t *testing.T, db *storage.DB) {
+	t.Helper()
+
+	errClassPage, err := db.QueryAccessLogs(ctx, storage.AccessLogFilter{
+		Statuses: []string{"4xx", "5xx"},
+	})
+	mustNoErr(t, err, "QueryAccessLogs(4xx OR 5xx)")
+	if errClassPage.Total != 3 || len(errClassPage.Items) != 3 {
+		t.Fatalf("expected 3 rows for 4xx OR 5xx, got total=%d len=%d", errClassPage.Total, len(errClassPage.Items))
+	}
+
+	iamErrPage, err := db.QueryAccessLogs(ctx, storage.AccessLogFilter{
+		Endpoints: []string{"/iam"},
+		Statuses:  []string{"4xx", "5xx"},
+	})
+	mustNoErr(t, err, "QueryAccessLogs(/iam AND (4xx OR 5xx))")
+	if iamErrPage.Total != 2 || len(iamErrPage.Items) != 2 {
+		t.Fatalf("expected 2 rows for /iam errors, got total=%d len=%d", iamErrPage.Total, len(iamErrPage.Items))
+	}
+
+	uaPage, err := db.QueryAccessLogs(ctx, storage.AccessLogFilter{
+		UserAgents: []string{"openwrt"},
+	})
+	mustNoErr(t, err, "QueryAccessLogs(UserAgents=openwrt)")
+	if uaPage.Total != 2 || len(uaPage.Items) != 2 {
+		t.Fatalf("expected 2 OpenWrt rows, got total=%d len=%d", uaPage.Total, len(uaPage.Items))
+	}
+
+	ipPage, err := db.QueryAccessLogs(ctx, storage.AccessLogFilter{
+		IPs: []string{"2001:db8::1"},
+	})
+	mustNoErr(t, err, "QueryAccessLogs(IPs=2001:db8::1)")
+	if ipPage.Total != 2 || len(ipPage.Items) != 2 {
+		t.Fatalf("expected 2 rows matching 2001:db8::1 in client_ip or result_ip, got total=%d len=%d", ipPage.Total, len(ipPage.Items))
+	}
+}
+
+func verifyStructuredAccessPagination(ctx context.Context, t *testing.T, db *storage.DB, baseMs int64) {
+	t.Helper()
+
+	changedFalse := false
+	unchangedPage, err := db.QueryAccessLogs(ctx, storage.AccessLogFilter{
+		Changed:  &changedFalse,
+		Page:     99,
+		PageSize: 2,
+	})
+	mustNoErr(t, err, "QueryAccessLogs(Changed=false clamped page)")
+	if unchangedPage.Total != 5 || unchangedPage.TotalPages != 3 || unchangedPage.Page != 3 || len(unchangedPage.Items) != 1 || unchangedPage.NextCursor != 0 {
+		t.Fatalf("unexpected clamped unchanged page: total=%d totalPages=%d page=%d len=%d next=%d",
+			unchangedPage.Total, unchangedPage.TotalPages, unchangedPage.Page, len(unchangedPage.Items), unchangedPage.NextCursor)
+	}
+
+	clampedAll, err := db.QueryAccessLogs(ctx, storage.AccessLogFilter{
+		Page:     99,
+		PageSize: 2,
+	})
+	mustNoErr(t, err, "QueryAccessLogs(clamped page=99)")
+	if clampedAll.Total != 6 || clampedAll.TotalPages != 3 || clampedAll.Page != 3 || clampedAll.PageSize != 2 || len(clampedAll.Items) != 2 {
+		t.Fatalf("unexpected clamped page=99: total=%d totalPages=%d page=%d pageSize=%d len=%d",
+			clampedAll.Total, clampedAll.TotalPages, clampedAll.Page, clampedAll.PageSize, len(clampedAll.Items))
+	}
+	if clampedAll.Items[0].CreatedAt != baseMs+2000 || clampedAll.Items[1].CreatedAt != baseMs+1000 {
+		t.Fatalf("expected oldest 2 rows on last page, got %+v", clampedAll.Items)
+	}
+}
+
+func verifyStructuredAccessTopAndFacets(ctx context.Context, t *testing.T, db *storage.DB, baseMs int64) {
+	t.Helper()
+
+	topPage, err := db.QueryAccessLogs(ctx, storage.AccessLogFilter{
+		FromMs:        baseMs,
+		ToMs:          baseMs + 10_000,
+		View:          "top",
+		IncludeFacets: true,
+	})
+	mustNoErr(t, err, "QueryAccessLogs(view=top)")
+	if len(topPage.Items) != 0 || topPage.Top == nil || topPage.Top.Total != 6 {
+		t.Fatalf("unexpected Top page: items=%d top=%+v", len(topPage.Items), topPage.Top)
+	}
+	for _, groupKey := range []string{"endpoints", "iams", "clientIps", "statuses", "userAgents"} {
+		if len(topPage.Top.Groups[groupKey]) == 0 {
+			t.Fatalf("expected non-empty Top group %q, got %+v", groupKey, topPage.Top.Groups)
+		}
+	}
+	assertTopGroupPercentSum(t, "access endpoints", topPage.Top.Groups["endpoints"], 100.0)
+	assertTopGroupPercentSum(t, "access statuses", topPage.Top.Groups["statuses"], 100.0)
+	firstEP := topPage.Top.Groups["endpoints"][0]
+	if firstEP.Value != "iam" || firstEP.Count != 3 || firstEP.FilterKey != "endpoint" {
+		t.Fatalf("unexpected top endpoint[0]: %+v", firstEP)
+	}
+
+	for _, facetKey := range []string{"iam", "ip", "method", "status", "user-agent"} {
+		if len(topPage.Facets[facetKey]) == 0 {
+			t.Fatalf("expected non-empty access facet %q, got %+v", facetKey, topPage.Facets)
+		}
+	}
+
+	filteredTop, err := db.QueryAccessLogs(ctx, storage.AccessLogFilter{
+		FromMs:        baseMs,
+		ToMs:          baseMs + 10_000,
+		Endpoints:     []string{"/iam"},
+		View:          "top",
+		IncludeFacets: true,
+	})
+	mustNoErr(t, err, "QueryAccessLogs(filtered top + facets)")
+	if filteredTop.Top.Total != 3 {
+		t.Fatalf("expected filtered Top.Total=3, got %d", filteredTop.Top.Total)
+	}
+	if !containsString(filteredTop.Facets["status"], "404") {
+		t.Fatalf("expected facets to ignore active endpoint filter and include 404, got %+v", filteredTop.Facets["status"])
+	}
+}
+
+func verifyStructuredAuditLogs(ctx context.Context, t *testing.T, db *storage.DB, baseMs int64) {
+	t.Helper()
+
+	auditEntries := []storage.AuditLogEntry{
+		{ActorSub: "sub-1", ActorEmail: "admin@example.org", Category: "auth", Action: "login", Target: "session", IP: "198.51.100.1", Summary: "Login", CreatedAt: baseMs + 1000},
+		{ActorSub: "sub-1", ActorEmail: "admin@example.org", Category: "record", Action: "record.create", Target: "alpha", IP: "198.51.100.1", Summary: "Create alpha", CreatedAt: baseMs + 2000},
+		{ActorSub: "sub-2", ActorEmail: "ops@example.org", Category: "ddns", Action: "ddns.update", Target: "alpha.example.com", IP: "203.0.113.5", Summary: "Update DDNS", CreatedAt: baseMs + 3000},
+		{ActorSub: "sub-2", ActorEmail: "ops@example.org", Category: "record", Action: "record.delete", Target: "beta", IP: "203.0.113.5", Summary: "Delete beta", CreatedAt: baseMs + 4000},
+		{ActorSub: "", ActorEmail: "", Category: "settings", Action: "settings.prune", Target: "logs", IP: "", Summary: "Pruned logs", CreatedAt: baseMs + 5000},
+	}
+	for i := range auditEntries {
+		mustNoErr(t, db.InsertAuditLog(ctx, auditEntries[i]), fmt.Sprintf("InsertAuditLog %d", i))
+	}
+
+	verifyStructuredAuditFiltersAndPage(ctx, t, db, baseMs)
+	verifyStructuredAuditTopAndFacets(ctx, t, db, baseMs)
+}
+
+func verifyStructuredAuditFiltersAndPage(ctx context.Context, t *testing.T, db *storage.DB, baseMs int64) {
+	t.Helper()
+
+	winPage, err := db.QueryAuditLogsPage(ctx, storage.AuditLogFilter{
+		FromMs: baseMs + 2000,
+		ToMs:   baseMs + 4000,
+	})
+	mustNoErr(t, err, "QueryAuditLogsPage(time window)")
+	if winPage.Total != 3 || len(winPage.Items) != 3 {
+		t.Fatalf("expected 3 audit entries in window, got total=%d len=%d", winPage.Total, len(winPage.Items))
+	}
+
+	comboPage, err := db.QueryAuditLogsPage(ctx, storage.AuditLogFilter{
+		Categories: []string{"record", "ddns"},
+		Actors:     []string{"ops@example.org"},
+	})
+	mustNoErr(t, err, "QueryAuditLogsPage(category OR + actor AND)")
+	if comboPage.Total != 2 || len(comboPage.Items) != 2 {
+		t.Fatalf("expected 2 audit rows for (record|ddns) AND ops, got total=%d len=%d", comboPage.Total, len(comboPage.Items))
+	}
+
+	sysPage, err := db.QueryAuditLogsPage(ctx, storage.AuditLogFilter{
+		Actors: []string{"system"},
+	})
+	mustNoErr(t, err, "QueryAuditLogsPage(actor=system)")
+	if sysPage.Total != 1 || len(sysPage.Items) != 1 || sysPage.Items[0].Action != "settings.prune" {
+		t.Fatalf("expected system actor row, got %+v", sysPage)
+	}
+
+	clampedAudit, err := db.QueryAuditLogsPage(ctx, storage.AuditLogFilter{
+		Page:     99,
+		PageSize: 2,
+	})
+	mustNoErr(t, err, "QueryAuditLogsPage(clamped)")
+	if clampedAudit.Total != 5 || clampedAudit.TotalPages != 3 || clampedAudit.Page != 3 || len(clampedAudit.Items) != 1 {
+		t.Fatalf("unexpected clamped audit page: total=%d totalPages=%d page=%d len=%d",
+			clampedAudit.Total, clampedAudit.TotalPages, clampedAudit.Page, len(clampedAudit.Items))
+	}
+}
+
+func verifyStructuredAuditTopAndFacets(ctx context.Context, t *testing.T, db *storage.DB, baseMs int64) {
+	t.Helper()
+
+	topAudit, err := db.QueryAuditLogsPage(ctx, storage.AuditLogFilter{
+		FromMs:        baseMs,
+		ToMs:          baseMs + 10_000,
+		View:          "top",
+		IncludeFacets: true,
+	})
+	mustNoErr(t, err, "QueryAuditLogsPage(view=top)")
+	if len(topAudit.Items) != 0 || topAudit.Top == nil || topAudit.Top.Total != 5 {
+		t.Fatalf("unexpected audit top page: items=%d top=%+v", len(topAudit.Items), topAudit.Top)
+	}
+	for _, groupKey := range []string{"categories", "actions", "actors", "targets", "ips"} {
+		if len(topAudit.Top.Groups[groupKey]) == 0 {
+			t.Fatalf("expected non-empty audit Top group %q, got %+v", groupKey, topAudit.Top.Groups)
+		}
+	}
+	assertTopGroupPercentSum(t, "audit categories", topAudit.Top.Groups["categories"], 100.0)
+	assertTopGroupPercentSum(t, "audit actors", topAudit.Top.Groups["actors"], 100.0)
+	for _, facetKey := range []string{"action", "actor", "target", "ip"} {
+		if len(topAudit.Facets[facetKey]) == 0 {
+			t.Fatalf("expected non-empty audit facet %q, got %+v", facetKey, topAudit.Facets)
+		}
+	}
+	if !containsString(topAudit.Facets["actor"], "system") {
+		t.Fatalf("expected audit actor facets to include system for empty actor row, got %+v", topAudit.Facets["actor"])
+	}
+}
+
+func verifyStructuredIPHistoryPage(ctx context.Context, t *testing.T, db *storage.DB) {
+	t.Helper()
+
+	for i := range 3 {
+		_, err := db.RecordIPChange(ctx, storage.IPHistoryEntry{
+			IAM:       "paginated-host",
+			OldIP:     fmt.Sprintf("198.51.100.%d", i),
+			NewIP:     fmt.Sprintf("198.51.100.%d", i+1),
+			Source:    "iam",
+			CreatedAt: int64(1700001000 + i*10),
+		})
+		mustNoErr(t, err, fmt.Sprintf("RecordIPChange %d", i))
+	}
+
+	p1, err := db.QueryIPHistoryPage(ctx, "paginated-host", nil, 1, 2, 0)
+	mustNoErr(t, err, "QueryIPHistoryPage(page 1)")
+	if p1.Total != 3 || p1.Page != 1 || p1.PageSize != 2 || p1.TotalPages != 2 || len(p1.Items) != 2 || p1.NextCursor == 0 {
+		t.Fatalf("unexpected ip history page 1: %+v", p1)
+	}
+
+	pLast, err := db.QueryIPHistoryPage(ctx, "paginated-host", nil, 99, 2, 0)
+	mustNoErr(t, err, "QueryIPHistoryPage(clamped)")
+	if pLast.Total != 3 || pLast.Page != 2 || pLast.PageSize != 2 || pLast.TotalPages != 2 || len(pLast.Items) != 1 || pLast.NextCursor != 0 {
+		t.Fatalf("unexpected clamped ip history page: %+v", pLast)
+	}
+}
+
+func assertTopGroupPercentSum(t *testing.T, label string, items []storage.TopItem, want float64) {
+	t.Helper()
+	var sum float64
+	for _, it := range items {
+		sum += it.Percent
+	}
+	if math.Abs(sum-want) > 0.5 {
+		t.Fatalf("%s percent sum = %.1f, want ~%.1f (%+v)", label, sum, want, items)
+	}
+}
+
+func containsString(items []string, target string) bool {
+	for _, item := range items {
+		if item == target {
+			return true
+		}
+	}
+	return false
 }
