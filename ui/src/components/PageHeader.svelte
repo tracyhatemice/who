@@ -27,7 +27,7 @@ $effect(() => {
 </script>
 
 <header
-  class="notch-shadow sticky top-0 z-30 flex h-12 items-center border-b border-border bg-background ps-2 pe-3 md:pointer-events-none md:h-11 md:items-stretch md:border-b-0 md:bg-transparent md:px-0 md:[&>*:not(.notch-spacer)]:pointer-events-auto {className}"
+  class="notch-shadow sticky top-0 z-30 flex h-12 shrink-0 items-center border-b border-border bg-background ps-2 pe-3 md:pointer-events-none md:h-11 md:items-stretch md:border-b-0 md:bg-transparent md:px-0 md:[&>*:not(.notch-spacer)]:pointer-events-auto {className}"
 >
   <div class="flex shrink-0 md:hidden">
     <Button

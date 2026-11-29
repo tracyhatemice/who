@@ -1,0 +1,11 @@
+log:
+  level: INFO
+
+entryPoints:
+  websecure:
+    address: ":18443"
+
+providers:
+  file:
+    filename: /etc/traefik/dynamic.yml
+    watch: true

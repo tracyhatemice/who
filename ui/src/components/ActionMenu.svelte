@@ -62,13 +62,6 @@ $effect(() => {
   return () => focusgroupEl.removeEventListener("keydown", handleMenuKeydown);
 });
 
-$effect(() => {
-  if (!menuEl) return;
-  const stopClick = (e) => e.stopPropagation();
-  menuEl.addEventListener("click", stopClick);
-  return () => menuEl.removeEventListener("click", stopClick);
-});
-
 // Reposition fallback fixed coordinates on resize/scroll and close if focus leaves menu system
 $effect(() => {
   if (!open || typeof window === "undefined") return;
@@ -269,11 +262,13 @@ function handleItemClick(e, item) {
 </Button>
 
 <!-- Placed directly after trigger so browsers add no implicit aria-details -->
+<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
 <div
   bind:this={menuEl}
   id={menuId}
   popover="auto"
   ontoggle={handleToggle}
+  onclick={(e) => e.stopPropagation()}
   style="position-anchor: {anchorName};"
   class="who-popover-anchored min-w-44 rounded-xl border border-border bg-popover p-1 text-popover-foreground shadow-overlay"
 >

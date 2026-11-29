@@ -560,7 +560,51 @@ func (m *Manager) exchangeAndVerify(
 	if err := idToken.Claims(&claims); err != nil {
 		return nil, idTokenClaims{}, fmt.Errorf("decode id_token claims: %w", err)
 	}
+	if claims.Email == "" || claims.EmailVerified == nil || claims.Name == "" {
+		if hydrateErr := hydrateClaimsFromUserInfo(exchangeCtx, provider, token, idToken.Subject, &claims); hydrateErr != nil {
+			return nil, idTokenClaims{}, hydrateErr
+		}
+	}
 	return idToken, claims, nil
+}
+
+func hydrateClaimsFromUserInfo(
+	ctx context.Context,
+	provider *oidc.Provider,
+	token *oauth2.Token,
+	expectedSub string,
+	claims *idTokenClaims,
+) error {
+	if provider.UserInfoEndpoint() == "" {
+		return nil
+	}
+	ui, err := provider.UserInfo(ctx, oauth2.StaticTokenSource(token))
+	if err != nil {
+		if claims.Email != "" && claims.EmailVerified != nil {
+			log.Printf("AUTH: OIDC userinfo request failed; continuing with ID token claims: %v", err)
+			return nil
+		}
+		return fmt.Errorf("fetch userinfo: %w", err)
+	}
+	if subtle.ConstantTimeCompare([]byte(ui.Subject), []byte(expectedSub)) != 1 {
+		return errors.New("userinfo subject mismatch")
+	}
+
+	var uiClaims idTokenClaims
+	if claimErr := ui.Claims(&uiClaims); claimErr != nil {
+		return fmt.Errorf("decode userinfo claims: %w", claimErr)
+	}
+	if claims.Email == "" {
+		claims.Email = uiClaims.Email
+	}
+	if claims.EmailVerified == nil &&
+		(claims.Email == "" || uiClaims.Email == "" || strings.EqualFold(claims.Email, uiClaims.Email)) {
+		claims.EmailVerified = uiClaims.EmailVerified
+	}
+	if claims.Name == "" {
+		claims.Name = uiClaims.Name
+	}
+	return nil
 }
 
 func (m *Manager) isAllowed(sub, email string, emailVerified *bool) bool {

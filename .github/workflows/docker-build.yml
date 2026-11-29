@@ -31,8 +31,67 @@ jobs:
       - name: Run Go tests
         run: go test -race -v ./...
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Enable pnpm
+        env:
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+        run: corepack enable && corepack prepare pnpm@10.33.0 --activate
+
+      - name: Run UI checks
+        run: pnpm --dir ui install --frozen-lockfile && pnpm --dir ui run check
+
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Enable pnpm
+        env:
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+        run: corepack enable && corepack prepare pnpm@10.33.0 --activate
+
+      - name: Install E2E dependencies
+        run: pnpm --dir e2e install --frozen-lockfile
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('e2e/pnpm-lock.yaml') }}
+
+      - name: Install Playwright Chromium
+        run: pnpm --dir e2e exec playwright install --with-deps chromium
+
+      - name: Run E2E tests
+        run: bash e2e/scripts/run.sh
+
+      - name: Upload E2E diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-diagnostics
+          path: |
+            e2e/playwright-report
+            e2e/test-results
+            e2e/.generated/compose-logs.txt
+          if-no-files-found: ignore
+
   build-and-push:
-    needs: [test]
+    needs: [test, e2e]
     runs-on: ubuntu-latest
     permissions:
       contents: read
