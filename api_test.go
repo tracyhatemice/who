@@ -1107,9 +1107,17 @@ func verifyBackupExport(t *testing.T, h *apiTestHarness) {
 		t.Fatalf("expected plaintext webhook header in include_secrets export, got %+v", fullBackup.Webhooks)
 	}
 
-	// Masked export imported in replace mode leaves secret_key == "" (not "••••••••") on GET /secrets.
+	// Masked export imported in merge mode preserves stored secret_key; replace mode strips it to "".
 	var maskedBackup storage.BackupPayload
 	decodeAPIJSON(t, expMasked, &maskedBackup, "decode masked backup")
+	assertAPIStatus(t, h.doJSON(http.MethodPost, "/api/v1/backup/import?mode=merge", maskedBackup), http.StatusOK, "POST /backup/import masked merge")
+	expAfterMerge := h.doJSON(http.MethodGet, "/api/v1/backup/export?include_secrets=1", nil)
+	var afterMerge storage.BackupPayload
+	decodeAPIJSON(t, expAfterMerge, &afterMerge, "decode export after masked merge")
+	if len(afterMerge.Secrets) != 1 || afterMerge.Secrets[0].Credentials["secret_key"] != "bk-secret-key" {
+		t.Fatalf("expected merge import of masked backup to preserve secret_key, got %+v", afterMerge.Secrets)
+	}
+
 	assertAPIStatus(t, h.doJSON(http.MethodPost, "/api/v1/backup/import?mode=replace", maskedBackup), http.StatusOK, "POST /backup/import masked replace")
 	secsAfterMasked := h.doJSON(http.MethodGet, "/api/v1/secrets", nil)
 	var secItems struct {
@@ -1313,43 +1321,82 @@ func TestAdminAPIAuthAndBasePathGuards(t *testing.T) {
 func verifyAPIValidationCases(t *testing.T, h *apiTestHarness) {
 	t.Helper()
 
+	secRec := h.doJSON(http.MethodPost, "/who/api/v1/secrets", map[string]any{
+		"name":     "val-sec",
+		"provider": "route53",
+		"credentials": map[string]string{
+			"access_key": "AKIAVAL",
+			"secret_key": "val-secret",
+		},
+	})
+	assertAPIStatus(t, secRec, http.StatusCreated, "seed validation secret")
+	var valSec testSecretDTO
+	decodeAPIJSON(t, secRec, &valSec, "decode validation secret")
+
+	ddnsRec := h.doJSON(http.MethodPost, "/who/api/v1/ddns", map[string]any{
+		"iam":      "a",
+		"provider": "route53",
+		"secretId": valSec.ID,
+		"domain":   "ok.example.com",
+		"zoneId":   "ZOK",
+	})
+	assertAPIStatus(t, ddnsRec, http.StatusCreated, "seed validation ddns")
+	var valDDNS struct {
+		ID int64 `json:"id"`
+	}
+	decodeAPIJSON(t, ddnsRec, &valDDNS, "decode validation ddns")
+	putDDNSPath := fmt.Sprintf("/who/api/v1/ddns/%d", valDDNS.ID)
+
 	badRequests := []struct {
-		name   string
-		method string
-		path   string
-		body   any
+		name    string
+		method  string
+		path    string
+		body    any
+		wantErr string
 	}{
-		{"iam with slash", http.MethodPost, "/who/api/v1/records", map[string]any{"iam": "bad/name"}},
-		{"alias with ip", http.MethodPost, "/who/api/v1/records", map[string]any{"iam": "al", "ip": "192.0.2.4", "alias": []string{"m1"}}},
-		{"empty alias slice", http.MethodPost, "/who/api/v1/records", map[string]any{"iam": "al", "isAlias": true, "alias": []string{}}},
-		{"ddns bad ipVersion", http.MethodPost, "/who/api/v1/ddns", map[string]any{"iam": "a", "domain": "d.example.com", "zoneId": "Z1", "ipVersion": "ipv5"}},
-		{"ddns missing zoneId", http.MethodPost, "/who/api/v1/ddns", map[string]any{"iam": "a", "domain": "d.example.com"}},
-		{"ddns negative ttl", http.MethodPost, "/who/api/v1/ddns", map[string]any{"iam": "a", "domain": "d.example.com", "zoneId": "Z1", "ttl": -5}},
-		{"ddns bad path id", http.MethodPut, "/who/api/v1/ddns/abc", map[string]any{"iam": "a", "domain": "d.example.com", "zoneId": "Z1"}},
-		{"webhook bad method", http.MethodPost, "/who/api/v1/webhooks", map[string]any{"iam": "a", "url": "https://hooks.example.com", "method": "TRACE"}},
-		{"webhook empty header key", http.MethodPost, "/who/api/v1/webhooks", map[string]any{"iam": "a", "url": "https://hooks.example.com", "headers": map[string]string{"": "v"}}},
-		{"touch empty path", http.MethodPost, "/who/api/v1/touch", map[string]any{"iam": "a", "path": ""}},
-		{"settings negative retention", http.MethodPut, "/who/api/v1/settings", map[string]any{"accessLogRetentionDays": -1}},
-		{"backup bad mode", http.MethodPost, "/who/api/v1/backup/import", map[string]any{"mode": "invalid"}},
+		{"iam with slash", http.MethodPost, "/who/api/v1/records", map[string]any{"iam": "bad/name"}, ""},
+		{"alias with ip", http.MethodPost, "/who/api/v1/records", map[string]any{"iam": "al", "ip": "192.0.2.4", "alias": []string{"m1"}}, ""},
+		{"empty alias slice", http.MethodPost, "/who/api/v1/records", map[string]any{"iam": "al", "isAlias": true, "alias": []string{}}, ""},
+		{"ddns bad ipVersion", http.MethodPost, "/who/api/v1/ddns", map[string]any{"iam": "a", "secretId": valSec.ID, "domain": "d.example.com", "zoneId": "Z1", "ipVersion": "ipv5"}, "ipVersion must be"},
+		{"ddns missing zoneId", http.MethodPost, "/who/api/v1/ddns", map[string]any{"iam": "a", "secretId": valSec.ID, "domain": "d.example.com"}, "zoneId is required"},
+		{"ddns negative ttl", http.MethodPost, "/who/api/v1/ddns", map[string]any{"iam": "a", "secretId": valSec.ID, "domain": "d.example.com", "zoneId": "Z1", "ttl": -5}, "ttl must be >= 0"},
+		{"ddns put missing secretId", http.MethodPut, putDDNSPath, map[string]any{"iam": "a", "domain": "d.example.com", "zoneId": "Z1"}, "secretId is required"},
+		{"ddns put nonexistent secretId", http.MethodPut, putDDNSPath, map[string]any{"iam": "a", "secretId": 99999, "domain": "d.example.com", "zoneId": "Z1"}, "secret not found"},
+		{"ddns bad path id", http.MethodPut, "/who/api/v1/ddns/abc", map[string]any{"iam": "a", "domain": "d.example.com", "zoneId": "Z1"}, ""},
+		{"webhook bad method", http.MethodPost, "/who/api/v1/webhooks", map[string]any{"iam": "a", "url": "https://hooks.example.com", "method": "TRACE"}, ""},
+		{"webhook empty header key", http.MethodPost, "/who/api/v1/webhooks", map[string]any{"iam": "a", "url": "https://hooks.example.com", "headers": map[string]string{"": "v"}}, ""},
+		{"touch empty path", http.MethodPost, "/who/api/v1/touch", map[string]any{"iam": "a", "path": ""}, ""},
+		{"settings negative retention", http.MethodPut, "/who/api/v1/settings", map[string]any{"accessLogRetentionDays": -1}, ""},
+		{"backup bad mode", http.MethodPost, "/who/api/v1/backup/import", map[string]any{"mode": "invalid"}, ""},
 		{"backup nested alias", http.MethodPost, "/who/api/v1/backup/import", map[string]any{
 			"mode": "replace",
 			"who": []map[string]any{
 				{"iam": "a1", "alias": []string{"m1"}},
 				{"iam": "a2", "alias": []string{"a1"}},
 			},
-		}},
+		}, ""},
 		{"backup invalid plain ip", http.MethodPost, "/who/api/v1/backup/import", map[string]any{
 			"mode": "replace",
 			"who":  []map[string]any{{"iam": "badip", "ip": "999.999.999.999"}},
-		}},
+		}, ""},
 		{"backup ddns missing secret ref", http.MethodPost, "/who/api/v1/backup/import", map[string]any{
 			"mode": "replace",
 			"ddns": []map[string]any{{"iam": "a", "provider": "route53", "secret": "nonexistent", "domain": "d.example.com", "zone_id": "Z1"}},
-		}},
+		}, "unknown secret"},
 	}
 
 	for _, tc := range badRequests {
-		assertAPIStatus(t, h.doJSON(tc.method, tc.path, tc.body), http.StatusBadRequest, tc.name)
+		rec := h.doJSON(tc.method, tc.path, tc.body)
+		assertAPIStatus(t, rec, http.StatusBadRequest, tc.name)
+		if tc.wantErr != "" {
+			var errResp struct {
+				Error string `json:"error"`
+			}
+			decodeAPIJSON(t, rec, &errResp, tc.name+" error")
+			if !strings.Contains(errResp.Error, tc.wantErr) {
+				t.Fatalf("%s: expected error containing %q, got %q", tc.name, tc.wantErr, errResp.Error)
+			}
+		}
 	}
 
 	for _, rng := range []string{"1h", "7d", "30d", "all"} {

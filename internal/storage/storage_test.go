@@ -654,6 +654,10 @@ func TestSchemaV1ToV2Migration(t *testing.T) {
 		);
 		INSERT INTO ddns_entries (iam, provider, domain, zone_id, access_key, secret_key, ttl, enabled, created_at, updated_at)
 		VALUES ('keepme', 'route53', 'old.example.com', 'ZOLD', 'AKIAOLD', 'SECOLD', 300, 1, 1, 1);
+		INSERT INTO delivery_logs (iam, kind, target_id, target, status, http_status, error, duration_ms, created_at)
+		VALUES
+			('keepme', 'ddns', 1, 'old.example.com', 'error', 403, 'stale v1 ddns error', 12, 100),
+			('keepme', 'webhook', 1, 'https://hooks.example.com/v1', 'ok', 200, '', 8, 100);
 		UPDATE meta SET value = '1' WHERE key = 'schema_version';
 	`)
 	mustNoErr(t, err, "simulate v1 schema")
@@ -667,6 +671,15 @@ func TestSchemaV1ToV2Migration(t *testing.T) {
 	mustNoErr(t, err, "GetWhoRecord after v1->v2")
 	if kept.IP != "198.51.100.42" {
 		t.Fatalf("expected who_entries preserved across v1->v2, got %+v", kept)
+	}
+
+	latestByTarget, err := upgraded.LatestDeliveriesByTarget(ctx)
+	mustNoErr(t, err, "LatestDeliveriesByTarget")
+	if _, hasStaleDDNS := latestByTarget["ddns:1"]; hasStaleDDNS {
+		t.Fatalf("expected stale v1 ddns delivery_logs purged on v1->v2, got %+v", latestByTarget["ddns:1"])
+	}
+	if _, hasWH := latestByTarget["webhook:1"]; !hasWH {
+		t.Fatalf("expected non-ddns delivery_logs preserved on v1->v2, got %+v", latestByTarget)
 	}
 
 	sec, err := upgraded.CreateDDNSSecret(ctx, storage.DDNSSecret{

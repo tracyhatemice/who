@@ -281,6 +281,11 @@ func (db *DB) migrate(ctx context.Context) error {
 	if _, execErr := tx.ExecContext(ctx, schemaV2SQL); execErr != nil {
 		return fmt.Errorf("storage: apply schema v2: %w", execErr)
 	}
+	if version == 1 {
+		if _, delErr := tx.ExecContext(ctx, `DELETE FROM delivery_logs WHERE kind = 'ddns'`); delErr != nil {
+			return fmt.Errorf("storage: purge v1 ddns delivery_logs: %w", delErr)
+		}
+	}
 	if _, execErr := tx.ExecContext(
 		ctx,
 		`INSERT INTO meta (key, value) VALUES ('schema_version', '2') ON CONFLICT(key) DO UPDATE SET value = '2'`,
