@@ -7,8 +7,10 @@ import PageHeader from "../components/PageHeader.svelte";
 import Tag from "../components/Tag.svelte";
 import {
   backupExportHref,
+  deleteSecret,
   getSettings,
   importBackup,
+  listSecrets,
   listSessions,
   pruneLogsNow,
   revokeSession,
@@ -21,15 +23,22 @@ import {
   formatRelative,
 } from "../lib/format.js";
 import {
+  formatSecretSummary,
+  hasMissingRequiredSecret,
+  providerLabel,
+} from "../lib/providers.js";
+import {
   app,
   bumpDataVersion,
   setTheme,
   signOut,
 } from "../lib/state.svelte.js";
 import { confirmDialog, toast } from "../lib/toast.svelte.js";
+import SecretModal from "./SecretModal.svelte";
 
 const SECTIONS = [
   { id: "appearance", title: "Appearance", icon: "sun" },
+  { id: "secrets", title: "Provider Secrets", icon: "key" },
   { id: "retention", title: "Data & Retention", icon: "server" },
   { id: "sessions", title: "Sign-In Sessions", icon: "shield" },
   { id: "backup", title: "Backup", icon: "download" },
@@ -59,6 +68,15 @@ let loadingSettings = $state(true);
 let savingSettings = $state(false);
 let pruning = $state(false);
 
+// Provider Secrets State
+let secrets = $state([]);
+let loadingSecrets = $state(true);
+let secretsError = $state("");
+let deletingSecretId = $state(null);
+let secretModalOpen = $state(false);
+let secretModalMode = $state("create");
+let secretModalItem = $state(null);
+
 // Sessions State
 let sessions = $state([]);
 let loadingSessions = $state(true);
@@ -86,10 +104,12 @@ $effect(() => {
 async function loadAll(preserveDirty = false) {
   const seq = ++reqSeq;
   if (!savedSettings) loadingSettings = true;
+  if (!secrets.length) loadingSecrets = true;
   if (!sessions.length) loadingSessions = true;
 
-  const [setRes, sessRes] = await Promise.allSettled([
+  const [setRes, secRes, sessRes] = await Promise.allSettled([
     getSettings(),
+    listSecrets(),
     listSessions(),
   ]);
   if (seq !== reqSeq) return;
@@ -107,6 +127,14 @@ async function loadAll(preserveDirty = false) {
     }
   }
   loadingSettings = false;
+
+  if (secRes.status === "fulfilled" && secRes.value) {
+    secrets = secRes.value.items ?? [];
+    secretsError = "";
+  } else if (secRes.status === "rejected") {
+    secretsError = secRes.reason?.message || "Failed to load provider secrets.";
+  }
+  loadingSecrets = false;
 
   if (sessRes.status === "fulfilled" && sessRes.value) {
     const raw = sessRes.value.items ?? [];
@@ -290,6 +318,41 @@ async function handleRevokeSession(sess) {
   }
 }
 
+function openNewSecretModal() {
+  secretModalMode = "create";
+  secretModalItem = null;
+  secretModalOpen = true;
+}
+
+function openEditSecretModal(sec) {
+  secretModalMode = "edit";
+  secretModalItem = sec;
+  secretModalOpen = true;
+}
+
+async function handleDeleteSecret(sec) {
+  if (sec.usageCount > 0) return;
+  const ok = await confirmDialog({
+    title: `Delete secret "${sec.name}"?`,
+    description: `This permanently deletes the ${providerLabel(sec.provider)} credential "${sec.name}".`,
+    confirmText: "Delete Secret",
+    danger: true,
+  });
+  if (!ok) return;
+
+  deletingSecretId = sec.id;
+  try {
+    await deleteSecret(sec.id);
+    secrets = secrets.filter((x) => x.id !== sec.id);
+    toast.success(`Deleted secret ${sec.name}`);
+    bumpDataVersion();
+  } catch (err) {
+    toast.error(`Failed to delete ${sec.name}`, err?.message);
+  } finally {
+    deletingSecretId = null;
+  }
+}
+
 async function handleExportBackup() {
   if (exporting) return;
   exporting = true;
@@ -344,7 +407,7 @@ async function handleFileChange(e) {
     if (!json || typeof json !== "object" || Array.isArray(json)) {
       throw new Error("Backup file must be a JSON object.");
     }
-    const arrayKeys = ["who", "ddns", "webhooks", "touch"];
+    const arrayKeys = ["who", "secrets", "ddns", "webhooks", "touch"];
     const hasBackupObj =
       "backup" in json &&
       json.backup !== null &&
@@ -362,11 +425,12 @@ async function handleFileChange(e) {
     const hasRecognizedArrayKey = arrayKeys.some((key) => Array.isArray(root[key]));
     if (Object.keys(json).length > 0 && !hasRecognizedArrayKey && !(hasBackupObj && Object.keys(root).length === 0)) {
       throw new Error(
-        'Unrecognized backup JSON: expected at least one of "who", "ddns", "webhooks", or "touch" arrays.',
+        'Unrecognized backup JSON: expected at least one of "who", "secrets", "ddns", "webhooks", or "touch" arrays.',
       );
     }
     parsedBackup = {
       who: Array.isArray(root.who) ? root.who : [],
+      secrets: Array.isArray(root.secrets) ? root.secrets : [],
       ddns: Array.isArray(root.ddns) ? root.ddns : [],
       webhooks: Array.isArray(root.webhooks) ? root.webhooks : [],
       touch: Array.isArray(root.touch) ? root.touch : [],
@@ -391,7 +455,7 @@ async function handleImportSubmit(e) {
     const ok = await confirmDialog({
       title: "Replace all configuration?",
       description:
-        "Replace all mode permanently deletes all existing IAM records, tokens, Route53 DDNS rules, webhooks, and touch files before importing this file.",
+        "Replace all mode permanently deletes all existing IAM records, tokens, provider secrets, DDNS rules, webhooks, and touch files before importing this file.",
       confirmText: "Replace All Configuration",
       danger: true,
     });
@@ -403,7 +467,7 @@ async function handleImportSubmit(e) {
     const res = await importBackup(importMode, parsedBackup);
     toast.success(
       `Imported backup (${res.mode})`,
-      `${formatNumber(res.whoCount)} records · ${formatNumber(res.ddnsCount)} DDNS · ${formatNumber(res.webhookCount)} webhooks · ${formatNumber(res.touchCount)} touch`,
+      `${formatNumber(res.whoCount)} records · ${formatNumber(res.secretCount ?? 0)} secrets · ${formatNumber(res.ddnsCount)} DDNS · ${formatNumber(res.webhookCount)} webhooks · ${formatNumber(res.touchCount)} touch`,
     );
     clearSelectedFile();
     bumpDataVersion();
@@ -456,7 +520,7 @@ function summarizeUserAgent(ua) {
 
 <PageHeader
   title="Settings & Backup"
-  description="Log retention policies, active admin sessions, and config.json-compatible backups."
+  description="Provider secrets, log retention policies, active admin sessions, and config.json-compatible backups."
 />
 
 <div class="relative flex flex-col gap-6 px-4 pt-5 pb-24 md:px-6 lg:flex-row lg:items-start lg:gap-10">
@@ -544,6 +608,150 @@ function summarizeUserAgent(ua) {
           </div>
         </fieldset>
       </div>
+    </section>
+
+    <!-- 1b. Provider Secrets -->
+    <section
+      id="settings-secrets"
+      aria-labelledby="{uid}-secrets-h"
+      class="scroll-mt-16 overflow-hidden rounded-xl border border-border bg-card shadow-panel"
+    >
+      <div class="flex flex-wrap items-center justify-between gap-3 border-b border-border px-5 py-4">
+        <div>
+          <h2 id="{uid}-secrets-h" class="text-sm font-semibold text-foreground">
+            Provider Secrets
+          </h2>
+          <p class="mt-0.5 text-xs text-muted-foreground">
+            Reusable DNS provider API keys and tokens shared across DDNS rules.
+          </p>
+        </div>
+
+        <Button variant="primary" size="sm" onclick={openNewSecretModal}>
+          <Icon name="plus" size={14} />
+          New Secret
+        </Button>
+      </div>
+
+      {#if loadingSecrets && secrets.length === 0}
+        <div class="p-5" aria-busy="true">
+          <div class="flex flex-col gap-2.5">
+            {#each [1, 2] as idx (idx)}
+              <div class="h-11 rounded-lg bg-muted"></div>
+            {/each}
+          </div>
+        </div>
+      {:else if secretsError && secrets.length === 0}
+        <Empty icon="alert" title="Couldn't load provider secrets">
+          {secretsError}
+          {#snippet action()}
+            <Button onclick={() => loadAll(true)}>Retry</Button>
+          {/snippet}
+        </Empty>
+      {:else if secrets.length === 0}
+        <Empty icon="key" title="No provider secrets saved">
+          Save DNS provider credentials once and reuse them across multiple DDNS rules.
+          {#snippet action()}
+            <Button variant="primary" onclick={openNewSecretModal}>
+              <Icon name="plus" size={14} />
+              Create Secret
+            </Button>
+          {/snippet}
+        </Empty>
+      {:else}
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+        <div
+          tabindex="0"
+          role="region"
+          aria-label="Saved provider secrets"
+          class="overflow-x-auto outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
+        >
+          <table class="w-full text-left text-sm">
+            <caption class="sr-only">Saved provider secrets</caption>
+            <thead class="border-b border-border bg-sidebar/75 text-xs font-medium text-muted-foreground">
+              <tr>
+                <th scope="col" class="px-5 py-2.5 font-medium">Name</th>
+                <th scope="col" class="px-3 py-2.5 font-medium">Provider</th>
+                <th scope="col" class="px-3 py-2.5 font-medium">Credentials</th>
+                <th scope="col" class="px-3 py-2.5 font-medium">Used By</th>
+                <th scope="col" class="px-5 py-2.5 text-right font-medium">Actions</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-border">
+              {#each secrets as sec (sec.id)}
+                {@const inUse = (sec.usageCount ?? 0) > 0}
+                {@const missingSecret = hasMissingRequiredSecret(sec)}
+                {@const deleting = deletingSecretId === sec.id}
+                <tr class="transition-colors hover:bg-muted/35">
+                  <th scope="row" class="px-5 py-3 font-mono text-xs font-semibold text-foreground">
+                    <div class="flex items-center gap-1.5">
+                      <Icon name="key" size={13} class="shrink-0 text-muted-foreground" />
+                      <span>{sec.name}</span>
+                    </div>
+                  </th>
+
+                  <td class="px-3 py-3 whitespace-nowrap">
+                    <Tag tone="brand">{providerLabel(sec.provider)}</Tag>
+                  </td>
+
+                  <td class="px-3 py-3">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <span class="font-mono text-xs text-muted-foreground">
+                        {formatSecretSummary(sec)}
+                      </span>
+                      {#if missingSecret}
+                        <Tag tone="warning" dot>Needs secret</Tag>
+                      {/if}
+                    </div>
+                  </td>
+
+                  <td class="px-3 py-3 whitespace-nowrap">
+                    {#if inUse}
+                      <Tag tone="outline" class="tabular-nums">
+                        {formatNumber(sec.usageCount)} {sec.usageCount === 1 ? "rule" : "rules"}
+                      </Tag>
+                    {:else}
+                      <span class="text-xs text-faint-foreground">Unused</span>
+                    {/if}
+                  </td>
+
+                  <td class="px-5 py-3 text-right whitespace-nowrap">
+                    <div class="inline-flex items-center justify-end gap-1">
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        disabled={deleting}
+                        aria-label="Edit secret {sec.name}"
+                        onclick={() => openEditSecretModal(sec)}
+                      >
+                        <Icon name="edit" size={12.5} />
+                        Edit
+                      </Button>
+
+                      <span
+                        title={inUse
+                          ? `Used by ${sec.usageCount} DDNS ${sec.usageCount === 1 ? "rule" : "rules"} — reassign or delete those rules first`
+                          : `Delete secret ${sec.name}`}
+                      >
+                        <Button
+                          variant="danger-ghost"
+                          size="xs"
+                          icon
+                          loading={deleting}
+                          disabled={inUse || deleting}
+                          aria-label="Delete secret {sec.name}"
+                          onclick={() => handleDeleteSecret(sec)}
+                        >
+                          <Icon name="trash" size={13.5} />
+                        </Button>
+                      </span>
+                    </div>
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      {/if}
     </section>
 
     <!-- 2. Data & Retention -->
@@ -821,7 +1029,7 @@ function summarizeUserAgent(ua) {
           Backup
         </h2>
         <p class="mt-0.5 text-xs text-muted-foreground">
-          Export or import <code class="font-mono">config.json</code>-compatible snapshots (<code class="font-mono">who</code>, <code class="font-mono">ddns</code>, <code class="font-mono">webhooks</code>, <code class="font-mono">touch</code>).
+          Export or import <code class="font-mono">config.json</code>-compatible snapshots (<code class="font-mono">who</code>, <code class="font-mono">secrets</code>, <code class="font-mono">ddns</code>, <code class="font-mono">webhooks</code>, <code class="font-mono">touch</code>).
         </p>
       </div>
 
@@ -831,7 +1039,7 @@ function summarizeUserAgent(ua) {
           <div>
             <h3 class="text-sm font-medium text-foreground">Export Configuration</h3>
             <p class="text-xs text-muted-foreground">
-              Download all persisted IAM records, aliases, Route53 rules, webhooks, and touch files as JSON.
+              Download all persisted IAM records, aliases, provider secrets, DDNS rules, webhooks, and touch files as JSON.
             </p>
           </div>
 
@@ -844,11 +1052,11 @@ function summarizeUserAgent(ua) {
             />
             <div class="flex flex-col gap-0.5">
               <label for="{uid}-include-secrets" class="text-xs font-medium text-foreground">
-                Include secrets (Route53 keys &amp; webhook headers)
+                Include secrets (DDNS provider secrets &amp; webhook headers)
               </label>
               <span class="text-xs text-muted-foreground">
                 {#if includeSecrets}
-                  Plaintext AWS secret keys and custom webhook header values will be written to the file and recorded in the Audit Log.
+                  Plaintext DNS provider secrets and custom webhook header values will be written to the file and recorded in the Audit Log.
                 {:else}
                   When unchecked, secrets are safely masked as <code class="font-mono">••••••••</code>.
                 {/if}
@@ -953,7 +1161,7 @@ function summarizeUserAgent(ua) {
                 <Tag tone="success" dot>Ready</Tag>
                 <span class="font-mono font-medium text-foreground">{selectedFileName}</span>
                 <span class="text-muted-foreground">
-                  — {formatNumber(parsedBackup.who.length)} records · {formatNumber(parsedBackup.ddns.length)} DDNS · {formatNumber(parsedBackup.webhooks.length)} webhooks · {formatNumber(parsedBackup.touch.length)} touch
+                  — {formatNumber(parsedBackup.who.length)} records · {formatNumber(parsedBackup.secrets.length)} secrets · {formatNumber(parsedBackup.ddns.length)} DDNS · {formatNumber(parsedBackup.webhooks.length)} webhooks · {formatNumber(parsedBackup.touch.length)} touch
                 </span>
               </div>
               <Button variant="ghost" size="xs" onclick={clearSelectedFile}>
@@ -1007,6 +1215,12 @@ function summarizeUserAgent(ua) {
     </div>
   </div>
 {/if}
+
+<SecretModal
+  bind:open={secretModalOpen}
+  mode={secretModalMode}
+  secret={secretModalItem}
+/>
 
 <style>
   .who-validated-form :is(:user-invalid, [aria-invalid="true"]) {

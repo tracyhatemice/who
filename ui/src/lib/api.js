@@ -145,6 +145,12 @@ export const getRecordHistory = (iam, params = {}) =>
   api("GET", `/records/${encodeURIComponent(iam)}/history${qs(params)}`);
 
 // Shared helpers for Task 10 views
+export const listSecrets = () => api("GET", "/secrets");
+export const createSecret = (payload) => api("POST", "/secrets", payload);
+export const updateSecret = (id, payload) =>
+  api("PUT", `/secrets/${id}`, payload);
+export const deleteSecret = (id) => api("DELETE", `/secrets/${id}`);
+
 export const listDDNS = () => api("GET", "/ddns");
 export const createDDNS = (payload) => api("POST", "/ddns", payload);
 export const updateDDNS = (id, payload) => api("PUT", `/ddns/${id}`, payload);

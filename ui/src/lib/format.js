@@ -106,7 +106,7 @@ export function recordBadges(record) {
 }
 
 export function deliveryKindLabel(kind) {
-  if (kind === "ddns") return "Route53";
+  if (kind === "ddns") return "DDNS";
   if (kind === "webhook") return "Webhook";
   if (kind === "touch") return "Touch";
   return kind || "Delivery";
