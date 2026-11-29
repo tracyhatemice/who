@@ -164,3 +164,84 @@ test("Records table IAM Name column omits alias members while RecordDrawer keeps
     "RecordDrawer must still display alias members",
   );
 });
+
+test("DDNS table omits zoneId under Domain and displays Provider without secret info", () => {
+  const ddnsSrc = fs.readFileSync(
+    path.join(SRC_DIR, "views/DDNS.svelte"),
+    "utf8",
+  );
+  const ddnsAst = parse(ddnsSrc, {
+    modern: true,
+    filename: "DDNS.svelte",
+  });
+
+  const colHeaders = [];
+  const rowHeaderCells = [];
+  const providerCells = [];
+
+  walkAst(ddnsAst.fragment, (node) => {
+    if (node.type === "RegularElement" && node.name === "th") {
+      const scopeAttr = (node.attributes ?? []).find(
+        (a) => a.type === "Attribute" && a.name === "scope",
+      );
+      const scopeVal = scopeAttr?.value?.[0]?.data ?? "";
+      if (scopeVal === "col") {
+        const text = (node.fragment?.nodes ?? [])
+          .filter((n) => n.type === "Text")
+          .map((n) => n.data)
+          .join("")
+          .trim();
+        colHeaders.push(text);
+      } else if (scopeVal === "row") {
+        rowHeaderCells.push(node);
+      }
+    }
+    if (node.type === "RegularElement" && node.name === "td") {
+      const dataCol = (node.attributes ?? []).find(
+        (a) => a.type === "Attribute" && a.name === "data-col",
+      );
+      const colVal = dataCol?.value?.[0]?.data ?? "";
+      if (colVal.toLowerCase().includes("provider")) {
+        providerCells.push({ colVal, node });
+      }
+    }
+  });
+
+  assert.equal(
+    colHeaders[1],
+    "Provider",
+    `expected second DDNS column header to be "Provider", got ${JSON.stringify(colHeaders[1])}`,
+  );
+  assert.equal(rowHeaderCells.length, 1, "expected 1 <th scope=\"row\"> cell in DDNS.svelte");
+
+  let domainRendersDomain = false;
+  let domainRendersZoneId = false;
+  walkAst(rowHeaderCells[0], (node) => {
+    if (node.type === "MemberExpression" && node.property?.type === "Identifier") {
+      if (node.property.name === "domain") domainRendersDomain = true;
+      if (node.property.name === "zoneId") domainRendersZoneId = true;
+    }
+  });
+  assert.equal(domainRendersDomain, true, "Domain cell must render rule.domain");
+  assert.equal(domainRendersZoneId, false, "Domain cell must not render rule.zoneId");
+
+  assert.equal(providerCells.length, 1, "expected 1 Provider <td> cell in DDNS.svelte");
+  assert.equal(
+    providerCells[0].colVal,
+    "Provider",
+    `expected Provider cell data-col="Provider", got ${JSON.stringify(providerCells[0].colVal)}`,
+  );
+
+  let rendersProvider = false;
+  let rendersSecret = false;
+  walkAst(providerCells[0].node, (node) => {
+    if (node.type === "MemberExpression" && node.property?.type === "Identifier") {
+      if (node.property.name === "provider") rendersProvider = true;
+      if (node.property.name === "secretName" || node.property.name === "secretId") {
+        rendersSecret = true;
+      }
+    }
+  });
+  assert.equal(rendersProvider, true, "Provider cell must render rule.provider");
+  assert.equal(rendersSecret, false, "Provider cell must not render secret info");
+});
