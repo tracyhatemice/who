@@ -1,73 +1,151 @@
 <script>
+import { untrack } from "svelte";
 import Button from "../components/Button.svelte";
 import CopyText from "../components/CopyText.svelte";
 import Empty from "../components/Empty.svelte";
+import FilterBar from "../components/FilterBar.svelte";
 import Icon from "../components/Icon.svelte";
 import PageHeader from "../components/PageHeader.svelte";
+import Pagination from "../components/Pagination.svelte";
 import Tag from "../components/Tag.svelte";
+import TimeRangePicker from "../components/TimeRangePicker.svelte";
+import TopBreakdown from "../components/TopBreakdown.svelte";
 import { listAuditLogs } from "../lib/api.js";
+import { addUniqueChip } from "../lib/filterQuery.js";
 import { formatDateTime, formatRelative } from "../lib/format.js";
 import { app } from "../lib/state.svelte.js";
 import { toast } from "../lib/toast.svelte.js";
 
-// Maps exact UI pill labels from Task 10 brief to backend SQLite category values
-const CATEGORIES = [
-  { id: "", label: "All" },
-  { id: "auth", label: "Auth" },
-  { id: "record", label: "Records" },
-  { id: "ddns", label: "DDNS" },
-  { id: "secret", label: "Secrets" },
-  { id: "webhook", label: "Webhooks" },
-  { id: "touch", label: "Touch" },
-  { id: "settings", label: "Settings" },
+const FILTER_SCHEMA = [
+  {
+    key: "category",
+    label: "Category",
+    description: "Audit event category",
+    options: [
+      { value: "auth", label: "auth", description: "OIDC logins & sessions" },
+      { value: "record", label: "record", description: "IAM records & aliases" },
+      { value: "ddns", label: "ddns", description: "Dynamic DNS rules" },
+      { value: "secret", label: "secret", description: "Provider secrets" },
+      { value: "webhook", label: "webhook", description: "HTTP webhooks" },
+      { value: "touch", label: "touch", description: "Touch file rules" },
+      { value: "settings", label: "settings", description: "Retention & backups" },
+    ],
+  },
+  { key: "action", label: "Action", description: "Audit action name" },
+  { key: "actor", label: "Actor", description: "Admin email, sub, or system" },
+  { key: "target", label: "Target", description: "Affected resource" },
+  { key: "ip", label: "IP", description: "Client IP address" },
 ];
 
-let category = $state("");
-let searchDraft = $state("");
-let committedQuery = $state("");
+const AUDIT_TOP_GROUPS = [
+  { key: "categories", title: "Top Categories" },
+  { key: "actions", title: "Top Actions" },
+  { key: "actors", title: "Top Actors" },
+  { key: "targets", title: "Top Targets" },
+  { key: "ips", title: "Top IPs" },
+];
+
+let range = $state("all");
+let customRange = $state(null);
+let filterChips = $state([]);
+let filterText = $state("");
+let committedText = $state("");
+let viewMode = $state("list");
+let page = $state(1);
+let pageSize = $state(50);
 
 let items = $state([]);
-let nextCursor = $state(0);
+let total = $state(0);
+let topData = $state(null);
+let facets = $state({});
 let loading = $state(true);
 let refreshing = $state(false);
-let loadingMore = $state(false);
 let loadError = $state("");
 
 let debounceTimer = null;
+let lastChipSig = "";
 let reqSeq = 0;
+let suppressedQuerySig = "";
 
-function handleSearchInput() {
-  clearTimeout(debounceTimer);
-  debounceTimer = setTimeout(() => {
-    committedQuery = searchDraft.trim();
-  }, 220);
+$effect(() => () => clearTimeout(debounceTimer));
+
+function chipsSig(list) {
+  return (list ?? []).map((c) => `${c?.key ?? ""}\0${c?.value ?? ""}`).join("\n");
 }
 
-function clearSearch() {
-  clearTimeout(debounceTimer);
-  searchDraft = "";
-  committedQuery = "";
+function buildParams(targetPage = page) {
+  const params = {
+    page: targetPage,
+    pageSize,
+    view: viewMode,
+    facets: "1",
+  };
+  if (customRange?.fromMs > 0 && customRange?.toMs > customRange.fromMs) {
+    params.from = customRange.fromMs;
+    params.to = customRange.toMs;
+  } else {
+    params.range = range;
+  }
+
+  const byKey = new Map();
+  for (const chip of filterChips) {
+    const k = String(chip?.key ?? "").toLowerCase();
+    const v = String(chip?.value ?? "").trim();
+    if (!k || !v) continue;
+    if (!byKey.has(k)) byKey.set(k, []);
+    byKey.get(k).push(v);
+  }
+  for (const key of ["category", "action", "actor", "target", "ip"]) {
+    const vals = byKey.get(key);
+    if (vals?.length) params[key] = vals;
+  }
+
+  if (committedText) {
+    params.q = committedText;
+  }
+  return params;
 }
 
-async function load(isManual = false) {
+function querySignature(dataVersion, params) {
+  return JSON.stringify([dataVersion, params]);
+}
+
+async function load(isManual = false, params = buildParams()) {
   const seq = ++reqSeq;
+  const targetView = params.view;
   if (isManual) refreshing = true;
   else loading = true;
 
   try {
-    const res = await listAuditLogs({
-      category: category || undefined,
-      q: committedQuery || undefined,
-      limit: 50,
-    });
+    const res = await listAuditLogs(params);
     if (seq !== reqSeq) return;
-    items = res?.items ?? [];
-    nextCursor = res?.nextCursor ?? 0;
+
+    facets = res?.facets ?? {};
+    total = Number(res?.total ?? 0);
+
+    const serverPage = Math.max(1, Number(res?.page ?? 1) || 1);
+    if (serverPage !== untrack(() => page)) {
+      suppressedQuerySig = querySignature(
+        untrack(() => app.dataVersion),
+        { ...params, page: serverPage },
+      );
+      page = serverPage;
+    }
+
+    if (targetView === "top") {
+      topData = res?.top ?? { total, groups: {} };
+      items = [];
+    } else {
+      items = res?.items ?? [];
+      topData = null;
+    }
     loadError = "";
   } catch (err) {
     if (seq !== reqSeq) return;
     loadError = err?.message || "Failed to load audit log.";
-    if (isManual) toast.error("Failed to refresh audit log", loadError);
+    if (isManual || items.length > 0 || (targetView === "top" && topData)) {
+      toast.error("Failed to load audit log", loadError);
+    }
   } finally {
     if (seq === reqSeq) {
       loading = false;
@@ -77,31 +155,65 @@ async function load(isManual = false) {
 }
 
 $effect(() => {
-  app.dataVersion;
-  category;
-  committedQuery;
-  load(false);
+  const dv = app.dataVersion;
+  const params = buildParams();
+  const sig = querySignature(dv, params);
+  if (sig === suppressedQuerySig) {
+    suppressedQuerySig = "";
+    return;
+  }
+  suppressedQuerySig = "";
+  load(false, params);
 });
 
-async function loadMore() {
-  if (!nextCursor || loadingMore) return;
-  const seq = reqSeq;
-  loadingMore = true;
-  try {
-    const res = await listAuditLogs({
-      category: category || undefined,
-      q: committedQuery || undefined,
-      limit: 50,
-      cursor: nextCursor,
-    });
-    if (seq !== reqSeq) return;
-    items = [...items, ...(res?.items ?? [])];
-    nextCursor = res?.nextCursor ?? 0;
-  } catch (err) {
-    toast.error("Couldn't load older audit events", err?.message);
-  } finally {
-    if (seq === reqSeq) loadingMore = false;
+function handleFilterChange({ chips, text }) {
+  const nextChipSig = chipsSig(chips);
+  const chipsChanged = nextChipSig !== lastChipSig;
+  lastChipSig = nextChipSig;
+  const cleanText = String(text ?? "").trim();
+
+  if (chipsChanged || cleanText === "") {
+    clearTimeout(debounceTimer);
+    page = 1;
+    committedText = cleanText;
+  } else if (cleanText !== committedText) {
+    clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => {
+      page = 1;
+      committedText = cleanText;
+    }, 220);
   }
+}
+
+function handleTimeRangeChange() {
+  page = 1;
+}
+
+function handleTopSelect({ key, value }) {
+  const next = addUniqueChip(filterChips, key, value);
+  if (next !== filterChips) {
+    clearTimeout(debounceTimer);
+    lastChipSig = chipsSig(next);
+    committedText = filterText.trim();
+    filterChips = next;
+    page = 1;
+  }
+}
+
+function setViewMode(nextMode) {
+  if (viewMode === nextMode) return;
+  viewMode = nextMode;
+}
+
+function resetAllFilters() {
+  clearTimeout(debounceTimer);
+  lastChipSig = "";
+  filterChips = [];
+  filterText = "";
+  committedText = "";
+  customRange = null;
+  range = "all";
+  page = 1;
 }
 
 function categoryTone(cat) {
@@ -114,7 +226,18 @@ function categoryTone(cat) {
 }
 
 const hasActiveFilter = $derived(
-  Boolean(category) || Boolean(committedQuery),
+  filterChips.length > 0 ||
+    Boolean(committedText) ||
+    Boolean(customRange) ||
+    range !== "all",
+);
+
+const topSections = $derived(
+  AUDIT_TOP_GROUPS.map((g) => ({
+    key: g.key,
+    title: g.title,
+    items: topData?.groups?.[g.key] ?? [],
+  })),
 );
 </script>
 
@@ -132,79 +255,79 @@ const hasActiveFilter = $derived(
       <Icon name="refresh" size={14} />
       <span class="hidden sm:inline">Refresh</span>
     </Button>
+    <TimeRangePicker
+      bind:range
+      bind:customRange
+      onchange={handleTimeRangeChange}
+    />
   {/snippet}
 
-  <search class="flex w-full flex-wrap items-center justify-between gap-2.5">
-    <div class="relative min-w-[15rem] flex-1 sm:max-w-xs">
-      <label for="audit-log-search" class="sr-only">
-        Search audit log by summary, action, actor email, or IP
-      </label>
-      <Icon
-        name="search"
-        size={14}
-        class="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-faint-foreground"
+  <search class="flex w-full flex-wrap items-start gap-2.5">
+    <div class="min-w-[15rem] flex-1">
+      <FilterBar
+        schema={FILTER_SCHEMA}
+        bind:chips={filterChips}
+        bind:text={filterText}
+        {facets}
+        label="Filter audit log"
+        placeholder="Filter audit log (category: action: actor: target: ip:) or search…"
+        onchange={handleFilterChange}
       />
-      <input
-        id="audit-log-search"
-        data-search-input
-        type="search"
-        autocomplete="off"
-        autocorrect="off"
-        autocapitalize="none"
-        spellcheck="false"
-        placeholder="Search summary, actor, action, or IP…"
-        bind:value={searchDraft}
-        oninput={handleSearchInput}
-        onkeydown={(e) => {
-          if (e.key === "Enter" && !e.isComposing) {
-            clearTimeout(debounceTimer);
-            committedQuery = searchDraft.trim();
-          }
-        }}
-        class="h-8.5 w-full rounded-lg border border-input bg-card pr-8 pl-8.5 text-sm text-foreground shadow-2xs outline-none placeholder:text-faint-foreground focus:border-ring focus:ring-2 focus:ring-ring/40"
-      />
-      {#if searchDraft}
-        <button
-          type="button"
-          aria-label="Clear search"
-          onclick={clearSearch}
-          class="absolute top-1/2 right-2 -translate-y-1/2 rounded p-0.5 text-faint-foreground hover:text-foreground"
-        >
-          <Icon name="x" size={13} />
-        </button>
-      {:else}
-        <kbd
-          aria-hidden="true"
-          class="pointer-events-none absolute top-1/2 right-2.5 -translate-y-1/2 rounded border border-border bg-sidebar px-1.5 py-0.5 font-sans text-[10.5px] font-medium text-faint-foreground"
-        >
-          /
-        </kbd>
-      {/if}
     </div>
 
     <div
       role="group"
-      aria-label="Audit category filter"
-      class="flex flex-wrap items-center gap-1 rounded-lg border border-border bg-sidebar p-0.5"
+      aria-label="View mode"
+      class="inline-flex h-9 shrink-0 items-center gap-0.5 rounded-lg border border-border bg-sidebar p-0.5"
     >
-      {#each CATEGORIES as cat (cat.id)}
-        <button
-          type="button"
-          aria-pressed={category === cat.id}
-          onclick={() => (category = cat.id)}
-          class="inline-flex h-7 items-center rounded-md px-2.5 text-xs font-medium transition-colors {category === cat.id
-            ? 'bg-background text-foreground shadow-2xs ring-1 ring-inset ring-border'
-            : 'text-muted-foreground hover:text-foreground'}"
-        >
-          {cat.label}
-        </button>
-      {/each}
+      <button
+        type="button"
+        aria-pressed={viewMode === "list"}
+        onclick={() => setViewMode("list")}
+        class="inline-flex h-7.5 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/60 motion-reduce:transition-none {viewMode === 'list'
+          ? 'bg-background text-foreground shadow-2xs ring-1 ring-inset ring-border'
+          : 'text-muted-foreground hover:text-foreground'}"
+      >
+        <Icon name="list" size={13.5} />
+        <span>List</span>
+      </button>
+      <button
+        type="button"
+        aria-pressed={viewMode === "top"}
+        onclick={() => setViewMode("top")}
+        class="inline-flex h-7.5 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/60 motion-reduce:transition-none {viewMode === 'top'
+          ? 'bg-background text-foreground shadow-2xs ring-1 ring-inset ring-border'
+          : 'text-muted-foreground hover:text-foreground'}"
+      >
+        <Icon name="bar-chart" size={13.5} />
+        <span>Top</span>
+      </button>
     </div>
   </search>
 </PageHeader>
 
 <div class="flex flex-col gap-4 px-4 pt-4 pb-8 md:px-6">
-  {#if loading && items.length === 0}
+  {#if viewMode === "top"}
+    {#if loadError && !topData}
+      <div class="rounded-xl border border-border bg-card shadow-panel">
+        <Empty icon="alert" title="Couldn't load audit log">
+          {loadError}
+          {#snippet action()}
+            <Button onclick={() => load(true)}>Retry</Button>
+          {/snippet}
+        </Empty>
+      </div>
+    {:else}
+      <div class="transition-opacity motion-reduce:transition-none {loading && topData ? 'opacity-65' : ''}">
+        <TopBreakdown
+          sections={topSections}
+          total={topData?.total ?? total}
+          {loading}
+          onselect={handleTopSelect}
+        />
+      </div>
+    {/if}
+  {:else if loading && items.length === 0}
     <div class="rounded-xl border border-border bg-card p-6 shadow-panel" aria-busy="true">
       <div class="flex flex-col gap-3">
         {#each [1, 2, 3, 4] as idx (idx)}
@@ -228,20 +351,13 @@ const hasActiveFilter = $derived(
         title={hasActiveFilter ? "No matching audit events" : "No audit events yet"}
       >
         {#if hasActiveFilter}
-          No administrative events matched your selected category or search query.
+          No administrative events matched your selected time window or filters.
         {:else}
           OIDC sign-ins, record edits, token rotations, DDNS/webhook tests, and backup operations are logged here automatically.
         {/if}
         {#snippet action()}
           {#if hasActiveFilter}
-            <Button
-              onclick={() => {
-                category = "";
-                clearSearch();
-              }}
-            >
-              Reset filters
-            </Button>
+            <Button onclick={resetAllFilters}>Reset filters</Button>
           {/if}
         {/snippet}
       </Empty>
@@ -252,7 +368,9 @@ const hasActiveFilter = $derived(
       tabindex="0"
       role="region"
       aria-label="Audit log entries"
-      class="who-table-region overflow-x-auto rounded-xl border border-border bg-card shadow-panel outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
+      class="who-table-region overflow-x-auto rounded-xl border border-border bg-card shadow-panel outline-none transition-opacity focus-visible:ring-2 focus-visible:ring-ring/60 motion-reduce:transition-none {loading
+        ? 'opacity-65'
+        : ''}"
     >
       <table class="who-resp-table w-full text-left text-sm">
         <caption class="sr-only">Audit log entries</caption>
@@ -331,18 +449,16 @@ const hasActiveFilter = $derived(
       </table>
     </div>
 
-    {#if nextCursor > 0}
-      <div class="pt-1 text-center">
-        <Button
-          variant="secondary"
-          size="sm"
-          loading={loadingMore}
-          onclick={loadMore}
-        >
-          Load more
-        </Button>
-      </div>
-    {/if}
+    <Pagination
+      {total}
+      {page}
+      {pageSize}
+      onpagechange={(nextPage) => (page = nextPage)}
+      onpagesizechange={(nextSize) => {
+        pageSize = nextSize;
+        page = 1;
+      }}
+    />
   {/if}
 </div>
 
@@ -354,6 +470,12 @@ const hasActiveFilter = $derived(
   .who-resp-table {
     border-collapse: separate;
     border-spacing: 0;
+  }
+
+  .who-resp-table thead {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 1;
   }
 
   @container (width < 680px) {

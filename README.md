@@ -141,7 +141,9 @@ Returns `ok` (`200 OK`, `text/plain`) for container health/readiness checks with
 
 ### OIDC Setup
 
-The Admin UI and `/api/v1/*` management API are protected by OpenID Connect (Authorization Code Flow with `S256` PKCE, `nonce` validation, `HttpOnly`/`SameSite=Lax` SQLite-backed session cookies, and `X-Who-CSRF: 1` protection on mutating requests).
+The Admin UI and `/api/v1/*` management API are protected by OpenID Connect (Authorization Code Flow with `S256` PKCE, `nonce` validation, `HttpOnly`/`SameSite=Lax` SQLite-backed session cookies, per-request allowlist re-verification, `Sec-Fetch-Site: cross-site` rejection, and `X-Who-CSRF: 1` protection on mutating requests and `GET /api/v1/backup/export`).
+
+Unauthenticated requests to the Admin UI root serve a minimal, self-contained HTML sign-in (or setup) page without loading the compiled Admin SPA bundle or exposing `/api/v1/*` routes, while unauthenticated requests to SPA assets return `401 Unauthorized`.
 
 1. Create an OIDC client in your identity provider (Pocket ID, Authelia, Authentik, Keycloak, Google, etc.) with redirect URI:
    - `https://<your-domain>/auth/oidc/callback` (default root mount), or
@@ -149,20 +151,23 @@ The Admin UI and `/api/v1/*` management API are protected by OpenID Connect (Aut
 2. Set `WHO_OIDC_ISSUER` and `WHO_OIDC_CLIENT_ID` (plus `WHO_OIDC_CLIENT_SECRET` for confidential clients).
 3. Restrict admin access via `WHO_OIDC_ALLOWED_EMAILS` (requires `email_verified: true` from the provider) and/or `WHO_OIDC_ALLOWED_SUBS`.
 
-When OIDC is **not** configured, `who` runs normally for all public `/whoami`, `/iam`, and `/whois` traffic while keeping the Admin UI and `/api/v1/*` locked (`503 Service Unavailable`).
+When OIDC is **not** configured, `who` runs normally for all public `/whoami`, `/iam`, and `/whois` traffic while serving the locked setup guide at the Admin UI root and returning `503 Service Unavailable` on `/api/v1/*`.
 
 ### Dashboard Views
 
 - **Overview**: 24-hour KPI summary (persisted/ephemeral/alias counts, IP changes, `/iam`, `/whois`, and `/whoami` request totals, delivery errors), stacked 24h traffic histogram, recent IP changes with delivery badges, and recent delivery failures.
-- **Records & Aliases**: Search and manage persisted records, dynamic aliases, and in-memory ephemeral records; promote ephemeral records to SQLite in one click; generate/rotate/clear `/iam` bearer tokens; trigger manual syncs; and inspect per-record **DNS / IP History** (`old_ip → new_ip`) alongside child DDNS, webhook, and touch delivery outcomes in a slide-over drawer.
-- **Integrations (DDNS & Webhooks)**: Create, edit, enable/disable, and test DDNS rules and HTTP webhook notifications. DDNS rules reference reusable provider credential bundles managed under **Settings → Provider Secrets**, and sensitive values (`secret_key`, future API tokens, and webhook headers) are masked (`••••••••`) in API responses and preserved on edit unless explicitly replaced.
-- **Touch Files**: Manage JSON mirror file rules, preview the live flattened JSON payload (`{"iam", "ip", "last_update"}`), toggle rules on/off, and trigger immediate disk writes.
-- **Access Log**: Time-bucketed public traffic histogram (`1h` / `24h` / `7d` / `30d`), cursor-paginated request log across `/whoami`, `/iam`, and `/whois` with rich filters (endpoint kind, IAM name, client IP, IP-changed only, errors only, free-text search), and a request inspection drawer.
-- **Audit Log**: Cursor-paginated security and configuration trail covering OIDC logins, logouts, denied attempts, record/integration edits, token rotations, retention updates, and backup imports.
-- **Settings & Backup**:
-  - **Log Retention**: Configure automatic hourly pruning windows (`access_logs` default `30` days, `audit_logs` default `90` days, `ip_history` default `0` / keep forever), view live `who.db` disk usage, or run manual pruning.
-  - **Active Sessions**: Inspect and revoke active OIDC admin sessions.
-  - **Backup & Restore**: Export the current configuration as a `config.json`-compatible JSON snapshot, or import a JSON backup in **Merge** (non-destructive upsert) or **Replace** mode.
+- **Records**: Tokenized `key:value` filtering (`state:`, `type:`, `auth:`, `iam:`, `ip:`, `member:` plus free-text search) and numbered pagination across persisted records, dynamic aliases, and in-memory ephemeral records; explicit `Persisted` / `Ephemeral` badges; aligned `Sync`, `Edit`, `⋯`, and `Delete` actions (one-click persist to SQLite, `/iam` bearer token generation/rotation/clearing, manual syncs); and a paginated per-record **DNS / IP History** (`old_ip → new_ip`) drawer with child DDNS, webhook, and touch delivery outcomes.
+- **DDNS**: Standalone view to create, edit, enable/disable, filter (`iam:`, `provider:`, `secret:`, `domain:`, `zone:`, `ip-version:`, `status:`), paginate, and manually trigger (`Sync`) dynamic DNS rules. Rules reference reusable provider credential bundles managed under **Settings → Provider Secrets**, with sensitive values masked (`••••••••`) in API responses and preserved on edit unless explicitly replaced.
+- **Webhooks**: Standalone view to create, edit, enable/disable, filter (`iam:`, `method:`, `url:`, `status:`), paginate, and test outbound HTTP webhook notifications, with header values masked (`••••••••`) in API responses.
+- **Touch Files**: Filter (`iam:`, `path:`, `ip:`, `status:`), paginate, and manage JSON mirror file rules, preview the live flattened JSON payload (`{"iam", "ip", "last_update"}`), toggle rules on/off, and trigger immediate disk writes.
+- **Access Log**: Compact time-range picker (`1h` / `24h` / `7d` / `30d` / `All time` / custom range + `Refresh`), interactive stacked traffic histogram with range brushing, tokenized autocomplete filter bar (`endpoint:`, `iam:`, `method:`, `status:`, `ip:`, `changed:`, `user-agent:` plus free-text search), and a **`List | Top`** toggle switching between a server-paginated request log (with slide-over inspection drawer) and SQL-aggregated ranked breakdown cards (`Top Endpoints`, `Top IAMs`, `Top Client IPs`, `Top Status Codes`, `Top User-Agents`) with click-to-filter drill-down.
+- **Audit Log**: Time-range picker (`All time` default plus `1h` / `24h` / `7d` / `30d` / custom range + `Refresh`), tokenized autocomplete filter bar (`category:`, `action:`, `actor:`, `target:`, `ip:` plus free-text search), and a **`List | Top`** toggle switching between a server-paginated security/audit trail and SQL-aggregated breakdown cards (`Top Categories`, `Top Actions`, `Top Actors`, `Top Targets`, `Top IPs`) with click-to-filter drill-down.
+- **Settings**:
+  - **Appearance**: Switch between Light, Dark, and System color themes.
+  - **Provider Secrets**: Manage and paginate reusable DDNS provider credential bundles.
+  - **Data & Retention**: Configure automatic hourly pruning windows (`access_logs` default `30` days, `audit_logs` default `90` days, `ip_history` default `0` / keep forever), view live `who.db` disk usage, or run manual pruning.
+  - **Sign-In Sessions**: Inspect and revoke active OIDC admin sessions.
+  - **Backup**: Export the current configuration as a `config.json`-compatible JSON snapshot (via CSRF-protected fetch, optionally including secrets), or import a JSON backup in **Merge** (non-destructive upsert) or **Replace** mode.
 
 ## Core Features
 
