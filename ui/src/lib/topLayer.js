@@ -57,57 +57,83 @@ export function closeTopLayer(dialogEl) {
   if (!dialogEl) return Promise.resolve();
   if (!dialogEl.open) {
     dialogEl.removeAttribute?.("data-closing");
+    activeCloses.delete(dialogEl);
     return Promise.resolve();
   }
 
   if (supportsTopLayerExit()) {
     dialogEl.removeAttribute?.("data-closing");
+    activeCloses.delete(dialogEl);
     dialogEl.close();
     return Promise.resolve();
   }
 
   const existing = activeCloses.get(dialogEl);
   if (existing && dialogEl.hasAttribute?.("data-closing")) {
-    return existing;
+    return existing.promise;
   }
 
-  const run = (async () => {
-    dialogEl.setAttribute("data-closing", "");
-    let timer;
-    try {
-      const animations = dialogEl.getAnimations?.({ subtree: true }) ?? [];
-      if (animations.length > 0) {
-        await Promise.race([
-          Promise.allSettled(animations.map((anim) => anim.finished)),
-          new Promise((resolve) => {
-            timer = setTimeout(resolve, 450);
-          }),
-        ]);
-      }
-    } finally {
-      clearTimeout(timer);
+  const token = { promise: null };
+  activeCloses.set(dialogEl, token);
+  dialogEl.setAttribute("data-closing", "");
+
+  const animations = (dialogEl.getAnimations?.() ?? []).filter(
+    (anim) => anim && anim.effect?.getTiming?.().iterations !== Infinity,
+  );
+
+  if (animations.length === 0) {
+    if (activeCloses.get(dialogEl) === token) {
       activeCloses.delete(dialogEl);
     }
+    if (dialogEl.hasAttribute("data-closing")) {
+      if (dialogEl.open) {
+        dialogEl.close();
+      }
+      dialogEl.removeAttribute("data-closing");
+    }
+    return Promise.resolve();
+  }
 
-    if (!dialogEl.hasAttribute("data-closing")) return;
+  let timer;
+  const promise = (async () => {
+    let isCurrent = false;
+    try {
+      await Promise.race([
+        Promise.allSettled(animations.map((anim) => anim.finished)),
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, 450);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+      isCurrent = activeCloses.get(dialogEl) === token;
+      if (isCurrent) {
+        activeCloses.delete(dialogEl);
+      }
+    }
+
+    if (!isCurrent || !dialogEl.hasAttribute("data-closing")) return;
     if (dialogEl.open) {
       dialogEl.close();
     }
     dialogEl.removeAttribute("data-closing");
   })();
 
-  activeCloses.set(dialogEl, run);
-  return run;
+  token.promise = promise;
+  return promise;
 }
 
 /**
- * Returns true when native CSS Anchor Positioning (`position-area`) is supported.
+ * Returns true when native CSS Anchor Positioning (`position-area` and `anchor-name`) is supported.
  *
  * @returns {boolean}
  */
 export function supportsAnchorPositioning() {
   if (typeof window === "undefined") return false;
-  return Boolean(window.CSS?.supports?.("position-area", "block-end"));
+  return Boolean(
+    window.CSS?.supports?.("position-area", "block-end") &&
+      window.CSS?.supports?.("anchor-name", "--a"),
+  );
 }
 
 /**

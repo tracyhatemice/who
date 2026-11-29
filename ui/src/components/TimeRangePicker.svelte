@@ -36,6 +36,7 @@ const uid = $props.id();
 const panelId = $derived(`${uid}-time-panel`);
 const startInputId = $derived(`${uid}-start`);
 const endInputId = $derived(`${uid}-end`);
+const anchorName = $derived(`--who-anchor-${uid.replace(/[^a-zA-Z0-9_-]/g, "-")}`);
 
 let triggerEl = $state(null);
 let panelEl = $state(null);
@@ -43,6 +44,7 @@ let open = $state(false);
 let startDraft = $state("");
 let endDraft = $state("");
 let validationError = $state("");
+let wasOpenOnPointerDown = false;
 
 const supportsInvoker =
   typeof HTMLButtonElement !== "undefined" &&
@@ -124,11 +126,22 @@ function closePanel(restoreFocus = false) {
   }
 }
 
+function handleTriggerPointerDown() {
+  wasOpenOnPointerDown = open || Boolean(panelEl?.matches?.(":popover-open"));
+}
+
+function handleTriggerKeydown() {
+  wasOpenOnPointerDown = false;
+}
+
 function handleTriggerClick() {
+  const pressedWhileOpen = wasOpenOnPointerDown;
+  wasOpenOnPointerDown = false;
   if (!supportsInvoker) {
-    if (open) {
+    if (open || panelEl?.matches?.(":popover-open")) {
       closePanel(false);
-    } else {
+    } else if (!pressedWhileOpen) {
+      // Avoid reopening right after native pointerup light-dismiss closed the popover
       panelEl?.showPopover?.({ source: triggerEl });
     }
   }
@@ -196,7 +209,16 @@ function resetRange() {
   aria-controls={panelId}
   aria-label="Time range: {triggerLabel}"
   class="h-8 gap-1.5 px-2.5 text-xs tabular-nums {hasCustom ? 'ring-1 ring-inset ring-ring/50' : ''}"
+  style="anchor-name: {anchorName};"
   {...({ commandfor: panelId, command: "toggle-popover" })}
+  onpointerdown={handleTriggerPointerDown}
+  onpointercancel={() => {
+    wasOpenOnPointerDown = false;
+  }}
+  onblur={() => {
+    wasOpenOnPointerDown = false;
+  }}
+  onkeydown={handleTriggerKeydown}
   onclick={handleTriggerClick}
 >
   <Icon name="clock" size={14} class="text-muted-foreground" />
@@ -210,6 +232,7 @@ function resetRange() {
   id={panelId}
   popover="auto"
   ontoggle={handleToggle}
+  style="position-anchor: {anchorName};"
   class="who-popover-anchored w-[min(21rem,calc(100dvw-1rem))] rounded-xl border border-border bg-popover p-2 text-popover-foreground shadow-overlay"
 >
   <div role="group" aria-label="Preset time ranges" class="flex flex-col gap-0.5">

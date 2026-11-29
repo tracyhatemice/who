@@ -16,6 +16,7 @@ let {
 const uid = $props.id();
 const triggerId = $derived(`${uid}-trigger`);
 const menuId = $derived(`${uid}-menu`);
+const anchorName = $derived(`--who-anchor-${uid.replace(/[^a-zA-Z0-9_-]/g, "-")}`);
 
 let triggerEl = $state(null);
 let menuEl = $state(null);
@@ -25,6 +26,7 @@ let open = $state(false);
 let enterOnOpen = false;
 let enterLastOnOpen = false;
 let lastInputWasPointer = false;
+let wasOpenOnPointerDown = false;
 
 const supportsFocusGroup =
   typeof HTMLElement !== "undefined" && "focusGroup" in HTMLElement.prototype;
@@ -103,14 +105,18 @@ function closeMenu(restoreFocus = false) {
 function handleTriggerPointerDown(e) {
   e.stopPropagation();
   lastInputWasPointer = true;
+  wasOpenOnPointerDown = open || Boolean(menuEl?.matches?.(":popover-open"));
 }
 
 function handleTriggerClick(e) {
   e.stopPropagation();
+  const pressedWhileOpen = wasOpenOnPointerDown;
+  wasOpenOnPointerDown = false;
   if (!supportsInvoker) {
-    if (open) {
+    if (open || menuEl?.matches?.(":popover-open")) {
       closeMenu(false);
-    } else {
+    } else if (!pressedWhileOpen) {
+      // Avoid reopening right after native pointerup light-dismiss closed the popover
       enterOnOpen = !lastInputWasPointer;
       enterLastOnOpen = false;
       menuEl?.showPopover?.({ source: triggerEl });
@@ -124,6 +130,7 @@ function handleTriggerClick(e) {
 
 function handleTriggerKeydown(e) {
   lastInputWasPointer = false;
+  wasOpenOnPointerDown = false;
   if (e.key === "ArrowDown" || e.key === "ArrowUp") {
     e.preventDefault();
     e.stopPropagation();
@@ -246,8 +253,15 @@ function handleItemClick(e, item) {
   aria-haspopup="menu"
   aria-expanded={open ? "true" : "false"}
   class={open ? "bg-foreground/8 text-foreground" : ""}
+  style="anchor-name: {anchorName};"
   {...({ commandfor: menuId, command: "toggle-popover" })}
   onpointerdown={handleTriggerPointerDown}
+  onpointercancel={() => {
+    wasOpenOnPointerDown = false;
+  }}
+  onblur={() => {
+    wasOpenOnPointerDown = false;
+  }}
   onkeydown={handleTriggerKeydown}
   onclick={handleTriggerClick}
 >
@@ -260,6 +274,7 @@ function handleItemClick(e, item) {
   id={menuId}
   popover="auto"
   ontoggle={handleToggle}
+  style="position-anchor: {anchorName};"
   class="who-popover-anchored min-w-44 rounded-xl border border-border bg-popover p-1 text-popover-foreground shadow-overlay"
 >
   <!-- Nested wrapper required so Chromium retains focusgroup keyboard navigation inside popover -->

@@ -88,6 +88,115 @@ test("closeTopLayer aborts close if data-closing was removed by a reopen", async
   assert.equal(dialog.closeCalls, 0);
 });
 
+test("closeTopLayer ignores child subtree spinners and infinite animations", async () => {
+  const seenOpts = [];
+  let resolveExit;
+  const exitAnim = {
+    effect: { getTiming: () => ({ iterations: 1 }) },
+    finished: new Promise((r) => {
+      resolveExit = r;
+    }),
+  };
+  const infiniteSpinner = {
+    effect: { getTiming: () => ({ iterations: Infinity }) },
+    finished: new Promise(() => {}),
+  };
+
+  const dialog = {
+    open: true,
+    closeCalls: 0,
+    attrs: new Map(),
+    setAttribute(name, val = "") {
+      this.attrs.set(name, String(val));
+    },
+    hasAttribute(name) {
+      return this.attrs.has(name);
+    },
+    removeAttribute(name) {
+      this.attrs.delete(name);
+    },
+    getAnimations(opts) {
+      seenOpts.push(opts);
+      if (opts?.subtree) {
+        return [exitAnim, infiniteSpinner];
+      }
+      return [exitAnim, infiniteSpinner];
+    },
+    close() {
+      this.closeCalls += 1;
+      this.open = false;
+    },
+  };
+
+  const startedAt = Date.now();
+  const closing = closeTopLayer(dialog);
+  resolveExit();
+  await closing;
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.equal(seenOpts.length, 1);
+  assert.equal(Boolean(seenOpts[0]?.subtree), false);
+  assert.ok(elapsedMs < 200, `expected fast exit without 450ms stall, got ${elapsedMs}ms`);
+  assert.equal(dialog.open, false);
+  assert.equal(dialog.closeCalls, 1);
+});
+
+test("closeTopLayer cleans activeCloses synchronously when there are no animations", async () => {
+  const dialog = createMockDialog({ open: true, animations: [] });
+  await closeTopLayer(dialog);
+  assert.equal(dialog.open, false);
+  assert.equal(dialog.closeCalls, 1);
+
+  // Reopen with data-closing set; stale settled promise must not block subsequent close
+  dialog.open = true;
+  dialog.setAttribute("data-closing", "");
+  await closeTopLayer(dialog);
+  assert.equal(dialog.open, false);
+  assert.equal(dialog.closeCalls, 2);
+  assert.equal(dialog.hasAttribute("data-closing"), false);
+});
+
+test("closeTopLayer isolates tokens across reopen-then-reclose races", async () => {
+  let rejectAnim1;
+  let resolveAnim2;
+  const anim1 = {
+    finished: new Promise((_, rej) => {
+      rejectAnim1 = rej;
+    }),
+  };
+  const anim2 = {
+    finished: new Promise((res) => {
+      resolveAnim2 = res;
+    }),
+  };
+
+  let callCount = 0;
+  const dialog = createMockDialog({ open: true });
+  dialog.getAnimations = () => {
+    callCount += 1;
+    return callCount === 1 ? [anim1] : [anim2];
+  };
+
+  const run1 = closeTopLayer(dialog);
+  assert.equal(dialog.hasAttribute("data-closing"), true);
+
+  // Cancel first close by reopening, then immediately start a second close before microtasks flush
+  dialog.removeAttribute("data-closing");
+  rejectAnim1(new Error("AbortError"));
+  const run2 = closeTopLayer(dialog);
+
+  await run1;
+  assert.equal(dialog.open, true);
+  assert.equal(dialog.closeCalls, 0);
+  assert.equal(dialog.hasAttribute("data-closing"), true);
+
+  resolveAnim2();
+  await run2;
+  assert.equal(dialog.open, false);
+  assert.equal(dialog.closeCalls, 1);
+  assert.equal(dialog.hasAttribute("data-closing"), false);
+});
+
 test("computeAnchoredRect places below trigger, flips above/left, and clamps inside viewport", () => {
   // Normal placement below and left-aligned
   assert.deepEqual(
