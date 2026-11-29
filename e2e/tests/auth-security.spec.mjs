@@ -116,17 +116,37 @@ test.describe("Auth & CSRF Security Boundaries", () => {
       const freshSession = beforeCookies.find((c) => c.name === "who_session");
       expect(freshSession?.value).toBeTruthy();
 
-      await freshPage
-        .locator('aside[aria-label="Main navigation"]')
-        .getByRole("button", { name: "Sign out" })
-        .click();
+      const [logoutResponse] = await Promise.all([
+        freshPage.waitForResponse(
+          (res) =>
+            res.url() === `${APP_URL}/who/auth/logout` &&
+            res.request().method() === "POST",
+        ),
+        freshPage
+          .locator('aside[aria-label="Main navigation"]')
+          .getByRole("button", { name: "Sign out" })
+          .click(),
+      ]);
+      expect(logoutResponse.status()).toBe(200);
+      expect(logoutResponse.request().method()).toBe("POST");
+      expect(logoutResponse.request().headers()["x-who-csrf"]).toBe("1");
+      expect(logoutResponse.headers()["content-type"]).toContain("application/json");
 
       await expect(freshPage).toHaveURL(`${APP_URL}/who/`);
       await expect(freshPage.locator('a[href="./auth/oidc/login"]')).toBeVisible();
       await expect(freshPage.getByRole("alert")).toHaveCount(0);
 
+      const postLogoutHtml = await freshPage.content();
+      expect(postLogoutHtml).not.toContain("/who/assets/");
+      expect(postLogoutHtml).not.toContain("/api/v1/");
+
       const afterCookies = await freshContext.cookies(`${APP_URL}/who/`);
       expect(afterCookies.some((c) => c.name === "who_session")).toBe(false);
+
+      const revokedAssetRes = await rawAppFetch("GET", "/who/assets/nonexistent.js", {
+        cookieHeader: `who_session=${freshSession.value}`,
+      });
+      expect(revokedAssetRes.status).toBe(401);
 
       const revokedRes = await rawAppFetch("GET", "/who/api/v1/records", {
         cookieHeader: `who_session=${freshSession.value}`,

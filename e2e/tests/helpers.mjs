@@ -292,7 +292,10 @@ export async function loginViaAuthelia(page, creds = ADMIN_USER) {
   await signInButton.click();
 
   await page.waitForURL(
-    (url) => url.origin === APP_URL && url.pathname.startsWith("/who/"),
+    (url) =>
+      url.origin === APP_URL &&
+      url.pathname.startsWith("/who/") &&
+      !url.pathname.startsWith("/who/auth/"),
     { timeout: 20_000 },
   );
 }
