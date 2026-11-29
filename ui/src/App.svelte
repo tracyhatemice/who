@@ -17,7 +17,7 @@ import {
 } from "./lib/state.svelte.js";
 import AccessLog from "./views/AccessLog.svelte";
 import AuditLog from "./views/AuditLog.svelte";
-import Integrations from "./views/Integrations.svelte";
+import DDNS from "./views/DDNS.svelte";
 import Login from "./views/Login.svelte";
 import Overview from "./views/Overview.svelte";
 import RecordDrawer from "./views/RecordDrawer.svelte";
@@ -25,6 +25,7 @@ import RecordModal from "./views/RecordModal.svelte";
 import Records from "./views/Records.svelte";
 import Settings from "./views/Settings.svelte";
 import Touch from "./views/Touch.svelte";
+import Webhooks from "./views/Webhooks.svelte";
 
 onMount(() => {
   initApp();
@@ -191,8 +192,10 @@ const tokenCurlSnippet = $derived.by(() => {
             onopenmodal={openRecordModal}
             ontokenrevealed={(info) => (tokenReveal = info)}
           />
-        {:else if app.route.view === "integrations"}
-          <Integrations />
+        {:else if app.route.view === "ddns"}
+          <DDNS />
+        {:else if app.route.view === "webhooks"}
+          <Webhooks />
         {:else if app.route.view === "touch"}
           <Touch />
         {:else if app.route.view === "access"}

@@ -261,8 +261,5 @@ export async function exportBackup(includeSecrets = false) {
   return { blob, filename };
 }
 
-export const backupExportHref = (includeSecrets = false) =>
-  url(`api/v1/backup/export${qs({ include_secrets: includeSecrets ? "true" : "false" })}`);
-
 export const importBackup = (mode, payload) =>
   api("POST", `/backup/import${qs({ mode })}`, payload);

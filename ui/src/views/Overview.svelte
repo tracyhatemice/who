@@ -189,7 +189,7 @@ function openCreateRecord() {
       <!-- DDNS Health -->
       <button
         type="button"
-        onclick={() => navigate("integrations")}
+        onclick={() => navigate("ddns")}
         class="group flex flex-col justify-between rounded-xl border border-border bg-card p-4 text-left shadow-panel transition-colors hover:border-input focus-visible:ring-2 focus-visible:ring-ring/60"
       >
         <div class="flex w-full items-center justify-between gap-2">

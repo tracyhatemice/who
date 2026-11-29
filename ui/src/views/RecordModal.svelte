@@ -22,15 +22,19 @@ let memberDraft = $state("");
 let saving = $state(false);
 let error = $state("");
 
+const isEphemeralPrefill = $derived(
+  mode === "create" && Boolean(record?.ephemeral),
+);
+
 // Reset form state whenever modal opens or target record changes
 $effect(() => {
   if (!open) return;
   error = "";
   memberDraft = "";
-  if (mode === "edit" && record) {
+  if ((mode === "edit" || mode === "create") && record) {
     iam = record.iam ?? "";
     isAlias = Boolean(record.isAlias);
-    ip = record.ip ?? "";
+    ip = record.ip ?? record.ips?.[0] ?? "";
     members = Array.isArray(record.alias) ? [...record.alias] : [];
   } else {
     iam = "";
@@ -140,10 +144,16 @@ async function handleSubmit(e) {
 <Dialog
   bind:open
   size="md"
-  title={mode === "edit" ? `Edit ${record?.iam ?? "record"}` : "Create Record or Alias"}
+  title={mode === "edit"
+    ? `Edit ${record?.iam ?? "record"}`
+    : isEphemeralPrefill
+      ? `Persist & Edit ${record.iam}`
+      : "Create Record or Alias"}
   description={mode === "edit"
     ? "Update the stored IP address or reconfigure alias membership."
-    : "Register a persisted IAM host mapping or group multiple hosts under an alias."}
+    : isEphemeralPrefill
+      ? "Save this ephemeral in-memory record to SQLite and optionally update its IP or convert it into an alias."
+      : "Register a persisted IAM host mapping or group multiple hosts under an alias."}
 >
   <form id="record-modal-form" class="flex flex-col gap-4" onsubmit={handleSubmit}>
     <!-- Record Type Switcher -->
@@ -192,7 +202,7 @@ async function handleSubmit(e) {
         <input
           id="record-iam-input"
           type="text"
-          autofocus
+          autofocus={!record}
           autocomplete="off"
           autocapitalize="off"
           spellcheck="false"
@@ -226,7 +236,7 @@ async function handleSubmit(e) {
         <input
           id="record-ip-input"
           type="text"
-          autofocus={mode === "edit"}
+          autofocus={mode === "edit" || isEphemeralPrefill}
           autocomplete="off"
           autocapitalize="off"
           spellcheck="false"
@@ -333,7 +343,15 @@ async function handleSubmit(e) {
       variant="primary"
       loading={saving}
     >
-      {mode === "edit" ? "Save Changes" : isAlias ? "Create Alias" : "Create Record"}
+      {mode === "edit"
+        ? "Save Changes"
+        : isEphemeralPrefill
+          ? isAlias
+            ? "Save as Alias"
+            : "Persist & Save"
+          : isAlias
+            ? "Create Alias"
+            : "Create Record"}
     </Button>
   {/snippet}
 </Dialog>

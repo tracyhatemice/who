@@ -86,17 +86,18 @@ export function isIPv6(ip) {
 
 export function recordBadges(record) {
   if (!record) return [];
-  const badges = [];
+  const badges = [
+    record.ephemeral
+      ? { label: "Ephemeral", tone: "warning", dot: true }
+      : { label: "Persisted", tone: "outline" },
+  ];
   if (record.isAlias) {
-    badges.push({ label: "Alias", tone: "warning" });
+    badges.push({ label: "Alias", tone: "brand" });
     return badges;
-  }
-  if (record.ephemeral) {
-    badges.push({ label: "Ephemeral", tone: "warning" });
   }
   const ip = record.ip || record.ips?.[0] || "";
   if (!ip) {
-    if (!record.ephemeral) badges.push({ label: "Unset", tone: "neutral" });
+    badges.push({ label: "Unset", tone: "neutral" });
   } else if (isIPv6(ip)) {
     badges.push({ label: "IPv6", tone: "brand" });
   } else {

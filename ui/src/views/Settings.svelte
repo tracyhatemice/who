@@ -4,10 +4,11 @@ import Button from "../components/Button.svelte";
 import Empty from "../components/Empty.svelte";
 import Icon from "../components/Icon.svelte";
 import PageHeader from "../components/PageHeader.svelte";
+import Pagination from "../components/Pagination.svelte";
 import Tag from "../components/Tag.svelte";
 import {
-  backupExportHref,
   deleteSecret,
+  exportBackup,
   getSettings,
   importBackup,
   listSecrets,
@@ -22,6 +23,7 @@ import {
   formatNumber,
   formatRelative,
 } from "../lib/format.js";
+import { paginateSlice } from "../lib/pagination.js";
 import {
   formatSecretSummary,
   hasMissingRequiredSecret,
@@ -70,6 +72,8 @@ let pruning = $state(false);
 
 // Provider Secrets State
 let secrets = $state([]);
+let secretsPage = $state(1);
+let secretsPageSize = $state(25);
 let loadingSecrets = $state(true);
 let secretsError = $state("");
 let deletingSecretId = $state(null);
@@ -79,9 +83,18 @@ let secretModalItem = $state(null);
 
 // Sessions State
 let sessions = $state([]);
+let sessionsPage = $state(1);
+let sessionsPageSize = $state(25);
 let loadingSessions = $state(true);
 let sessionsError = $state("");
 let revokingPrefix = $state(null);
+
+const secretsPaged = $derived(
+  paginateSlice(secrets, secretsPage, secretsPageSize),
+);
+const sessionsPaged = $derived(
+  paginateSlice(sessions, sessionsPage, sessionsPageSize),
+);
 
 // Backup State
 let includeSecrets = $state(false);
@@ -357,25 +370,13 @@ async function handleExportBackup() {
   if (exporting) return;
   exporting = true;
   try {
-    const res = await fetch(backupExportHref(includeSecrets), {
-      method: "GET",
-      credentials: "same-origin",
-    });
-    if (res.status === 401) {
-      app.authenticated = false;
-      return;
-    }
-    if (!res.ok) {
-      const errBody = await res.json().catch(() => ({}));
-      throw new Error(errBody?.error || `Export failed (${res.status})`);
-    }
-    const blob = await res.blob();
+    const { blob, filename } = await exportBackup(includeSecrets);
     const dlUrl = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = dlUrl;
-    link.download = includeSecrets
-      ? "who-backup-with-secrets.json"
-      : "who-backup.json";
+    link.download =
+      filename ||
+      (includeSecrets ? "who-backup-with-secrets.json" : "who-backup.json");
     document.body.appendChild(link);
     link.click();
     link.remove();
@@ -519,7 +520,7 @@ function summarizeUserAgent(ua) {
 </script>
 
 <PageHeader
-  title="Settings & Backup"
+  title="Settings"
   description="Provider secrets, log retention policies, active admin sessions, and config.json-compatible backups."
 />
 
@@ -677,7 +678,7 @@ function summarizeUserAgent(ua) {
               </tr>
             </thead>
             <tbody class="divide-y divide-border">
-              {#each secrets as sec (sec.id)}
+              {#each secretsPaged.items as sec (sec.id)}
                 {@const inUse = (sec.usageCount ?? 0) > 0}
                 {@const missingSecret = hasMissingRequiredSecret(sec)}
                 {@const deleting = deletingSecretId === sec.id}
@@ -751,6 +752,22 @@ function summarizeUserAgent(ua) {
             </tbody>
           </table>
         </div>
+
+        {#if secretsPaged.total > secretsPaged.pageSize || secretsPageSize > 25}
+          <div class="border-t border-border bg-sidebar/35 px-5 py-2.5">
+            <Pagination
+              total={secretsPaged.total}
+              page={secretsPaged.page}
+              pageSize={secretsPaged.pageSize}
+              compact
+              onpagechange={(nextPage) => (secretsPage = nextPage)}
+              onpagesizechange={(nextSize) => {
+                secretsPageSize = nextSize;
+                secretsPage = 1;
+              }}
+            />
+          </div>
+        {/if}
       {/if}
     </section>
 
@@ -963,7 +980,7 @@ function summarizeUserAgent(ua) {
         </Empty>
       {:else}
         <ul class="divide-y divide-border" aria-label="Active OIDC sessions">
-          {#each sessions as sess (sess.idPrefix)}
+          {#each sessionsPaged.items as sess (sess.idPrefix)}
             <li class="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
               <div class="flex min-w-0 flex-1 items-start gap-3">
                 <span
@@ -1015,6 +1032,22 @@ function summarizeUserAgent(ua) {
             </li>
           {/each}
         </ul>
+
+        {#if sessionsPaged.total > sessionsPaged.pageSize || sessionsPageSize > 25}
+          <div class="border-t border-border bg-sidebar/35 px-5 py-2.5">
+            <Pagination
+              total={sessionsPaged.total}
+              page={sessionsPaged.page}
+              pageSize={sessionsPaged.pageSize}
+              compact
+              onpagechange={(nextPage) => (sessionsPage = nextPage)}
+              onpagesizechange={(nextSize) => {
+                sessionsPageSize = nextSize;
+                sessionsPage = 1;
+              }}
+            />
+          </div>
+        {/if}
       {/if}
     </section>
 
