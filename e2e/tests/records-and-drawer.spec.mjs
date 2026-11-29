@@ -144,6 +144,31 @@ test.describe("Records CRUD, Ephemeral Persist, Alias Drawer & Bearer Token Life
     expect(whoisAlias.status).toBe(200);
     expect(whoisAlias.text.trim()).toBe("198.51.100.52\n198.51.100.61");
 
+    // 4b. Alias edit (remove member -> verify /whois -> restore member)
+    await aliasRow.getByRole("button", { name: `Edit ${ALIAS_RECORD}` }).click();
+    dialog = page.locator("dialog[open]").filter({
+      has: page.getByRole("heading", { name: `Edit ${ALIAS_RECORD}`, level: 1 }),
+    });
+    await expect(dialog).toBeVisible();
+    await dialog.getByRole("button", { name: `Remove ${EPHEMERAL_RECORD}` }).click();
+    await dialog.getByRole("button", { name: "Save Changes" }).click();
+    await expect(dialog).toBeHidden();
+
+    const whoisAliasEdited = await rawAppFetch("GET", `/whois/${ALIAS_RECORD}`);
+    expect(whoisAliasEdited.status).toBe(200);
+    expect(whoisAliasEdited.text.trim()).toBe("198.51.100.52");
+
+    await aliasRow.getByRole("button", { name: `Edit ${ALIAS_RECORD}` }).click();
+    await expect(dialog).toBeVisible();
+    await dialog.locator("#alias-member-input").fill(EPHEMERAL_RECORD);
+    await dialog.locator("#alias-member-input").press("Enter");
+    await dialog.getByRole("button", { name: "Save Changes" }).click();
+    await expect(dialog).toBeHidden();
+
+    const whoisAliasRestored = await rawAppFetch("GET", `/whois/${ALIAS_RECORD}`);
+    expect(whoisAliasRestored.status).toBe(200);
+    expect(whoisAliasRestored.text.trim()).toBe("198.51.100.52\n198.51.100.61");
+
     // 5. Alias RecordDrawer inspection + member IP update history + member chip jump
     await aliasRow.click();
     const drawer = page.locator("dialog.who-drawer[open]");

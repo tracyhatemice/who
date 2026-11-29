@@ -184,7 +184,22 @@ test.describe("DDNS, Webhooks, Touch Files CRUD & Live Side Effects", () => {
     });
     await expect(secretDeleteBtn).toBeDisabled();
 
-    // Check API masking and edit modal mask placeholder
+    // Check UI masking inside Edit SecretModal plus API masking
+    await secretRow.getByRole("button", { name: `Edit secret ${SECRET_NAME}` }).click();
+    const editSecretDialog = page.locator("dialog[open]").filter({
+      has: page.getByRole("heading", { name: "Edit Provider Secret", level: 1 }),
+    });
+    await expect(editSecretDialog).toBeVisible();
+    await expect(editSecretDialog.locator('input[name="access_key"]')).toHaveValue(
+      ACCESS_KEY,
+    );
+    const editSecretKeyInput = editSecretDialog.locator('input[name="secret_key"]');
+    await expect(editSecretKeyInput).toHaveAttribute("placeholder", /^••••••••/);
+    await expect(editSecretKeyInput).toHaveValue("");
+    await expect(editSecretDialog).not.toContainText(SECRET_KEY);
+    await editSecretDialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(editSecretDialog).toBeHidden();
+
     const secretsApiRes = await apiFetch("GET", "/secrets");
     expect(secretsApiRes.status).toBe(200);
     const createdSecret = (secretsApiRes.data?.items ?? []).find(
@@ -269,7 +284,15 @@ test.describe("DDNS, Webhooks, Touch Files CRUD & Live Side Effects", () => {
     const ddnsSwitch = ddnsRow.getByRole("switch", {
       name: `DDNS rule for ${DDNS_DOMAIN}`,
     });
-    await ddnsSwitch.click();
+    await Promise.all([
+      page.waitForResponse(
+        (res) =>
+          res.request().method() === "PUT" &&
+          res.url().includes("/who/api/v1/ddns/") &&
+          res.status() === 200,
+      ),
+      ddnsSwitch.click(),
+    ]);
     await expect(ddnsSwitch).toHaveAttribute("aria-checked", "false");
 
     await resetMockSink();
@@ -401,7 +424,15 @@ test.describe("DDNS, Webhooks, Touch Files CRUD & Live Side Effects", () => {
     const hookSwitch = hookRow.getByRole("switch", {
       name: `Webhook to ${HOOK_OK_URL}`,
     });
-    await hookSwitch.click();
+    await Promise.all([
+      page.waitForResponse(
+        (res) =>
+          res.request().method() === "PUT" &&
+          res.url().includes("/who/api/v1/webhooks/") &&
+          res.status() === 200,
+      ),
+      hookSwitch.click(),
+    ]);
     await expect(hookSwitch).toHaveAttribute("aria-checked", "false");
 
     await resetMockSink();
@@ -511,7 +542,15 @@ test.describe("DDNS, Webhooks, Touch Files CRUD & Live Side Effects", () => {
     const touchSwitch = touchRow2.getByRole("switch", {
       name: `Touch file ${TOUCH_PATH_2}`,
     });
-    await touchSwitch.click();
+    await Promise.all([
+      page.waitForResponse(
+        (res) =>
+          res.request().method() === "PUT" &&
+          res.url().includes("/who/api/v1/touch/") &&
+          res.status() === 200,
+      ),
+      touchSwitch.click(),
+    ]);
     await expect(touchSwitch).toHaveAttribute("aria-checked", "false");
 
     const pausedTouchIam = await rawAppFetch("GET", `/iam/${HOST_IAM}/198.51.100.75`);

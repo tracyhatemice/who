@@ -75,26 +75,6 @@ test.describe("Access Log, Audit Log & Settings", () => {
       .poll(
         async () => {
           const all = await apiFetch("GET", "/access-logs?range=1h&pageSize=1");
-          const iam = await apiFetch(
-            "GET",
-            `/access-logs?range=1h&endpoint=iam&iam=${LOG_HOST}&pageSize=1`,
-          );
-          return {
-            total: all.data?.total ?? 0,
-            iamTotal: iam.data?.total ?? 0,
-          };
-        },
-        { timeout: 10_000, intervals: [150] },
-      )
-      .toEqual({
-        total: expect.any(Number),
-        iamTotal: expect.any(Number),
-      });
-
-    await expect
-      .poll(
-        async () => {
-          const all = await apiFetch("GET", "/access-logs?range=1h&pageSize=1");
           return all.data?.total ?? 0;
         },
         { timeout: 10_000, intervals: [150] },
