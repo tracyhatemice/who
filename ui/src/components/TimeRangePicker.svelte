@@ -29,6 +29,7 @@ let {
   range = $bindable("24h"),
   customRange = $bindable(null),
   presets = DEFAULT_PRESETS,
+  defaultRange = "24h",
   onchange = undefined,
 } = $props();
 
@@ -190,13 +191,15 @@ function applyCustomRange(e) {
 }
 
 function resetRange() {
-  const defaultRange = presets.some((p) => p.id === "24h")
-    ? "24h"
-    : (presets[0]?.id ?? "24h");
-  range = defaultRange;
+  const nextDefault = presets.some((p) => p.id === defaultRange)
+    ? defaultRange
+    : presets.some((p) => p.id === "24h")
+      ? "24h"
+      : (presets[0]?.id ?? defaultRange);
+  range = nextDefault;
   customRange = null;
   validationError = "";
-  onchange?.({ range: defaultRange, customRange: null });
+  onchange?.({ range: nextDefault, customRange: null });
   closePanel(true);
 }
 </script>

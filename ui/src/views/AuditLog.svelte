@@ -258,6 +258,7 @@ const topSections = $derived(
     <TimeRangePicker
       bind:range
       bind:customRange
+      defaultRange="all"
       onchange={handleTimeRangeChange}
     />
   {/snippet}

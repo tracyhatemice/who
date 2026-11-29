@@ -25,6 +25,9 @@ const listboxId = $derived(`${uid}-listbox`);
 let inputEl = $state(null);
 let draft = $state(untrack(() => String(text ?? "")));
 let lastSyncedText = untrack(() => String(text ?? ""));
+let lastSyncedChipCount = untrack(() =>
+  Array.isArray(chips) ? chips.length : 0,
+);
 let focused = $state(false);
 let dismissed = $state(false);
 let activeIndex = $state(-1);
@@ -48,13 +51,21 @@ const hasActiveFilters = $derived(
   (chips?.length ?? 0) > 0 || Boolean(text) || Boolean(draft),
 );
 
-// Sync external clears or mutations of `text` (e.g. Empty-state "Clear filters")
+// Sync external clears or mutations of `text` or `chips` (e.g. Empty-state "Reset filters")
 $effect(() => {
   const nextExternal = String(text ?? "");
-  if (nextExternal !== lastSyncedText) {
+  const nextChipCount = Array.isArray(chips) ? chips.length : 0;
+  const textChangedExternally = nextExternal !== lastSyncedText;
+  const chipsClearedExternally =
+    lastSyncedChipCount > 0 && nextChipCount === 0 && nextExternal === "";
+
+  lastSyncedChipCount = nextChipCount;
+
+  if (textChangedExternally || chipsClearedExternally) {
     lastSyncedText = nextExternal;
     draft = nextExternal;
     activeIndex = -1;
+    dismissed = true;
   }
 });
 
@@ -74,7 +85,10 @@ function emitUpdate(nextChips, nextText) {
   const cleanText = String(nextText ?? "");
   const chipsChanged = chipsSignature(nextChips) !== chipsSignature(chips);
   const textChanged = cleanText !== String(text ?? "");
-  if (chipsChanged) chips = nextChips;
+  if (chipsChanged) {
+    lastSyncedChipCount = Array.isArray(nextChips) ? nextChips.length : 0;
+    chips = nextChips;
+  }
   if (textChanged) {
     lastSyncedText = cleanText;
     text = cleanText;
@@ -265,6 +279,7 @@ function handleContainerPointerDown(e) {
         <button
           type="button"
           aria-label="Remove {chip.key}:{chip.value} filter"
+          onpointerdown={(e) => e.preventDefault()}
           onclick={() => removeChip(chip)}
           class="inline-flex size-4 shrink-0 items-center justify-center rounded text-faint-foreground transition-colors outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60"
         >
@@ -309,6 +324,7 @@ function handleContainerPointerDown(e) {
       <button
         type="button"
         aria-label="Clear all filters"
+        onpointerdown={(e) => e.preventDefault()}
         onclick={clearAll}
         class="inline-flex size-5 shrink-0 items-center justify-center rounded text-faint-foreground transition-colors outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60"
       >

@@ -2,8 +2,11 @@ import {
   fetchAuthStatus,
   logoutRequest,
   setUnauthorizedHandler,
-  url,
 } from "./api.js";
+import {
+  createAuthGateRedirector,
+  resolveAuthErrorCode,
+} from "./authRedirect.js";
 import { normalizeLegacyRoute } from "./filterQuery.js";
 
 export const NAV_ITEMS = [
@@ -108,20 +111,22 @@ export const app = $state({
   dataVersion: 0,
 });
 
-function redirectToAuthGate() {
-  if (typeof window === "undefined") return;
-  if (import.meta.env?.DEV) return;
-  window.location.assign(url(""));
-}
+const redirectToAuthGate = createAuthGateRedirector();
+let signingOut = false;
 
 setUnauthorizedHandler((status, data) => {
+  if (signingOut) return;
+  const wasAuthenticated = app.authenticated;
+  const authErrorCode = resolveAuthErrorCode(status, wasAuthenticated);
   app.authenticated = false;
   app.user = null;
   app.drawerIam = null;
   if (status === 403 && data?.error) {
     app.authError = data.error;
+  } else if (authErrorCode && !app.authError) {
+    app.authError = AUTH_ERROR_MESSAGES[authErrorCode] || data?.error || "";
   }
-  redirectToAuthGate();
+  redirectToAuthGate(authErrorCode);
 });
 
 export function bumpDataVersion() {
@@ -250,13 +255,19 @@ export async function refreshAuth() {
 }
 
 export async function signOut() {
+  signingOut = true;
   try {
     await logoutRequest();
   } catch {}
   app.authenticated = false;
   app.user = null;
   app.drawerIam = null;
-  redirectToAuthGate();
+  app.authError = "";
+  try {
+    redirectToAuthGate("");
+  } finally {
+    signingOut = false;
+  }
 }
 
 let initialized = false;
