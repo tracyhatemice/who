@@ -339,7 +339,7 @@ $ make e2e
 
 # Keep stack running while iterating on individual Playwright specs
 $ make e2e-up
-$ NODE_EXTRA_CA_CERTS=e2e/.generated/certs/ca.crt pnpm --dir e2e exec playwright test tests/mobile-layout.spec.mjs
+$ NODE_EXTRA_CA_CERTS="$PWD/e2e/.generated/certs/ca.crt" pnpm --dir e2e exec playwright test tests/mobile-layout.spec.mjs
 $ make e2e-down
 ```
 
