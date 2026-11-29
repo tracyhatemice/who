@@ -272,14 +272,24 @@ func seedAliceIntegrations(t *testing.T, db *storage.DB, whURL, touchPath string
 	}); err != nil {
 		t.Fatalf("UpsertWhoRecord: %v", err)
 	}
+	sec, err := db.CreateDDNSSecret(ctx, storage.DDNSSecret{
+		Name:     "r53-test",
+		Provider: "route53",
+		Credentials: map[string]string{
+			"access_key": "AKIATEST",
+			"secret_key": "SECRETTEST",
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateDDNSSecret: %v", err)
+	}
 	if _, err := db.CreateDDNSRecord(ctx, storage.DDNSRecord{
 		IAM:       "alice",
 		Provider:  "route53",
+		SecretID:  sec.ID,
 		Domain:    "alice.example.com",
 		IPVersion: "ipv4",
 		ZoneID:    "ZTEST123",
-		AccessKey: "AKIATEST",
-		SecretKey: "SECRETTEST",
 		TTL:       120,
 		Enabled:   true,
 	}); err != nil {

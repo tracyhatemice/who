@@ -31,6 +31,7 @@ const (
 	sessionPrefixShow   = 12
 	minSessionPrefixLen = 8
 	maxIAMNameLen       = 253
+	maxSecretNameLen    = 128
 )
 
 // DeliveryDTO is the camelCase JSON representation of a side-effect delivery outcome.
@@ -104,16 +105,27 @@ type RecordDTO struct {
 	UpdatedAt    int64        `json:"updatedAt"`
 }
 
-// DDNSDTO is the JSON representation of a Route53 DDNS rule with masked secretKey.
+// DDNSSecretDTO is the JSON representation of a reusable DDNS provider credential bundle with masked secret fields.
+type DDNSSecretDTO struct {
+	ID          int64             `json:"id"`
+	Name        string            `json:"name"`
+	Provider    string            `json:"provider"`
+	Credentials map[string]string `json:"credentials"`
+	UsageCount  int               `json:"usageCount"`
+	CreatedAt   int64             `json:"createdAt"`
+	UpdatedAt   int64             `json:"updatedAt"`
+}
+
+// DDNSDTO is the JSON representation of a DDNS rule referencing a saved provider secret.
 type DDNSDTO struct {
 	ID           int64        `json:"id"`
 	IAM          string       `json:"iam"`
 	Provider     string       `json:"provider"`
+	SecretID     int64        `json:"secretId"`
+	SecretName   string       `json:"secretName"`
 	Domain       string       `json:"domain"`
 	IPVersion    string       `json:"ipVersion"`
 	ZoneID       string       `json:"zoneId"`
-	AccessKey    string       `json:"accessKey"`
-	SecretKey    string       `json:"secretKey"`
 	TTL          int          `json:"ttl"`
 	Enabled      bool         `json:"enabled"`
 	LastDelivery *DeliveryDTO `json:"lastDelivery"`
@@ -230,18 +242,22 @@ func (r *recordRequest) effectiveIsAlias() bool {
 	return len(r.Alias) > 0
 }
 
+type secretRequest struct {
+	Name        string            `json:"name"`
+	Provider    string            `json:"provider"`
+	Credentials map[string]string `json:"credentials"`
+}
+
 type ddnsRequest struct {
 	IAM            string `json:"iam"`
 	Provider       string `json:"provider"`
+	SecretID       int64  `json:"secretId"`
+	SecretIDSnake  int64  `json:"secret_id"`
 	Domain         string `json:"domain"`
 	IPVersion      string `json:"ipVersion"`
 	IPVersionSnake string `json:"ip_version"`
 	ZoneID         string `json:"zoneId"`
 	ZoneIDSnake    string `json:"zone_id"`
-	AccessKey      string `json:"accessKey"`
-	AccessKeySnake string `json:"access_key"`
-	SecretKey      string `json:"secretKey"`
-	SecretKeySnake string `json:"secret_key"`
 	TTL            int    `json:"ttl"`
 	Enabled        *bool  `json:"enabled"`
 }
@@ -281,6 +297,7 @@ type backupImportRequest struct {
 	Mode     string                       `json:"mode"`
 	Backup   *storage.BackupPayload       `json:"backup"`
 	Who      []storage.BackupWhoEntry     `json:"who"`
+	Secrets  []storage.BackupSecretEntry  `json:"secrets"`
 	DDNS     []storage.BackupDDNSEntry    `json:"ddns"`
 	Webhooks []storage.BackupWebhookEntry `json:"webhooks"`
 	Touch    []storage.BackupTouchEntry   `json:"touch"`
@@ -332,6 +349,11 @@ func (s *Server) buildAdminAPIMux() *http.ServeMux {
 	mux.HandleFunc("DELETE /records/{iam}/token", s.handleAPIClearToken)
 	mux.HandleFunc("POST /records/{iam}/sync", s.handleAPISyncRecord)
 	mux.HandleFunc("GET /records/{iam}/history", s.handleAPIRecordHistory)
+
+	mux.HandleFunc("GET /secrets", s.handleAPIListSecrets)
+	mux.HandleFunc("POST /secrets", s.handleAPICreateSecret)
+	mux.HandleFunc("PUT /secrets/{id}", s.handleAPIUpdateSecret)
+	mux.HandleFunc("DELETE /secrets/{id}", s.handleAPIDeleteSecret)
 
 	mux.HandleFunc("GET /ddns", s.handleAPIListDDNS)
 	mux.HandleFunc("POST /ddns", s.handleAPICreateDDNS)
@@ -1013,6 +1035,149 @@ func (s *Server) handleAPIRecordHistory(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
+func (s *Server) handleAPIListSecrets(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.db.ListDDNSSecrets(r.Context())
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to list secrets")
+		return
+	}
+	items := make([]DDNSSecretDTO, 0, len(rows))
+	for i := range rows {
+		items = append(items, toSecretDTO(&rows[i]))
+	}
+	writeAPIJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) handleAPICreateSecret(w http.ResponseWriter, r *http.Request) {
+	var req secretRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	sec, spec, err := buildSecretFromRequest(&req, nil, true)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	ctx := r.Context()
+	created, err := s.db.CreateDDNSSecret(ctx, sec)
+	if errors.Is(err, storage.ErrConflict) {
+		writeAPIError(w, http.StatusConflict, fmt.Sprintf("secret %q already exists", sec.Name))
+		return
+	}
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to create secret")
+		return
+	}
+
+	s.recordAdminAudit(
+		r,
+		"secret",
+		"secret.create",
+		created.Name,
+		fmt.Sprintf("Created %s secret %q", spec.Label, created.Name),
+	)
+	writeAPIJSON(w, http.StatusCreated, toSecretDTO(&created))
+}
+
+func (s *Server) handleAPIUpdateSecret(w http.ResponseWriter, r *http.Request) {
+	id, err := parsePathID(r, "id")
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	var req secretRequest
+	if decErr := decodeJSONBody(w, r, &req); decErr != nil {
+		writeAPIError(w, http.StatusBadRequest, decErr.Error())
+		return
+	}
+
+	ctx := r.Context()
+	existing, err := s.db.GetDDNSSecret(ctx, id)
+	if errors.Is(err, storage.ErrNotFound) {
+		writeAPIError(w, http.StatusNotFound, "secret not found")
+		return
+	}
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load secret")
+		return
+	}
+
+	sec, spec, err := buildSecretFromRequest(&req, &existing, false)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	sec.ID = id
+
+	if updErr := s.db.UpdateDDNSSecret(ctx, sec); errors.Is(updErr, storage.ErrConflict) {
+		writeAPIError(w, http.StatusConflict, fmt.Sprintf("secret %q already exists", sec.Name))
+		return
+	} else if errors.Is(updErr, storage.ErrProviderMismatch) {
+		writeAPIError(w, http.StatusBadRequest, "secret provider cannot be changed")
+		return
+	} else if updErr != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to update secret")
+		return
+	}
+	if relErr := s.ReloadFromDB(ctx); relErr != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to reload runtime snapshot")
+		return
+	}
+
+	updated, err := s.db.GetDDNSSecret(ctx, id)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to reload secret")
+		return
+	}
+
+	s.recordAdminAudit(
+		r,
+		"secret",
+		"secret.update",
+		updated.Name,
+		fmt.Sprintf("Updated %s secret %q", spec.Label, updated.Name),
+	)
+	writeAPIJSON(w, http.StatusOK, toSecretDTO(&updated))
+}
+
+func (s *Server) handleAPIDeleteSecret(w http.ResponseWriter, r *http.Request) {
+	id, err := parsePathID(r, "id")
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	ctx := r.Context()
+	existing, err := s.db.GetDDNSSecret(ctx, id)
+	if errors.Is(err, storage.ErrNotFound) {
+		writeAPIError(w, http.StatusNotFound, "secret not found")
+		return
+	}
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load secret")
+		return
+	}
+
+	if delErr := s.db.DeleteDDNSSecret(ctx, id); errors.Is(delErr, storage.ErrSecretInUse) {
+		writeAPIError(
+			w,
+			http.StatusConflict,
+			fmt.Sprintf("secret %q is used by %d DDNS rule(s); reassign or delete those rules first", existing.Name, existing.UsageCount),
+		)
+		return
+	} else if delErr != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to delete secret")
+		return
+	}
+
+	s.recordAdminAudit(r, "secret", "secret.delete", existing.Name, fmt.Sprintf("Deleted secret %q", existing.Name))
+	writeAPIJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
 func (s *Server) handleAPIListDDNS(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	rows, err := s.db.ListDDNSRecords(ctx)
@@ -1040,14 +1205,18 @@ func (s *Server) handleAPICreateDDNS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rec, err := buildDDNSRecordFromRequest(&req, true)
+	ctx := r.Context()
+	rec, spec, err := s.buildDDNSRecordFromRequest(ctx, &req, true)
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	ctx := r.Context()
 	created, err := s.db.CreateDDNSRecord(ctx, rec)
+	if errors.Is(err, storage.ErrNotFound) || errors.Is(err, storage.ErrProviderMismatch) {
+		writeAPIError(w, http.StatusBadRequest, "referenced secret does not exist or does not match provider")
+		return
+	}
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "failed to create ddns rule")
 		return
@@ -1062,7 +1231,7 @@ func (s *Server) handleAPICreateDDNS(w http.ResponseWriter, r *http.Request) {
 		"ddns",
 		"ddns.create",
 		created.Domain,
-		fmt.Sprintf("Created Route53 DDNS rule %q for %q", created.Domain, created.IAM),
+		fmt.Sprintf("Created %s DDNS rule %q for %q", spec.Label, created.Domain, created.IAM),
 	)
 	writeAPIJSON(w, http.StatusCreated, toDDNSDTO(&created, nil))
 }
@@ -1091,14 +1260,17 @@ func (s *Server) handleAPIUpdateDDNS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rec, err := buildDDNSRecordFromRequest(&req, existing.Enabled)
+	rec, spec, err := s.buildDDNSRecordFromRequest(ctx, &req, existing.Enabled)
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	rec.ID = id
 
-	if updErr := s.db.UpdateDDNSRecord(ctx, rec); updErr != nil {
+	if updErr := s.db.UpdateDDNSRecord(ctx, rec); errors.Is(updErr, storage.ErrNotFound) || errors.Is(updErr, storage.ErrProviderMismatch) {
+		writeAPIError(w, http.StatusBadRequest, "referenced secret does not exist or does not match provider")
+		return
+	} else if updErr != nil {
 		writeAPIError(w, http.StatusInternalServerError, "failed to update ddns rule")
 		return
 	}
@@ -1119,7 +1291,7 @@ func (s *Server) handleAPIUpdateDDNS(w http.ResponseWriter, r *http.Request) {
 		"ddns",
 		"ddns.update",
 		updated.Domain,
-		fmt.Sprintf("Updated Route53 DDNS rule %q for %q", updated.Domain, updated.IAM),
+		fmt.Sprintf("Updated %s DDNS rule %q for %q", spec.Label, updated.Domain, updated.IAM),
 	)
 	writeAPIJSON(w, http.StatusOK, toDDNSDTO(&updated, latest))
 }
@@ -1151,7 +1323,7 @@ func (s *Server) handleAPIDeleteDDNS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.recordAdminAudit(r, "ddns", "ddns.delete", existing.Domain, fmt.Sprintf("Deleted Route53 DDNS rule %q", existing.Domain))
+	s.recordAdminAudit(r, "ddns", "ddns.delete", existing.Domain, fmt.Sprintf("Deleted %s DDNS rule %q", ddnsProviderLabel(existing.Provider), existing.Domain))
 	writeAPIJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -1201,7 +1373,7 @@ func (s *Server) handleAPITestDDNS(w http.ResponseWriter, r *http.Request) {
 		"ddns",
 		"ddns.test",
 		row.Domain,
-		fmt.Sprintf("Tested Route53 DDNS rule %q with IP %s (%s)", row.Domain, ip, res.Status),
+		fmt.Sprintf("Tested %s DDNS rule %q with IP %s (%s)", ddnsProviderLabel(row.Provider), row.Domain, ip, res.Status),
 	)
 	writeAPIJSON(w, http.StatusOK, ddnsResultToTestDTO(&res, ip))
 }
@@ -1987,6 +2159,7 @@ func (s *Server) handleAPIBackupImport(w http.ResponseWriter, r *http.Request) {
 
 	payload := storage.BackupPayload{
 		Who:      req.Who,
+		Secrets:  req.Secrets,
 		DDNS:     req.DDNS,
 		Webhooks: req.Webhooks,
 		Touch:    req.Touch,
@@ -1996,13 +2169,13 @@ func (s *Server) handleAPIBackupImport(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
-	normalized, err := s.validateAndNormalizeBackup(ctx, payload, mode)
+	normalized, err := s.validateAndNormalizeBackup(ctx, &payload, mode)
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	if err := s.applyBackupImport(ctx, normalized, mode, getClientIP(r)); err != nil {
+	if err := s.applyBackupImport(ctx, &normalized, mode, getClientIP(r)); err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "failed to import backup")
 		return
 	}
@@ -2013,9 +2186,10 @@ func (s *Server) handleAPIBackupImport(w http.ResponseWriter, r *http.Request) {
 		"backup.import",
 		mode,
 		fmt.Sprintf(
-			"Imported backup (%s: %d records, %d ddns, %d webhooks, %d touch)",
+			"Imported backup (%s: %d records, %d secrets, %d ddns, %d webhooks, %d touch)",
 			mode,
 			len(normalized.Who),
+			len(normalized.Secrets),
 			len(normalized.DDNS),
 			len(normalized.Webhooks),
 			len(normalized.Touch),
@@ -2025,6 +2199,7 @@ func (s *Server) handleAPIBackupImport(w http.ResponseWriter, r *http.Request) {
 		"ok":           true,
 		"mode":         mode,
 		"whoCount":     len(normalized.Who),
+		"secretCount":  len(normalized.Secrets),
 		"ddnsCount":    len(normalized.DDNS),
 		"webhookCount": len(normalized.Webhooks),
 		"touchCount":   len(normalized.Touch),
@@ -2040,7 +2215,7 @@ type importedIPDiff struct {
 
 func (s *Server) applyBackupImport(
 	ctx context.Context,
-	payload storage.BackupPayload,
+	payload *storage.BackupPayload,
 	mode, clientIP string,
 ) error {
 	s.configMu.Lock()
@@ -2049,7 +2224,7 @@ func (s *Server) applyBackupImport(
 		prevSnap = s.store.Snapshot()
 	}
 
-	if impErr := s.db.ImportBackup(ctx, payload, mode); impErr != nil {
+	if impErr := s.db.ImportBackup(ctx, *payload, mode); impErr != nil {
 		s.configMu.Unlock()
 		return impErr
 	}
@@ -2227,36 +2402,189 @@ func validateIAMName(iam string) error {
 	return nil
 }
 
-func buildDDNSRecordFromRequest(req *ddnsRequest, defaultEnabled bool) (storage.DDNSRecord, error) {
+func validateSecretName(raw string) (string, error) {
+	name := strings.TrimSpace(raw)
+	if name == "" {
+		return "", errors.New("secret name is required")
+	}
+	if len(name) > maxSecretNameLen {
+		return "", errors.New("secret name exceeds maximum length")
+	}
+	for i := range len(name) {
+		if name[i] < 0x20 || name[i] == 0x7f {
+			return "", errors.New("secret name contains control characters")
+		}
+	}
+	return name, nil
+}
+
+func buildSecretFromRequest(
+	req *secretRequest,
+	existing *storage.DDNSSecret,
+	isCreate bool,
+) (sec storage.DDNSSecret, spec ddns.ProviderSpec, err error) {
+	name, err := validateSecretName(req.Name)
+	if err != nil {
+		return storage.DDNSSecret{}, ddns.ProviderSpec{}, err
+	}
+
+	rawProv := strings.ToLower(strings.TrimSpace(req.Provider))
+	if rawProv == "" {
+		if existing != nil {
+			rawProv = existing.Provider
+		} else {
+			rawProv = "route53"
+		}
+	}
+	if existing != nil && rawProv != existing.Provider {
+		return storage.DDNSSecret{}, ddns.ProviderSpec{}, errors.New("secret provider cannot be changed")
+	}
+
+	var ok bool
+	spec, ok = ddns.LookupProviderSpec(rawProv)
+	if !ok {
+		return storage.DDNSSecret{}, ddns.ProviderSpec{}, fmt.Errorf("unsupported ddns provider %q", rawProv)
+	}
+
+	var existingCreds map[string]string
+	if existing != nil {
+		existingCreds = existing.Credentials
+	}
+	creds, err := validateSecretCredentials(&spec, req.Credentials, existingCreds, isCreate)
+	if err != nil {
+		return storage.DDNSSecret{}, ddns.ProviderSpec{}, err
+	}
+
+	return storage.DDNSSecret{
+		Name:        name,
+		Provider:    spec.ID,
+		Credentials: creds,
+	}, spec, nil
+}
+
+func validateSecretCredentials(
+	spec *ddns.ProviderSpec,
+	raw, existing map[string]string,
+	isCreate bool,
+) (map[string]string, error) {
+	allowed := make(map[string]ddns.CredentialFieldSpec, len(spec.CredentialFields))
+	for _, f := range spec.CredentialFields {
+		allowed[f.Key] = f
+	}
+	for k := range raw {
+		if _, ok := allowed[k]; !ok {
+			return nil, fmt.Errorf("unknown %s credential field %q", spec.ID, k)
+		}
+	}
+
+	out := make(map[string]string, len(spec.CredentialFields))
+	for _, f := range spec.CredentialFields {
+		val, err := resolveSecretFieldValue(&f, raw[f.Key], existing[f.Key], isCreate)
+		if err != nil {
+			return nil, err
+		}
+		out[f.Key] = val
+	}
+	return out, nil
+}
+
+func resolveSecretFieldValue(
+	field *ddns.CredentialFieldSpec,
+	rawVal, existingVal string,
+	isCreate bool,
+) (string, error) {
+	val := rawVal
+	if !field.Secret {
+		val = strings.TrimSpace(val)
+	}
+	switch {
+	case isCreate:
+		if val == storage.SecretMask {
+			return "", fmt.Errorf("credential %q cannot be masked on create", field.Key)
+		}
+	case field.Secret && (val == "" || val == storage.SecretMask):
+		val = existingVal
+	case val == storage.SecretMask:
+		return "", fmt.Errorf("credential %q cannot be masked", field.Key)
+	}
+	if field.Required && strings.TrimSpace(val) == "" {
+		return "", fmt.Errorf("credential %q is required", field.Key)
+	}
+	return val, nil
+}
+
+func ddnsProviderLabel(provider string) string {
+	if spec, ok := ddns.LookupProviderSpec(provider); ok {
+		return spec.Label
+	}
+	if provider == "" {
+		return "DDNS"
+	}
+	return provider
+}
+
+func (s *Server) resolveRequestSecretID(ctx context.Context, req *ddnsRequest, wantProvider string) (int64, error) {
+	secretID := req.SecretID
+	if secretID <= 0 {
+		secretID = req.SecretIDSnake
+	}
+	if secretID <= 0 {
+		return 0, errors.New("secretId is required")
+	}
+	sec, err := s.db.GetDDNSSecret(ctx, secretID)
+	if errors.Is(err, storage.ErrNotFound) {
+		return 0, errors.New("referenced secret not found")
+	}
+	if err != nil {
+		return 0, errors.New("failed to inspect referenced secret")
+	}
+	if sec.Provider != wantProvider {
+		return 0, fmt.Errorf("secret %q is for provider %q, want %q", sec.Name, sec.Provider, wantProvider)
+	}
+	return secretID, nil
+}
+
+func (s *Server) buildDDNSRecordFromRequest(
+	ctx context.Context,
+	req *ddnsRequest,
+	defaultEnabled bool,
+) (rec storage.DDNSRecord, spec ddns.ProviderSpec, err error) {
 	iam := strings.TrimSpace(req.IAM)
-	if err := validateIAMName(iam); err != nil {
-		return storage.DDNSRecord{}, err
+	if valErr := validateIAMName(iam); valErr != nil {
+		return storage.DDNSRecord{}, ddns.ProviderSpec{}, valErr
 	}
 
 	provider := strings.ToLower(strings.TrimSpace(req.Provider))
 	if provider == "" {
 		provider = "route53"
 	}
-	if provider != "route53" {
-		return storage.DDNSRecord{}, fmt.Errorf("unsupported ddns provider %q", provider)
+	var ok bool
+	spec, ok = ddns.LookupProviderSpec(provider)
+	if !ok {
+		return storage.DDNSRecord{}, ddns.ProviderSpec{}, fmt.Errorf("unsupported ddns provider %q", provider)
+	}
+
+	secretID, err := s.resolveRequestSecretID(ctx, req, spec.ID)
+	if err != nil {
+		return storage.DDNSRecord{}, ddns.ProviderSpec{}, err
 	}
 
 	domain := strings.TrimSpace(req.Domain)
 	if domain == "" {
-		return storage.DDNSRecord{}, errors.New("domain is required")
+		return storage.DDNSRecord{}, ddns.ProviderSpec{}, errors.New("domain is required")
 	}
 
 	ipVersion := strings.ToLower(strings.TrimSpace(coalesceStr(req.IPVersion, req.IPVersionSnake)))
 	if ipVersion != "" && ipVersion != "ipv4" && ipVersion != "ipv6" {
-		return storage.DDNSRecord{}, errors.New("ipVersion must be \"\", \"ipv4\", or \"ipv6\"")
+		return storage.DDNSRecord{}, ddns.ProviderSpec{}, errors.New("ipVersion must be \"\", \"ipv4\", or \"ipv6\"")
 	}
 
 	zoneID := strings.TrimSpace(coalesceStr(req.ZoneID, req.ZoneIDSnake))
-	if zoneID == "" {
-		return storage.DDNSRecord{}, errors.New("zoneId is required")
+	if spec.ZoneIDRequired && zoneID == "" {
+		return storage.DDNSRecord{}, ddns.ProviderSpec{}, errors.New("zoneId is required")
 	}
 	if req.TTL < 0 {
-		return storage.DDNSRecord{}, errors.New("ttl must be >= 0")
+		return storage.DDNSRecord{}, ddns.ProviderSpec{}, errors.New("ttl must be >= 0")
 	}
 	ttl := req.TTL
 	if ttl == 0 {
@@ -2270,15 +2598,14 @@ func buildDDNSRecordFromRequest(req *ddnsRequest, defaultEnabled bool) (storage.
 
 	return storage.DDNSRecord{
 		IAM:       iam,
-		Provider:  provider,
+		Provider:  spec.ID,
+		SecretID:  secretID,
 		Domain:    domain,
 		IPVersion: ipVersion,
 		ZoneID:    zoneID,
-		AccessKey: strings.TrimSpace(coalesceStr(req.AccessKey, req.AccessKeySnake)),
-		SecretKey: coalesceStr(req.SecretKey, req.SecretKeySnake),
 		TTL:       ttl,
 		Enabled:   enabled,
-	}, nil
+	}, spec, nil
 }
 
 func buildWebhookRecordFromRequest(
@@ -2391,11 +2718,12 @@ func buildTouchRecordFromRequest(req *touchRequest, defaultEnabled bool) (storag
 
 func (s *Server) validateAndNormalizeBackup(
 	ctx context.Context,
-	payload storage.BackupPayload,
+	payload *storage.BackupPayload,
 	mode string,
 ) (storage.BackupPayload, error) {
 	out := storage.BackupPayload{
 		Who:      make([]storage.BackupWhoEntry, 0, len(payload.Who)),
+		Secrets:  make([]storage.BackupSecretEntry, 0, len(payload.Secrets)),
 		DDNS:     make([]storage.BackupDDNSEntry, 0, len(payload.DDNS)),
 		Webhooks: make([]storage.BackupWebhookEntry, 0, len(payload.Webhooks)),
 		Touch:    make([]storage.BackupTouchEntry, 0, len(payload.Touch)),
@@ -2419,8 +2747,117 @@ func (s *Server) validateAndNormalizeBackup(
 		return out, nestErr
 	}
 
-	if intErr := normalizeBackupIntegrations(&payload, &out); intErr != nil {
+	secretProviders, err := s.loadMergeSecretProviders(ctx, mode)
+	if err != nil {
+		return out, err
+	}
+	if secErr := normalizeBackupSecrets(payload.Secrets, secretProviders, &out); secErr != nil {
+		return out, secErr
+	}
+	if intErr := normalizeBackupIntegrations(payload, secretProviders, &out); intErr != nil {
 		return out, intErr
+	}
+	return out, nil
+}
+
+func (s *Server) loadMergeSecretProviders(ctx context.Context, mode string) (map[string]string, error) {
+	providers := make(map[string]string)
+	if mode != "merge" {
+		return providers, nil
+	}
+	existing, err := s.db.ListDDNSSecrets(ctx)
+	if err != nil {
+		return nil, errors.New("failed to inspect existing secrets")
+	}
+	for i := range existing {
+		providers[existing[i].Name] = existing[i].Provider
+	}
+	return providers, nil
+}
+
+func normalizeBackupSecrets(
+	entries []storage.BackupSecretEntry,
+	secretProviders map[string]string,
+	dst *storage.BackupPayload,
+) error {
+	seenInPayload := make(map[string]bool, len(entries))
+	for i := range entries {
+		norm, keep, err := normalizeOneBackupSecret(&entries[i], secretProviders, seenInPayload)
+		if err != nil {
+			return err
+		}
+		if keep {
+			dst.Secrets = append(dst.Secrets, norm)
+		}
+	}
+	return nil
+}
+
+func normalizeOneBackupSecret(
+	entry *storage.BackupSecretEntry,
+	secretProviders map[string]string,
+	seenInPayload map[string]bool,
+) (storage.BackupSecretEntry, bool, error) {
+	if strings.TrimSpace(entry.Name) == "" {
+		return storage.BackupSecretEntry{}, false, nil
+	}
+	name, err := validateSecretName(entry.Name)
+	if err != nil {
+		return storage.BackupSecretEntry{}, false, err
+	}
+	if seenInPayload[name] {
+		return storage.BackupSecretEntry{}, false, fmt.Errorf("duplicate secret %q in backup", name)
+	}
+	seenInPayload[name] = true
+
+	rawProv := strings.ToLower(strings.TrimSpace(entry.Provider))
+	if rawProv == "" {
+		rawProv = "route53"
+	}
+	spec, ok := ddns.LookupProviderSpec(rawProv)
+	if !ok {
+		return storage.BackupSecretEntry{}, false, fmt.Errorf("unsupported secret provider %q", rawProv)
+	}
+	if prevProv, exists := secretProviders[name]; exists && prevProv != spec.ID {
+		return storage.BackupSecretEntry{}, false, fmt.Errorf("secret %q already exists for provider %q", name, prevProv)
+	}
+
+	creds, err := normalizeBackupSecretCredentials(&spec, entry.Credentials)
+	if err != nil {
+		return storage.BackupSecretEntry{}, false, err
+	}
+	secretProviders[name] = spec.ID
+	return storage.BackupSecretEntry{
+		Name:        name,
+		Provider:    spec.ID,
+		Credentials: creds,
+	}, true, nil
+}
+
+func normalizeBackupSecretCredentials(spec *ddns.ProviderSpec, raw map[string]string) (map[string]string, error) {
+	allowed := make(map[string]ddns.CredentialFieldSpec, len(spec.CredentialFields))
+	for _, f := range spec.CredentialFields {
+		allowed[f.Key] = f
+	}
+	for k := range raw {
+		if _, ok := allowed[k]; !ok {
+			return nil, fmt.Errorf("unknown %s credential field %q", spec.ID, k)
+		}
+	}
+
+	out := make(map[string]string, len(spec.CredentialFields))
+	for _, f := range spec.CredentialFields {
+		v := raw[f.Key]
+		if !f.Secret {
+			v = strings.TrimSpace(v)
+			if v == storage.SecretMask {
+				return nil, fmt.Errorf("non-secret credential %q cannot be masked", f.Key)
+			}
+			if f.Required && v == "" {
+				return nil, fmt.Errorf("credential %q is required", f.Key)
+			}
+		}
+		out[f.Key] = v
 	}
 	return out, nil
 }
@@ -2442,9 +2879,13 @@ func (s *Server) loadMergeAliasMap(ctx context.Context, mode string) (map[string
 	return aliasMap, nil
 }
 
-func normalizeBackupIntegrations(src, dst *storage.BackupPayload) error {
+func normalizeBackupIntegrations(
+	src *storage.BackupPayload,
+	secretProviders map[string]string,
+	dst *storage.BackupPayload,
+) error {
 	for i := range src.DDNS {
-		norm, keep, err := normalizeBackupDDNSEntry(&src.DDNS[i])
+		norm, keep, err := normalizeBackupDDNSEntry(&src.DDNS[i], secretProviders)
 		if err != nil {
 			return err
 		}
@@ -2523,7 +2964,10 @@ func verifyNoNestedBackupAliases(aliasMap map[string][]string) error {
 	return nil
 }
 
-func normalizeBackupDDNSEntry(entry *storage.BackupDDNSEntry) (storage.BackupDDNSEntry, bool, error) {
+func normalizeBackupDDNSEntry(
+	entry *storage.BackupDDNSEntry,
+	secretProviders map[string]string,
+) (storage.BackupDDNSEntry, bool, error) {
 	out := *entry
 	out.IAM = strings.TrimSpace(out.IAM)
 	out.Domain = strings.TrimSpace(out.Domain)
@@ -2533,9 +2977,31 @@ func normalizeBackupDDNSEntry(entry *storage.BackupDDNSEntry) (storage.BackupDDN
 	if err := validateIAMName(out.IAM); err != nil {
 		return out, false, err
 	}
-	out.Provider = strings.ToLower(strings.TrimSpace(out.Provider))
-	if out.Provider != "" && out.Provider != "route53" {
+	rawProv := strings.ToLower(strings.TrimSpace(out.Provider))
+	if rawProv == "" {
+		rawProv = "route53"
+	}
+	spec, ok := ddns.LookupProviderSpec(rawProv)
+	if !ok {
 		return out, false, fmt.Errorf("unsupported ddns provider %q", out.Provider)
+	}
+	out.Provider = spec.ID
+
+	out.Secret = strings.TrimSpace(out.Secret)
+	if out.Secret == "" {
+		return out, false, fmt.Errorf("ddns entry %q is missing secret reference", out.Domain)
+	}
+	secProv, exists := secretProviders[out.Secret]
+	if !exists {
+		return out, false, fmt.Errorf("ddns entry %q references unknown secret %q", out.Domain, out.Secret)
+	}
+	if secProv != spec.ID {
+		return out, false, fmt.Errorf("ddns entry %q secret %q has provider %q, want %q", out.Domain, out.Secret, secProv, spec.ID)
+	}
+
+	out.ZoneID = strings.TrimSpace(out.ZoneID)
+	if spec.ZoneIDRequired && out.ZoneID == "" {
+		return out, false, fmt.Errorf("ddns entry %q requires zone_id", out.Domain)
 	}
 	out.IPVersion = strings.ToLower(strings.TrimSpace(out.IPVersion))
 	if out.IPVersion != "" && out.IPVersion != "ipv4" && out.IPVersion != "ipv6" {
@@ -2715,24 +3181,32 @@ func toHistogramDTOs(buckets []storage.HistogramBucket) []HistogramBucketDTO {
 	return out
 }
 
-func toDDNSDTO(row *storage.DDNSRecord, latest map[string]storage.DeliveryLogEntry) DDNSDTO {
-	secret := ""
-	if row.SecretKey != "" {
-		secret = storage.SecretMask
+func toSecretDTO(row *storage.DDNSSecret) DDNSSecretDTO {
+	return DDNSSecretDTO{
+		ID:          row.ID,
+		Name:        row.Name,
+		Provider:    row.Provider,
+		Credentials: ddns.MaskCredentials(row.Provider, row.Credentials, storage.SecretMask),
+		UsageCount:  row.UsageCount,
+		CreatedAt:   row.CreatedAt,
+		UpdatedAt:   row.UpdatedAt,
 	}
+}
+
+func toDDNSDTO(row *storage.DDNSRecord, latest map[string]storage.DeliveryLogEntry) DDNSDTO {
 	dto := DDNSDTO{
-		ID:        row.ID,
-		IAM:       row.IAM,
-		Provider:  row.Provider,
-		Domain:    row.Domain,
-		IPVersion: row.IPVersion,
-		ZoneID:    row.ZoneID,
-		AccessKey: row.AccessKey,
-		SecretKey: secret,
-		TTL:       row.TTL,
-		Enabled:   row.Enabled,
-		CreatedAt: row.CreatedAt,
-		UpdatedAt: row.UpdatedAt,
+		ID:         row.ID,
+		IAM:        row.IAM,
+		Provider:   row.Provider,
+		SecretID:   row.SecretID,
+		SecretName: row.SecretName,
+		Domain:     row.Domain,
+		IPVersion:  row.IPVersion,
+		ZoneID:     row.ZoneID,
+		TTL:        row.TTL,
+		Enabled:    row.Enabled,
+		CreatedAt:  row.CreatedAt,
+		UpdatedAt:  row.UpdatedAt,
 	}
 	if latest != nil {
 		if d, ok := latest["ddns:"+strconv.FormatInt(row.ID, 10)]; ok {

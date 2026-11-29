@@ -46,19 +46,16 @@ func (s *Server) ReloadFromDB(ctx context.Context) error {
 	ddnsConfigs := make([]ddns.Config, 0, len(ddnsRecs))
 	for _, r := range ddnsRecs {
 		ddnsConfigs = append(ddnsConfigs, ddns.Config{
-			ID:        r.ID,
-			Provider:  r.Provider,
-			Domain:    r.Domain,
-			IPVersion: r.IPVersion,
-			IAM:       r.IAM,
-			Credentials: map[string]string{
-				"access_key": r.AccessKey,
-				"secret_key": r.SecretKey,
-			},
-			ZoneID:   r.ZoneID,
-			TTL:      r.TTL,
-			Disabled: !r.Enabled,
-			Endpoint: endpoint,
+			ID:          r.ID,
+			Provider:    r.Provider,
+			Domain:      r.Domain,
+			IPVersion:   r.IPVersion,
+			IAM:         r.IAM,
+			Credentials: r.Credentials,
+			ZoneID:      r.ZoneID,
+			TTL:         r.TTL,
+			Disabled:    !r.Enabled,
+			Endpoint:    endpoint,
 		})
 	}
 	ddnsDisp := ddns.NewDispatcherWithCallback(ddnsConfigs, s.onDDNSResult)

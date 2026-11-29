@@ -44,6 +44,26 @@ func TestSaveConfigRoundTripsLastUpdate(t *testing.T) {
 			{IAM: "alice", IP: "203.0.113.50", LastUpdate: 12345},
 			{IAM: "bob"},
 		},
+		Secrets: []SecretEntry{
+			{
+				Name:     "aws-main",
+				Provider: "route53",
+				Credentials: map[string]string{
+					"access_key": "AKIAIOSFODNN7EXAMPLE",
+					"secret_key": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+				},
+			},
+		},
+		DDNS: []DDNSEntry{
+			{
+				Provider: "route53",
+				Secret:   "aws-main",
+				Domain:   "alice.example.com",
+				IAM:      "alice",
+				ZoneID:   "Z123",
+				TTL:      300,
+			},
+		},
 	}
 	if err := SaveConfig(path, cfg); err != nil {
 		t.Fatalf("SaveConfig: %v", err)
@@ -55,6 +75,9 @@ func TestSaveConfigRoundTripsLastUpdate(t *testing.T) {
 	}
 	if loaded.Who[0].LastUpdate != 12345 {
 		t.Errorf("Who[0].LastUpdate = %d, want 12345", loaded.Who[0].LastUpdate)
+	}
+	if len(loaded.Secrets) != 1 || loaded.Secrets[0].Name != "aws-main" || len(loaded.DDNS) != 1 || loaded.DDNS[0].Secret != "aws-main" {
+		t.Errorf("unexpected Secrets/DDNS roundtrip: secrets=%+v ddns=%+v", loaded.Secrets, loaded.DDNS)
 	}
 
 	// Entries that never updated must not gain a last_update key.

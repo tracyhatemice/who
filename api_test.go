@@ -385,14 +385,25 @@ func verifyManualSyncAndHistory(t *testing.T, h *apiTestHarness, whURL string) {
 	t.Helper()
 
 	touchPath := filepath.Join(t.TempDir(), "alice-sync.json")
+	syncSecRec := h.doJSON(http.MethodPost, "/api/v1/secrets", map[string]any{
+		"name":     "aws-sync",
+		"provider": "route53",
+		"credentials": map[string]string{
+			"access_key": "AKIASYNCTEST",
+			"secret_key": "secretsync",
+		},
+	})
+	assertAPIStatus(t, syncSecRec, http.StatusCreated, "create secret for sync")
+	var syncSec testSecretDTO
+	decodeAPIJSON(t, syncSecRec, &syncSec, "decode sync secret")
+
 	assertAPIStatus(t, h.doJSON(http.MethodPost, "/api/v1/ddns", map[string]any{
 		"iam":        "alice",
 		"provider":   "route53",
+		"secretId":   syncSec.ID,
 		"domain":     "alice.example.com",
 		"ip_version": "ipv4",
 		"zone_id":    "ZSYNC1",
-		"access_key": "AKIASYNCTEST",
-		"secret_key": "secretsync",
 		"ttl":        120,
 	}), http.StatusCreated, "create ddns for sync")
 	assertAPIStatus(t, h.doJSON(http.MethodPost, "/api/v1/webhooks", map[string]any{
@@ -457,9 +468,13 @@ func verifyManualSyncAndHistory(t *testing.T, h *apiTestHarness, whURL string) {
 func TestDDNSAndWebhooksMaskSecretsAndPreserveOnPut(t *testing.T) {
 	var r53Mu sync.Mutex
 	var lastR53Body string
+	wantSecretKey := "topsecret"
 	r53Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		if !verifyRoute53SigV4(r, body, "AKIATESTKEY", "topsecret") {
+		r53Mu.Lock()
+		expectedKey := wantSecretKey
+		r53Mu.Unlock()
+		if !verifyRoute53SigV4(r, body, "AKIATESTKEY", expectedKey) {
 			http.Error(w, "SignatureDoesNotMatch", http.StatusForbidden)
 			return
 		}
@@ -488,38 +503,108 @@ func TestDDNSAndWebhooksMaskSecretsAndPreserveOnPut(t *testing.T) {
 		"ip":  "198.51.100.25",
 	}), http.StatusCreated, "seed alice")
 
-	verifyDDNSMaskAndSecretPreserve(t, h, &r53Mu, &lastR53Body)
+	verifyDDNSMaskAndSecretPreserve(t, h, &r53Mu, &lastR53Body, &wantSecretKey)
 	verifyWebhookMaskAndHeaderPreserve(t, h, whSrv.URL, &whMu, gotWHHeaders)
 }
 
-func verifyDDNSMaskAndSecretPreserve(t *testing.T, h *apiTestHarness, r53Mu *sync.Mutex, lastR53Body *string) {
+type testSecretDTO struct {
+	ID          int64             `json:"id"`
+	Name        string            `json:"name"`
+	Provider    string            `json:"provider"`
+	Credentials map[string]string `json:"credentials"`
+	UsageCount  int               `json:"usageCount"`
+}
+
+func createAndVerifyProviderSecret(t *testing.T, h *apiTestHarness) testSecretDTO {
 	t.Helper()
+
+	// Duplicate, unknown provider, unknown credential key, and masked required key checks.
+	assertAPIStatus(t, h.doJSON(http.MethodPost, "/api/v1/secrets", map[string]any{
+		"name":        "bad-prov",
+		"provider":    "cloudflare",
+		"credentials": map[string]string{"api_token": "tok"},
+	}), http.StatusBadRequest, "unsupported secret provider")
+	assertAPIStatus(t, h.doJSON(http.MethodPost, "/api/v1/secrets", map[string]any{
+		"name":        "bad-key",
+		"provider":    "route53",
+		"credentials": map[string]string{"access_key": "AKIA1", "secret_key": "s1", "extra": "nope"},
+	}), http.StatusBadRequest, "unknown credential key")
+	assertAPIStatus(t, h.doJSON(http.MethodPost, "/api/v1/secrets", map[string]any{
+		"name":        "masked-create",
+		"provider":    "route53",
+		"credentials": map[string]string{"access_key": "AKIA1", "secret_key": storage.SecretMask},
+	}), http.StatusBadRequest, "masked required secret on create")
+
+	secRec := h.doJSON(http.MethodPost, "/api/v1/secrets", map[string]any{
+		"name":     "aws-test",
+		"provider": "route53",
+		"credentials": map[string]string{
+			"access_key": "AKIATESTKEY",
+			"secret_key": "topsecret",
+		},
+	})
+	assertAPIStatus(t, secRec, http.StatusCreated, "POST /secrets")
+	if strings.Contains(secRec.Body.String(), "topsecret") {
+		t.Fatalf("POST /secrets leaked secret_key: %s", secRec.Body.String())
+	}
+
+	var sec testSecretDTO
+	decodeAPIJSON(t, secRec, &sec, "decode created secret")
+	if sec.Credentials["access_key"] != "AKIATESTKEY" || sec.Credentials["secret_key"] != storage.SecretMask || sec.UsageCount != 0 {
+		t.Fatalf("unexpected created secret DTO: %+v", sec)
+	}
+
+	// Duplicate name returns 409 Conflict.
+	assertAPIStatus(t, h.doJSON(http.MethodPost, "/api/v1/secrets", map[string]any{
+		"name":        "aws-test",
+		"provider":    "route53",
+		"credentials": map[string]string{"access_key": "AKIA2", "secret_key": "other"},
+	}), http.StatusConflict, "duplicate secret name")
+
+	return sec
+}
+
+func verifyDDNSMaskAndSecretPreserve(
+	t *testing.T,
+	h *apiTestHarness,
+	r53Mu *sync.Mutex,
+	lastR53Body *string,
+	wantSecretKey *string,
+) {
+	t.Helper()
+
+	sec := createAndVerifyProviderSecret(t, h)
 
 	assertAPIStatus(t, h.doJSON(http.MethodPost, "/api/v1/ddns", map[string]any{
 		"iam":      "alice",
 		"provider": "cloudflare",
+		"secretId": sec.ID,
 		"domain":   "alice.example.com",
 		"zone_id":  "Z123",
 	}), http.StatusBadRequest, "invalid ddns provider")
+	assertAPIStatus(t, h.doJSON(http.MethodPost, "/api/v1/ddns", map[string]any{
+		"iam":      "alice",
+		"provider": "route53",
+		"secretId": 99999,
+		"domain":   "alice.example.com",
+		"zone_id":  "Z123",
+	}), http.StatusBadRequest, "missing ddns secretId")
 
 	createRec := h.doJSON(http.MethodPost, "/api/v1/ddns", map[string]any{
 		"iam":        "alice",
 		"provider":   "route53",
+		"secretId":   sec.ID,
 		"domain":     "alice.example.com",
 		"ip_version": "ipv4",
 		"zone_id":    "Z123456",
-		"access_key": "AKIATESTKEY",
-		"secret_key": "topsecret",
 		"ttl":        300,
 	})
 	assertAPIStatus(t, createRec, http.StatusCreated, "POST /ddns")
-	if strings.Contains(createRec.Body.String(), "topsecret") {
-		t.Fatalf("POST /ddns leaked secret_key: %s", createRec.Body.String())
-	}
 
 	type ddnsDTO struct {
 		ID           int64  `json:"id"`
-		SecretKey    string `json:"secretKey"`
+		SecretID     int64  `json:"secretId"`
+		SecretName   string `json:"secretName"`
 		TTL          int    `json:"ttl"`
 		LastDelivery *struct {
 			Status string `json:"status"`
@@ -527,37 +612,66 @@ func verifyDDNSMaskAndSecretPreserve(t *testing.T, h *apiTestHarness, r53Mu *syn
 	}
 	var created ddnsDTO
 	decodeAPIJSON(t, createRec, &created, "decode created ddns")
-	if created.SecretKey != storage.SecretMask {
-		t.Fatalf("created ddns secretKey = %q, want %q", created.SecretKey, storage.SecretMask)
+	if created.SecretID != sec.ID || created.SecretName != "aws-test" {
+		t.Fatalf("created ddns = %+v, want secretId=%d secretName=aws-test", created, sec.ID)
 	}
 
-	getRec := h.doJSON(http.MethodGet, "/api/v1/ddns", nil)
-	assertAPIStatus(t, getRec, http.StatusOK, "GET /ddns")
-	if strings.Contains(getRec.Body.String(), "topsecret") {
-		t.Fatalf("GET /ddns leaked secret_key: %s", getRec.Body.String())
+	// Deleting in-use secret returns 409 Conflict; GET /secrets shows usageCount=1.
+	assertAPIStatus(t, h.doJSON(http.MethodDelete, fmt.Sprintf("/api/v1/secrets/%d", sec.ID), nil), http.StatusConflict, "DELETE in-use secret")
+	secListRec := h.doJSON(http.MethodGet, "/api/v1/secrets", nil)
+	assertAPIStatus(t, secListRec, http.StatusOK, "GET /secrets")
+	var secList struct {
+		Items []testSecretDTO `json:"items"`
 	}
-	var list struct {
-		Items []ddnsDTO `json:"items"`
+	decodeAPIJSON(t, secListRec, &secList, "decode GET /secrets")
+	if len(secList.Items) != 1 || secList.Items[0].UsageCount != 1 || secList.Items[0].Credentials["secret_key"] != storage.SecretMask {
+		t.Fatalf("unexpected GET /secrets items: %+v", secList.Items)
 	}
-	decodeAPIJSON(t, getRec, &list, "decode GET /ddns")
-	if len(list.Items) != 1 || list.Items[0].SecretKey != storage.SecretMask {
-		t.Fatalf("unexpected GET /ddns items: %+v", list.Items)
-	}
+
+	// Updating secret with SecretMask preserves topsecret; updating DDNS TTL to 60 and testing succeeds.
+	assertAPIStatus(t, h.doJSON(http.MethodPut, fmt.Sprintf("/api/v1/secrets/%d", sec.ID), map[string]any{
+		"name":     "aws-test",
+		"provider": "route53",
+		"credentials": map[string]string{
+			"access_key": "AKIATESTKEY",
+			"secret_key": storage.SecretMask,
+		},
+	}), http.StatusOK, "PUT /secrets/{id} preserve masked")
+	assertAPIStatus(t, h.doJSON(http.MethodPut, fmt.Sprintf("/api/v1/secrets/%d", sec.ID), map[string]any{
+		"name":        "aws-test",
+		"provider":    "cloudflare",
+		"credentials": map[string]string{"access_key": "AKIATESTKEY"},
+	}), http.StatusBadRequest, "PUT /secrets/{id} provider change rejected")
 
 	putRec := h.doJSON(http.MethodPut, fmt.Sprintf("/api/v1/ddns/%d", created.ID), map[string]any{
 		"iam":        "alice",
 		"provider":   "route53",
+		"secretId":   sec.ID,
 		"domain":     "alice.example.com",
 		"ip_version": "ipv4",
 		"zone_id":    "Z123456",
-		"access_key": "AKIATESTKEY",
-		"secret_key": storage.SecretMask,
 		"ttl":        60,
 		"enabled":    true,
 	})
 	assertAPIStatus(t, putRec, http.StatusOK, "PUT /ddns/{id}")
 
-	testRec := h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/ddns/%d/test", created.ID), nil)
+	verifyDDNSLiveSecretRotation(t, h, sec.ID, created.ID, r53Mu, lastR53Body, wantSecretKey)
+
+	assertAPIStatus(t, h.doJSON(http.MethodDelete, fmt.Sprintf("/api/v1/ddns/%d", created.ID), nil), http.StatusOK, "DELETE /ddns/{id}")
+	assertAPIStatus(t, h.doJSON(http.MethodDelete, fmt.Sprintf("/api/v1/secrets/%d", sec.ID), nil), http.StatusOK, "DELETE /secrets/{id}")
+}
+
+func verifyDDNSLiveSecretRotation(
+	t *testing.T,
+	h *apiTestHarness,
+	secretID, ddnsID int64,
+	r53Mu *sync.Mutex,
+	lastR53Body *string,
+	wantSecretKey *string,
+) {
+	t.Helper()
+
+	testRec := h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/ddns/%d/test", ddnsID), nil)
 	assertAPIStatus(t, testRec, http.StatusOK, "POST /ddns/{id}/test")
 	var testRes map[string]any
 	decodeAPIJSON(t, testRec, &testRes, "decode ddns test")
@@ -567,21 +681,29 @@ func verifyDDNSMaskAndSecretPreserve(t *testing.T, h *apiTestHarness, r53Mu *syn
 
 	r53Mu.Lock()
 	gotXML := *lastR53Body
+	*wantSecretKey = "rotated-secret-key"
 	r53Mu.Unlock()
 	if !strings.Contains(gotXML, "<TTL>60</TTL>") {
 		t.Fatalf("expected updated TTL=60 in Route53 XML, got %s", gotXML)
 	}
 
-	afterRec := h.doJSON(http.MethodGet, "/api/v1/ddns", nil)
-	var afterList struct {
-		Items []ddnsDTO `json:"items"`
-	}
-	decodeAPIJSON(t, afterRec, &afterList, "decode GET /ddns after test")
-	if afterList.Items[0].LastDelivery == nil || afterList.Items[0].LastDelivery.Status != "ok" {
-		t.Fatalf("expected lastDelivery.status=ok on GET /ddns, got %+v", afterList.Items[0])
-	}
+	// Rotate secret via PUT /api/v1/secrets/{id} without touching DDNS rule -> must reload dispatcher immediately.
+	assertAPIStatus(t, h.doJSON(http.MethodPut, fmt.Sprintf("/api/v1/secrets/%d", secretID), map[string]any{
+		"name":     "aws-test",
+		"provider": "route53",
+		"credentials": map[string]string{
+			"access_key": "AKIATESTKEY",
+			"secret_key": "rotated-secret-key",
+		},
+	}), http.StatusOK, "PUT /secrets/{id} rotate")
 
-	assertAPIStatus(t, h.doJSON(http.MethodDelete, fmt.Sprintf("/api/v1/ddns/%d", created.ID), nil), http.StatusOK, "DELETE /ddns/{id}")
+	rotTestRec := h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/ddns/%d/test", ddnsID), nil)
+	assertAPIStatus(t, rotTestRec, http.StatusOK, "POST /ddns/{id}/test after secret rotation")
+	var rotRes map[string]any
+	decodeAPIJSON(t, rotTestRec, &rotRes, "decode rotated ddns test")
+	if rotRes["status"] != "ok" {
+		t.Fatalf("expected rotated secret key to take effect immediately, got %+v", rotRes)
+	}
 }
 
 func verifyWebhookMaskAndHeaderPreserve(
@@ -767,14 +889,25 @@ func TestLogsSettingsSessionsAndBackupEndpoints(t *testing.T) {
 		"iam":   "home",
 		"alias": []string{"router"},
 	}), http.StatusCreated, "create home alias")
+	bkSecRec := h.doJSON(http.MethodPost, "/api/v1/secrets", map[string]any{
+		"name":     "aws-bk",
+		"provider": "route53",
+		"credentials": map[string]string{
+			"access_key": "AKIABK",
+			"secret_key": "bk-secret-key",
+		},
+	})
+	assertAPIStatus(t, bkSecRec, http.StatusCreated, "create backup secret")
+	var bkSec testSecretDTO
+	decodeAPIJSON(t, bkSecRec, &bkSec, "decode backup secret")
+
 	assertAPIStatus(t, h.doJSON(http.MethodPost, "/api/v1/ddns", map[string]any{
 		"iam":        "router",
 		"provider":   "route53",
+		"secretId":   bkSec.ID,
 		"domain":     "router.example.com",
 		"ip_version": "ipv4",
 		"zone_id":    "ZBK1",
-		"access_key": "AKIABK",
-		"secret_key": "bk-secret-key",
 		"ttl":        300,
 	}), http.StatusCreated, "create ddns")
 	assertAPIStatus(t, h.doJSON(http.MethodPost, "/api/v1/webhooks", map[string]any{
@@ -964,11 +1097,27 @@ func verifyBackupExport(t *testing.T, h *apiTestHarness) {
 	assertAPIStatus(t, expFull, http.StatusOK, "GET /backup/export include_secrets=true")
 	var fullBackup storage.BackupPayload
 	decodeAPIJSON(t, expFull, &fullBackup, "decode full backup")
-	if len(fullBackup.DDNS) != 1 || fullBackup.DDNS[0].SecretKey != "bk-secret-key" {
-		t.Fatalf("expected plaintext secret_key in include_secrets export, got %+v", fullBackup.DDNS)
+	if len(fullBackup.Secrets) != 1 || fullBackup.Secrets[0].Credentials["secret_key"] != "bk-secret-key" {
+		t.Fatalf("expected plaintext secret_key in include_secrets export, got %+v", fullBackup.Secrets)
+	}
+	if len(fullBackup.DDNS) != 1 || fullBackup.DDNS[0].Secret != "aws-bk" {
+		t.Fatalf("expected DDNS referencing aws-bk in export, got %+v", fullBackup.DDNS)
 	}
 	if len(fullBackup.Webhooks) != 1 || fullBackup.Webhooks[0].Headers["X-Webhook-Key"] != "wh-secret-val" {
 		t.Fatalf("expected plaintext webhook header in include_secrets export, got %+v", fullBackup.Webhooks)
+	}
+
+	// Masked export imported in replace mode leaves secret_key == "" (not "••••••••") on GET /secrets.
+	var maskedBackup storage.BackupPayload
+	decodeAPIJSON(t, expMasked, &maskedBackup, "decode masked backup")
+	assertAPIStatus(t, h.doJSON(http.MethodPost, "/api/v1/backup/import?mode=replace", maskedBackup), http.StatusOK, "POST /backup/import masked replace")
+	secsAfterMasked := h.doJSON(http.MethodGet, "/api/v1/secrets", nil)
+	var secItems struct {
+		Items []testSecretDTO `json:"items"`
+	}
+	decodeAPIJSON(t, secsAfterMasked, &secItems, "decode GET /secrets after masked replace")
+	if len(secItems.Items) != 1 || secItems.Items[0].Credentials["secret_key"] != "" {
+		t.Fatalf("expected empty secret_key after structural masked replace, got %+v", secItems.Items)
 	}
 }
 
@@ -1106,6 +1255,7 @@ func verifyAuditTrail(t *testing.T, h *apiTestHarness) {
 	}
 	for _, wantAction := range []string{
 		"record.create",
+		"secret.create",
 		"ddns.create",
 		"webhook.create",
 		"touch.create",
@@ -1191,6 +1341,10 @@ func verifyAPIValidationCases(t *testing.T, h *apiTestHarness) {
 		{"backup invalid plain ip", http.MethodPost, "/who/api/v1/backup/import", map[string]any{
 			"mode": "replace",
 			"who":  []map[string]any{{"iam": "badip", "ip": "999.999.999.999"}},
+		}},
+		{"backup ddns missing secret ref", http.MethodPost, "/who/api/v1/backup/import", map[string]any{
+			"mode": "replace",
+			"ddns": []map[string]any{{"iam": "a", "provider": "route53", "secret": "nonexistent", "domain": "d.example.com", "zone_id": "Z1"}},
 		}},
 	}
 

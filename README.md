@@ -155,7 +155,7 @@ When OIDC is **not** configured, `who` runs normally for all public `/whoami`, `
 
 - **Overview**: 24-hour KPI summary (persisted/ephemeral/alias counts, IP changes, `/iam`, `/whois`, and `/whoami` request totals, delivery errors), stacked 24h traffic histogram, recent IP changes with delivery badges, and recent delivery failures.
 - **Records & Aliases**: Search and manage persisted records, dynamic aliases, and in-memory ephemeral records; promote ephemeral records to SQLite in one click; generate/rotate/clear `/iam` bearer tokens; trigger manual syncs; and inspect per-record **DNS / IP History** (`old_ip → new_ip`) alongside child DDNS, webhook, and touch delivery outcomes in a slide-over drawer.
-- **Integrations (DDNS & Webhooks)**: Create, edit, enable/disable, and test AWS Route53 DDNS rules and HTTP webhook notifications. Secrets (`secret_key` and webhook header values) are masked (`••••••••`) in API responses and preserved on edit unless explicitly replaced.
+- **Integrations (DDNS & Webhooks)**: Create, edit, enable/disable, and test DDNS rules and HTTP webhook notifications. DDNS rules reference reusable provider credential bundles managed under **Settings → Provider Secrets**, and sensitive values (`secret_key`, future API tokens, and webhook headers) are masked (`••••••••`) in API responses and preserved on edit unless explicitly replaced.
 - **Touch Files**: Manage JSON mirror file rules, preview the live flattened JSON payload (`{"iam", "ip", "last_update"}`), toggle rules on/off, and trigger immediate disk writes.
 - **Access Log**: Time-bucketed public traffic histogram (`1h` / `24h` / `7d` / `30d`), cursor-paginated request log across `/whoami`, `/iam`, and `/whois` with rich filters (endpoint kind, IAM name, client IP, IP-changed only, errors only, free-text search), and a request inspection drawer.
 - **Audit Log**: Cursor-paginated security and configuration trail covering OIDC logins, logouts, denied attempts, record/integration edits, token rotations, retention updates, and backup imports.
@@ -171,7 +171,7 @@ When OIDC is **not** configured, `who` runs normally for all public `/whoami`, `
 Configuration, IP transition history, delivery outcomes, access logs, audit logs, and admin sessions are stored in a single pure-Go SQLite database (`<data-dir>/who.db` in WAL mode, `/data/who.db` inside the container).
 
 - **Persisted vs. Ephemeral names**: Names defined in SQLite (via the Admin UI or imported from `config.json`) persist their latest IP and `last_update` timestamp across restarts. Unconfigured names updated via `/iam/{name}` still work in memory as ephemeral records and can be persisted later from the UI.
-- **First-boot `config.json` seeding**: Passing `--config=/path/to/config.json` (or `WHO_CONFIG`) imports `who`, `ddns`, `webhooks`, and `touch` into `who.db` **only when all four configuration tables are empty**. On subsequent restarts, `who.db` is authoritative and `config.json` is left untouched (so it can safely be mounted `:ro`).
+- **First-boot `config.json` seeding**: Passing `--config=/path/to/config.json` (or `WHO_CONFIG`) imports `who`, `secrets`, `ddns`, `webhooks`, and `touch` into `who.db` **only when all five configuration tables are empty**. On subsequent restarts, `who.db` is authoritative and `config.json` is left untouched (so it can safely be mounted `:ro`).
 - **Last-change semantics**: Re-registering the same IP address is a fast no-op — `last_update` is only bumped and side effects only fire when the IP actually changes (or when manually synced from the UI).
 
 ### 2. Optional `/iam` Bearer Tokens
@@ -187,19 +187,28 @@ Individual `who` records can optionally require a bearer token before `/iam/{nam
 
 Records without a token remain open, preserving drop-in compatibility with existing scripts (such as `scripts/openwrt/70-ddns-update`).
 
-### 3. DDNS (AWS Route53)
+### 3. DDNS & Reusable Provider Secrets
 
-Automatic asynchronous DNS `UPSERT` updates when a name's IP changes via `/iam/{name}` (or on manual sync/test from the Admin UI).
+Automatic asynchronous DNS `A`/`AAAA` updates when a name's IP changes via `/iam/{name}` (or on manual sync/test from the Admin UI). Provider credentials live in a reusable `secrets` store so multiple DDNS rules can share and rotate keys in one place (`route53` supported today; structured for additional providers such as Cloudflare):
 
 ```json
 {
+  "secrets": [
+    {
+      "name": "aws-main",
+      "provider": "route53",
+      "credentials": {
+        "access_key": "AKIAIOSFODNN7EXAMPLE",
+        "secret_key": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+      }
+    }
+  ],
   "ddns": [
     {
       "provider": "route53",
+      "secret": "aws-main",
       "domain": "julia.ddns.example.com",
       "ip_version": "ipv4",
-      "access_key": "AKIAIOSFODNN7EXAMPLE",
-      "secret_key": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
       "zone_id": "Z3M3LMPEXAMPLE",
       "ttl": 300,
       "iam": "juliav4",
@@ -212,11 +221,10 @@ Automatic asynchronous DNS `UPSERT` updates when a name's IP changes via `/iam/{
 | Field | Description |
 |-------|-------------|
 | `provider` | DNS provider (`route53`) |
+| `secret` | Name of the saved `secrets` entry supplying provider credentials |
 | `domain` | Record FQDN to update (e.g. `sub.example.com`, `example.com`, `*.example.com`) |
 | `ip_version` | `ipv4` (`A` records), `ipv6` (`AAAA` records), or empty to accept either |
-| `access_key` | AWS Access Key ID |
-| `secret_key` | AWS Secret Access Key |
-| `zone_id` | Route53 Hosted Zone ID |
+| `zone_id` | Hosted Zone ID (e.g. Route53 Hosted Zone ID) |
 | `ttl` | DNS record TTL in seconds (default: `300`) |
 | `iam` | Record name that triggers this rule |
 | `enabled` | Optional boolean (`true` by default) |

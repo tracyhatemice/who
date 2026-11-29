@@ -10,9 +10,17 @@ import (
 // Config holds all application configuration.
 type Config struct {
 	Who      []WhoEntry     `json:"who"`
+	Secrets  []SecretEntry  `json:"secrets,omitempty"`
 	DDNS     []DDNSEntry    `json:"ddns"`
 	Webhooks []WebhookEntry `json:"webhooks"`
 	Touch    []TouchEntry   `json:"touch"`
+}
+
+// SecretEntry represents a reusable DDNS provider credential bundle.
+type SecretEntry struct {
+	Name        string            `json:"name"`
+	Provider    string            `json:"provider"`
+	Credentials map[string]string `json:"credentials"`
 }
 
 // WhoEntry represents a pre-loaded name-to-IP mapping or alias.
@@ -31,14 +39,13 @@ type TouchEntry struct {
 	Disabled bool   `json:"-"`
 }
 
-// DDNSEntry represents a single DDNS configuration.
+// DDNSEntry represents a single DDNS configuration referencing a named SecretEntry.
 type DDNSEntry struct {
 	Provider  string `json:"provider"`
+	Secret    string `json:"secret"`
 	Domain    string `json:"domain"`
 	IPVersion string `json:"ip_version"`
 	IAM       string `json:"iam"`
-	AccessKey string `json:"access_key"`
-	SecretKey string `json:"secret_key"`
 	ZoneID    string `json:"zone_id"`
 	TTL       int    `json:"ttl"`
 }
