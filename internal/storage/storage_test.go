@@ -2,6 +2,7 @@ package storage_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -90,13 +91,20 @@ func TestSeedIfEmptyRunsOnce(t *testing.T) {
 			{"iam": "juliav6"},
 			{"iam": "julia", "alias": ["juliav4", "juliav6"]}
 		],
+		"secrets": [{
+			"name": "aws-main",
+			"provider": "route53",
+			"credentials": {
+				"access_key": "AKIAEXAMPLE",
+				"secret_key": "secret-123"
+			}
+		}],
 		"ddns": [{
 			"provider": "route53",
+			"secret": "aws-main",
 			"domain": "julia.example.com",
 			"ip_version": "ipv4",
 			"iam": "juliav4",
-			"access_key": "AKIAEXAMPLE",
-			"secret_key": "secret-123",
 			"zone_id": "Z123",
 			"ttl": 300
 		}],
@@ -156,9 +164,20 @@ func verifySeededState(ctx context.Context, t *testing.T, db *storage.DB) {
 		t.Fatalf("unexpected juliav4 record: %+v", juliav4)
 	}
 
+	secList, err := db.ListDDNSSecrets(ctx)
+	mustNoErr(t, err, "ListDDNSSecrets")
+	if len(secList) != 1 || secList[0].Name != "aws-main" || secList[0].UsageCount != 1 {
+		t.Fatalf("unexpected ddns secrets: %+v", secList)
+	}
+	verifySeededIntegrations(ctx, t, db)
+}
+
+func verifySeededIntegrations(ctx context.Context, t *testing.T, db *storage.DB) {
+	t.Helper()
+
 	ddnsList, err := db.ListDDNSRecords(ctx)
 	mustNoErr(t, err, "ListDDNSRecords")
-	if len(ddnsList) != 1 || !ddnsList[0].Enabled || ddnsList[0].SecretKey != "secret-123" {
+	if len(ddnsList) != 1 || !ddnsList[0].Enabled || ddnsList[0].SecretName != "aws-main" || ddnsList[0].Credentials["secret_key"] != "secret-123" {
 		t.Fatalf("unexpected ddns records: %+v", ddnsList)
 	}
 
@@ -261,16 +280,72 @@ func TestMaskedSecretPreservedOnUpdate(t *testing.T) {
 	ctx := context.Background()
 	db := openTestDB(t)
 
+	sec, err := db.CreateDDNSSecret(ctx, storage.DDNSSecret{
+		Name:     "aws-primary",
+		Provider: "route53",
+		Credentials: map[string]string{
+			"access_key": "AKIA111",
+			"secret_key": "real-aws-secret",
+		},
+	})
+	mustNoErr(t, err, "CreateDDNSSecret")
+
+	// Duplicate secret name returns ErrConflict.
+	_, dupErr := db.CreateDDNSSecret(ctx, storage.DDNSSecret{
+		Name:        "aws-primary",
+		Provider:    "route53",
+		Credentials: map[string]string{"access_key": "AKIA222", "secret_key": "other"},
+	})
+	if !errors.Is(dupErr, storage.ErrConflict) {
+		t.Fatalf("expected ErrConflict on duplicate secret name, got %v", dupErr)
+	}
+
+	// Missing secret_id or mismatched provider on CreateDDNSRecord must fail cleanly.
+	if _, missingSecErr := db.CreateDDNSRecord(ctx, storage.DDNSRecord{
+		IAM:      "alice",
+		Provider: "route53",
+		SecretID: 9999,
+		Domain:   "alice.example.com",
+		ZoneID:   "Z111",
+		Enabled:  true,
+	}); !errors.Is(missingSecErr, storage.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing SecretID, got %v", missingSecErr)
+	}
+
+	cfSec, err := db.CreateDDNSSecret(ctx, storage.DDNSSecret{
+		Name:        "cf-token",
+		Provider:    "cloudflare",
+		Credentials: map[string]string{"api_token": storage.SecretMask},
+	})
+	mustNoErr(t, err, "CreateDDNSSecret(cf-token)")
+	if cfSec.Credentials["api_token"] != "" {
+		t.Fatalf("expected SecretMask stripped on create, got %q", cfSec.Credentials["api_token"])
+	}
+
+	if _, mismatchErr := db.CreateDDNSRecord(ctx, storage.DDNSRecord{
+		IAM:      "alice",
+		Provider: "route53",
+		SecretID: cfSec.ID,
+		Domain:   "alice.example.com",
+		ZoneID:   "Z111",
+		Enabled:  true,
+	}); !errors.Is(mismatchErr, storage.ErrProviderMismatch) {
+		t.Fatalf("expected ErrProviderMismatch on CreateDDNSRecord, got %v", mismatchErr)
+	}
+
 	ddnsRec, err := db.CreateDDNSRecord(ctx, storage.DDNSRecord{
 		IAM:       "alice",
+		Provider:  "route53",
+		SecretID:  sec.ID,
 		Domain:    "alice.example.com",
 		IPVersion: "ipv4",
 		ZoneID:    "Z111",
-		AccessKey: "AKIA111",
-		SecretKey: "real-aws-secret",
 		Enabled:   true,
 	})
 	mustNoErr(t, err, "CreateDDNSRecord")
+	if ddnsRec.SecretName != "aws-primary" || ddnsRec.Credentials["secret_key"] != "real-aws-secret" {
+		t.Fatalf("expected joined SecretName and Credentials on CreateDDNSRecord, got %+v", ddnsRec)
+	}
 
 	whRec, err := db.CreateWebhookRecord(ctx, storage.WebhookRecord{
 		IAM:     "alice",
@@ -280,29 +355,65 @@ func TestMaskedSecretPreservedOnUpdate(t *testing.T) {
 	})
 	mustNoErr(t, err, "CreateWebhookRecord")
 
-	// Update DDNS with SecretMask -> preserves "real-aws-secret".
-	ddnsRec.TTL = 60
-	ddnsRec.SecretKey = storage.SecretMask
-	mustNoErr(t, db.UpdateDDNSRecord(ctx, ddnsRec), "UpdateDDNSRecord(mask)")
+	// Update secret with SecretMask and empty string -> preserves "real-aws-secret".
+	sec.Credentials = map[string]string{
+		"access_key": "AKIA111-UPDATED",
+		"secret_key": storage.SecretMask,
+	}
+	mustNoErr(t, db.UpdateDDNSSecret(ctx, sec), "UpdateDDNSSecret(mask)")
 
-	gotDDNS, err := db.GetDDNSRecord(ctx, ddnsRec.ID)
-	mustNoErr(t, err, "GetDDNSRecord(mask)")
-	if gotDDNS.SecretKey != "real-aws-secret" || gotDDNS.TTL != 60 {
-		t.Fatalf("expected preserved secret & updated TTL, got %+v", gotDDNS)
+	gotSec, err := db.GetDDNSSecret(ctx, sec.ID)
+	mustNoErr(t, err, "GetDDNSSecret(mask)")
+	if gotSec.Credentials["secret_key"] != "real-aws-secret" || gotSec.Credentials["access_key"] != "AKIA111-UPDATED" || gotSec.UsageCount != 1 {
+		t.Fatalf("expected preserved secret & UsageCount=1, got %+v", gotSec)
 	}
 
-	// Update DDNS with empty SecretKey -> also preserves "real-aws-secret".
-	ddnsRec.TTL = 120
-	ddnsRec.SecretKey = ""
-	mustNoErr(t, db.UpdateDDNSRecord(ctx, ddnsRec), "UpdateDDNSRecord(empty)")
+	sec.Credentials = map[string]string{
+		"access_key": "AKIA111-UPDATED",
+		"secret_key": "",
+	}
+	mustNoErr(t, db.UpdateDDNSSecret(ctx, sec), "UpdateDDNSSecret(empty)")
+	gotSecByName, err := db.GetDDNSSecretByName(ctx, "aws-primary")
+	mustNoErr(t, err, "GetDDNSSecretByName")
+	if gotSecByName.Credentials["secret_key"] != "real-aws-secret" {
+		t.Fatalf("expected preserved secret on empty string, got %+v", gotSecByName)
+	}
 
-	gotDDNS, err = db.GetDDNSRecord(ctx, ddnsRec.ID)
-	mustNoErr(t, err, "GetDDNSRecord(empty)")
-	if gotDDNS.SecretKey != "real-aws-secret" || gotDDNS.TTL != 120 {
-		t.Fatalf("expected preserved secret on empty string, got %+v", gotDDNS)
+	// Changing provider on existing secret returns ErrProviderMismatch; renaming onto existing name returns ErrConflict.
+	badProvSec := sec
+	badProvSec.Provider = "cloudflare"
+	if !errors.Is(db.UpdateDDNSSecret(ctx, badProvSec), storage.ErrProviderMismatch) {
+		t.Fatal("expected ErrProviderMismatch when changing secret provider")
+	}
+	conflictRename := sec
+	conflictRename.Name = "cf-token"
+	if !errors.Is(db.UpdateDDNSSecret(ctx, conflictRename), storage.ErrConflict) {
+		t.Fatal("expected ErrConflict when renaming secret onto existing name")
+	}
+
+	// Update DDNS rule TTL & verify provider mismatch / missing secret checks on UpdateDDNSRecord.
+	ddnsRec.TTL = 120
+	mustNoErr(t, db.UpdateDDNSRecord(ctx, ddnsRec), "UpdateDDNSRecord")
+	badDDNS := ddnsRec
+	badDDNS.SecretID = cfSec.ID
+	if !errors.Is(db.UpdateDDNSRecord(ctx, badDDNS), storage.ErrProviderMismatch) {
+		t.Fatal("expected ErrProviderMismatch on UpdateDDNSRecord")
 	}
 
 	// Update Webhook with masked Authorization + new header, omitting X-Old.
+	verifyWebhookAndSecretLifecycle(ctx, t, db, sec, cfSec, &ddnsRec, whRec)
+}
+
+func verifyWebhookAndSecretLifecycle(
+	ctx context.Context,
+	t *testing.T,
+	db *storage.DB,
+	sec, cfSec storage.DDNSSecret,
+	ddnsRec *storage.DDNSRecord,
+	whRec storage.WebhookRecord,
+) {
+	t.Helper()
+
 	whRec.Headers = map[string]string{
 		"Authorization": storage.SecretMask,
 		"X-New":         "1",
@@ -319,18 +430,30 @@ func TestMaskedSecretPreservedOnUpdate(t *testing.T) {
 		t.Fatalf("webhook headers mismatch: got %+v, want %+v", gotWH.Headers, wantHeaders)
 	}
 
-	// Explicit secret replacement and delete paths.
-	ddnsRec.SecretKey = "rotated-aws-secret"
-	mustNoErr(t, db.UpdateDDNSRecord(ctx, ddnsRec), "UpdateDDNSRecord(rotate)")
-	gotDDNS, err = db.GetDDNSRecord(ctx, ddnsRec.ID)
+	// Explicit secret rotation propagates through GetDDNSRecord JOIN, and in-use secret deletion is blocked.
+	sec.Credentials = map[string]string{
+		"access_key": "AKIA111-UPDATED",
+		"secret_key": "rotated-aws-secret",
+	}
+	mustNoErr(t, db.UpdateDDNSSecret(ctx, sec), "UpdateDDNSSecret(rotate)")
+	gotDDNS, err := db.GetDDNSRecord(ctx, ddnsRec.ID)
 	mustNoErr(t, err, "GetDDNSRecord(rotate)")
-	if gotDDNS.SecretKey != "rotated-aws-secret" {
-		t.Fatalf("expected rotated secret, got %q", gotDDNS.SecretKey)
+	if gotDDNS.Credentials["secret_key"] != "rotated-aws-secret" || gotDDNS.TTL != 120 {
+		t.Fatalf("expected rotated secret via JOIN, got %+v", gotDDNS)
+	}
+
+	if delInUseErr := db.DeleteDDNSSecret(ctx, sec.ID); !errors.Is(delInUseErr, storage.ErrSecretInUse) {
+		t.Fatalf("expected ErrSecretInUse when deleting referenced secret, got %v", delInUseErr)
 	}
 
 	mustNoErr(t, db.DeleteDDNSRecord(ctx, ddnsRec.ID), "DeleteDDNSRecord")
 	mustNotFound(t, db.DeleteDDNSRecord(ctx, ddnsRec.ID), "DeleteDDNSRecord missing")
-	mustNotFound(t, db.UpdateDDNSRecord(ctx, ddnsRec), "UpdateDDNSRecord missing")
+	mustNotFound(t, db.UpdateDDNSRecord(ctx, *ddnsRec), "UpdateDDNSRecord missing")
+
+	mustNoErr(t, db.DeleteDDNSSecret(ctx, sec.ID), "DeleteDDNSSecret after rule deleted")
+	mustNoErr(t, db.DeleteDDNSSecret(ctx, cfSec.ID), "DeleteDDNSSecret(cf-token)")
+	mustNotFound(t, db.DeleteDDNSSecret(ctx, sec.ID), "DeleteDDNSSecret missing")
+	mustNotFound(t, db.UpdateDDNSSecret(ctx, sec), "UpdateDDNSSecret missing")
 
 	mustNoErr(t, db.DeleteWebhookRecord(ctx, whRec.ID), "DeleteWebhookRecord")
 	mustNotFound(t, db.DeleteWebhookRecord(ctx, whRec.ID), "DeleteWebhookRecord missing")
@@ -351,8 +474,13 @@ func TestExportBackupMasksSecretsByDefault(t *testing.T) {
 
 	maskedBackup, err := db.ExportBackup(ctx, false)
 	mustNoErr(t, err, "ExportBackup(false)")
-	if len(maskedBackup.DDNS) != 1 || maskedBackup.DDNS[0].SecretKey != storage.SecretMask {
-		t.Fatalf("expected masked DDNS secret_key, got %+v", maskedBackup.DDNS)
+	if len(maskedBackup.Secrets) != 1 ||
+		maskedBackup.Secrets[0].Credentials["access_key"] != "AKIA999" ||
+		maskedBackup.Secrets[0].Credentials["secret_key"] != storage.SecretMask {
+		t.Fatalf("expected visible access_key and masked secret_key, got %+v", maskedBackup.Secrets)
+	}
+	if len(maskedBackup.DDNS) != 1 || maskedBackup.DDNS[0].Secret != "aws-999" {
+		t.Fatalf("expected DDNS referencing aws-999, got %+v", maskedBackup.DDNS)
 	}
 	if len(maskedBackup.Webhooks) != 1 || maskedBackup.Webhooks[0].Headers["Authorization"] != storage.SecretMask {
 		t.Fatalf("expected masked webhook header, got %+v", maskedBackup.Webhooks)
@@ -363,11 +491,11 @@ func TestExportBackupMasksSecretsByDefault(t *testing.T) {
 
 	rawBackup, err := db.ExportBackup(ctx, true)
 	mustNoErr(t, err, "ExportBackup(true)")
-	if rawBackup.DDNS[0].SecretKey != "top-secret-aws" || rawBackup.Webhooks[0].Headers["Authorization"] != "Bearer secret-tok" {
+	if rawBackup.Secrets[0].Credentials["secret_key"] != "top-secret-aws" || rawBackup.Webhooks[0].Headers["Authorization"] != "Bearer secret-tok" {
 		t.Fatalf("expected raw secrets in ExportBackup(true), got %+v", rawBackup)
 	}
 
-	verifyImportMergeAndReplace(ctx, t, db, maskedBackup)
+	verifyImportMergeAndReplace(ctx, t, db, &maskedBackup)
 }
 
 func populateSampleConfig(ctx context.Context, t *testing.T, db *storage.DB) {
@@ -383,15 +511,24 @@ func populateSampleConfig(ctx context.Context, t *testing.T, db *storage.DB) {
 		Alias:   []string{"alice"},
 	}), "UpsertWhoRecord(group)")
 
-	_, err := db.CreateDDNSRecord(ctx, storage.DDNSRecord{
-		IAM:       "alice",
-		Provider:  "route53",
-		Domain:    "alice.example.com",
-		ZoneID:    "Z999",
-		AccessKey: "AKIA999",
-		SecretKey: "top-secret-aws",
-		TTL:       300,
-		Enabled:   true,
+	sec, err := db.CreateDDNSSecret(ctx, storage.DDNSSecret{
+		Name:     "aws-999",
+		Provider: "route53",
+		Credentials: map[string]string{
+			"access_key": "AKIA999",
+			"secret_key": "top-secret-aws",
+		},
+	})
+	mustNoErr(t, err, "CreateDDNSSecret")
+
+	_, err = db.CreateDDNSRecord(ctx, storage.DDNSRecord{
+		IAM:      "alice",
+		Provider: "route53",
+		SecretID: sec.ID,
+		Domain:   "alice.example.com",
+		ZoneID:   "Z999",
+		TTL:      300,
+		Enabled:  true,
 	})
 	mustNoErr(t, err, "CreateDDNSRecord")
 
@@ -412,14 +549,14 @@ func populateSampleConfig(ctx context.Context, t *testing.T, db *storage.DB) {
 	mustNoErr(t, err, "CreateTouchRecord")
 }
 
-func verifyImportMergeAndReplace(ctx context.Context, t *testing.T, db *storage.DB, maskedBackup storage.BackupPayload) {
+func verifyImportMergeAndReplace(ctx context.Context, t *testing.T, db *storage.DB, maskedBackup *storage.BackupPayload) {
 	t.Helper()
 
-	if badErr := db.ImportBackup(ctx, maskedBackup, "invalid"); badErr == nil {
+	if badErr := db.ImportBackup(ctx, *maskedBackup, "invalid"); badErr == nil {
 		t.Fatal("expected error for invalid import mode")
 	}
 
-	mergePayload := maskedBackup
+	mergePayload := *maskedBackup
 	mergePayload.Who = append([]storage.BackupWhoEntry(nil), maskedBackup.Who...)
 	for i := range mergePayload.Who {
 		if mergePayload.Who[i].IAM == "alice" {
@@ -437,7 +574,7 @@ func verifyImportMergeAndReplace(ctx context.Context, t *testing.T, db *storage.
 
 	ddnsAfterMerge, err := db.ListDDNSRecords(ctx)
 	mustNoErr(t, err, "ListDDNSRecords after merge")
-	if len(ddnsAfterMerge) != 1 || ddnsAfterMerge[0].SecretKey != "top-secret-aws" {
+	if len(ddnsAfterMerge) != 1 || ddnsAfterMerge[0].Credentials["secret_key"] != "top-secret-aws" {
 		t.Fatalf("expected 1 DDNS record with preserved secret after merge, got %+v", ddnsAfterMerge)
 	}
 	whAfterMerge, err := db.ListWebhookRecords(ctx)
@@ -449,6 +586,23 @@ func verifyImportMergeAndReplace(ctx context.Context, t *testing.T, db *storage.
 	mustNoErr(t, bobErr, "GetWhoRecord(bob)")
 	if bobRec.LastUpdate <= 0 {
 		t.Fatalf("expected fresh merge insert with IP and LastUpdate=0 to set LastUpdate > 0, got %d", bobRec.LastUpdate)
+	}
+
+	// Replace with masked backup onto DB that currently has FK-linked ddns_entries -> ddns_secrets:
+	// must delete in FK-safe order, insert secrets before ddns, and strip SecretMask to "".
+	mustNoErr(t, db.ImportBackup(ctx, *maskedBackup, "replace"), "ImportBackup(replace masked)")
+	secsAfterMaskedReplace, err := db.ListDDNSSecrets(ctx)
+	mustNoErr(t, err, "ListDDNSSecrets after masked replace")
+	if len(secsAfterMaskedReplace) != 1 || secsAfterMaskedReplace[0].Credentials["secret_key"] != "" {
+		t.Fatalf("expected masked secret stripped to empty string on replace, got %+v", secsAfterMaskedReplace)
+	}
+
+	// Importing DDNS referencing unknown secret must fail cleanly.
+	badRefErr := db.ImportBackup(ctx, storage.BackupPayload{
+		DDNS: []storage.BackupDDNSEntry{{IAM: "alice", Provider: "route53", Secret: "missing-sec", Domain: "alice.example.com", ZoneID: "Z1"}},
+	}, "replace")
+	if !errors.Is(badRefErr, storage.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing backup secret reference, got %v", badRefErr)
 	}
 
 	replacePayload := storage.BackupPayload{
@@ -465,6 +619,64 @@ func verifyImportMergeAndReplace(ctx context.Context, t *testing.T, db *storage.
 	mustNoErr(t, err, "ListDDNSRecords after replace")
 	if len(ddnsAfterReplace) != 0 {
 		t.Fatalf("expected 0 DDNS records after replace, got %d", len(ddnsAfterReplace))
+	}
+}
+
+func TestSchemaV1ToV2Migration(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "v1-upgrade")
+	rawDBPath := filepath.Join(dir, "who.db")
+
+	dbInit, err := storage.Open(dir)
+	mustNoErr(t, err, "initial Open")
+	mustNoErr(t, dbInit.UpsertWhoRecord(ctx, storage.WhoRecord{IAM: "keepme", IP: "198.51.100.42", LastUpdate: 1700000123}), "UpsertWhoRecord")
+	mustNoErr(t, dbInit.Close(), "Close initial")
+
+	// Downgrade meta['schema_version'] to '1' and replace ddns tables with v1 layout to simulate an existing v1 database.
+	rawSQL, err := sql.Open("sqlite", "file:"+filepath.ToSlash(rawDBPath))
+	mustNoErr(t, err, "sql.Open raw v1")
+	_, err = rawSQL.ExecContext(ctx, `
+		DROP TABLE IF EXISTS ddns_entries;
+		DROP TABLE IF EXISTS ddns_secrets;
+		CREATE TABLE ddns_entries (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			iam TEXT NOT NULL,
+			provider TEXT NOT NULL,
+			domain TEXT NOT NULL,
+			ip_version TEXT NOT NULL DEFAULT '',
+			zone_id TEXT NOT NULL DEFAULT '',
+			access_key TEXT NOT NULL DEFAULT '',
+			secret_key TEXT NOT NULL DEFAULT '',
+			ttl INTEGER NOT NULL DEFAULT 300,
+			enabled INTEGER NOT NULL DEFAULT 1,
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL
+		);
+		INSERT INTO ddns_entries (iam, provider, domain, zone_id, access_key, secret_key, ttl, enabled, created_at, updated_at)
+		VALUES ('keepme', 'route53', 'old.example.com', 'ZOLD', 'AKIAOLD', 'SECOLD', 300, 1, 1, 1);
+		UPDATE meta SET value = '1' WHERE key = 'schema_version';
+	`)
+	mustNoErr(t, err, "simulate v1 schema")
+	mustNoErr(t, rawSQL.Close(), "rawSQL.Close")
+
+	upgraded, err := storage.Open(dir)
+	mustNoErr(t, err, "Open upgraded v1->v2")
+	defer func() { _ = upgraded.Close() }()
+
+	kept, err := upgraded.GetWhoRecord(ctx, "keepme")
+	mustNoErr(t, err, "GetWhoRecord after v1->v2")
+	if kept.IP != "198.51.100.42" {
+		t.Fatalf("expected who_entries preserved across v1->v2, got %+v", kept)
+	}
+
+	sec, err := upgraded.CreateDDNSSecret(ctx, storage.DDNSSecret{
+		Name:        "v2-sec",
+		Provider:    "route53",
+		Credentials: map[string]string{"access_key": "AKIAV2", "secret_key": "SECV2"},
+	})
+	mustNoErr(t, err, "CreateDDNSSecret on migrated DB")
+	if sec.ID <= 0 {
+		t.Fatalf("expected positive secret ID, got %d", sec.ID)
 	}
 }
 

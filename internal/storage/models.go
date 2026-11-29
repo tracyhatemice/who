@@ -18,6 +18,15 @@ func DefaultSettings() Settings {
 // ErrNotFound is returned when a requested record or session does not exist.
 var ErrNotFound = errors.New("storage: record not found")
 
+// ErrConflict is returned when a unique constraint (such as a secret name) is violated.
+var ErrConflict = errors.New("storage: record already exists")
+
+// ErrSecretInUse is returned when attempting to delete a secret still referenced by ddns_entries.
+var ErrSecretInUse = errors.New("storage: secret is in use by ddns entries")
+
+// ErrProviderMismatch is returned when a secret's provider conflicts with an update or DDNS rule.
+var ErrProviderMismatch = errors.New("storage: provider mismatch")
+
 // WhoRecord represents a persisted name-to-IP mapping or alias in who_entries.
 type WhoRecord struct {
 	IAM        string   `json:"iam"`
@@ -30,20 +39,32 @@ type WhoRecord struct {
 	UpdatedAt  int64    `json:"updated_at"`
 }
 
-// DDNSRecord represents a persisted DNS update rule in ddns_entries.
+// DDNSSecret represents a reusable provider credential bundle in ddns_secrets.
+type DDNSSecret struct {
+	ID          int64             `json:"id"`
+	Name        string            `json:"name"`
+	Provider    string            `json:"provider"`
+	Credentials map[string]string `json:"credentials"`
+	UsageCount  int               `json:"usage_count"`
+	CreatedAt   int64             `json:"created_at"`
+	UpdatedAt   int64             `json:"updated_at"`
+}
+
+// DDNSRecord represents a persisted DNS update rule in ddns_entries joined with its secret.
 type DDNSRecord struct {
-	ID        int64  `json:"id"`
-	IAM       string `json:"iam"`
-	Provider  string `json:"provider"`
-	Domain    string `json:"domain"`
-	IPVersion string `json:"ip_version"`
-	ZoneID    string `json:"zone_id"`
-	AccessKey string `json:"access_key"`
-	SecretKey string `json:"secret_key"`
-	TTL       int    `json:"ttl"`
-	Enabled   bool   `json:"enabled"`
-	CreatedAt int64  `json:"created_at"`
-	UpdatedAt int64  `json:"updated_at"`
+	ID          int64             `json:"id"`
+	IAM         string            `json:"iam"`
+	Provider    string            `json:"provider"`
+	SecretID    int64             `json:"secret_id"`
+	SecretName  string            `json:"secret_name"`
+	Credentials map[string]string `json:"-"`
+	Domain      string            `json:"domain"`
+	IPVersion   string            `json:"ip_version"`
+	ZoneID      string            `json:"zone_id"`
+	TTL         int               `json:"ttl"`
+	Enabled     bool              `json:"enabled"`
+	CreatedAt   int64             `json:"created_at"`
+	UpdatedAt   int64             `json:"updated_at"`
 }
 
 // WebhookRecord represents a persisted webhook rule in webhook_entries.
@@ -78,6 +99,7 @@ type Settings struct {
 // BackupPayload is a config.json-compatible configuration snapshot for seeding, export, and import.
 type BackupPayload struct {
 	Who      []BackupWhoEntry     `json:"who"`
+	Secrets  []BackupSecretEntry  `json:"secrets"`
 	DDNS     []BackupDDNSEntry    `json:"ddns"`
 	Webhooks []BackupWebhookEntry `json:"webhooks"`
 	Touch    []BackupTouchEntry   `json:"touch"`
@@ -91,14 +113,20 @@ type BackupWhoEntry struct {
 	LastUpdate int64    `json:"last_update,omitempty"`
 }
 
+// BackupSecretEntry represents a reusable provider secret in a backup/seed JSON payload.
+type BackupSecretEntry struct {
+	Name        string            `json:"name"`
+	Provider    string            `json:"provider"`
+	Credentials map[string]string `json:"credentials"`
+}
+
 // BackupDDNSEntry represents a DDNS entry in a backup/seed JSON payload.
 type BackupDDNSEntry struct {
 	Provider  string `json:"provider"`
+	Secret    string `json:"secret"`
 	Domain    string `json:"domain"`
 	IPVersion string `json:"ip_version"`
 	IAM       string `json:"iam"`
-	AccessKey string `json:"access_key"`
-	SecretKey string `json:"secret_key"`
 	ZoneID    string `json:"zone_id"`
 	TTL       int    `json:"ttl"`
 	Enabled   *bool  `json:"enabled,omitempty"`
