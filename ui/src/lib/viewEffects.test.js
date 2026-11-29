@@ -284,3 +284,51 @@ test("PageHeader root <header> includes shrink-0 so mobile top bar does not coll
     `expected <header> static classes to include "shrink-0", got: ${staticClasses.join(" ")}`,
   );
 });
+
+test("ActionMenu avoids native click addEventListener so Svelte 5 delegated item onclick handlers fire", () => {
+  const relPath = "components/ActionMenu.svelte";
+  const src = fs.readFileSync(path.join(SRC_DIR, relPath), "utf8");
+  const ast = parse(src, { modern: true, filename: relPath });
+  const compiled = compile(src, { generate: "client", filename: relPath });
+
+  assert.deepEqual(
+    compiled.warnings,
+    [],
+    `expected 0 Svelte compiler warnings in ${relPath}, got: ${JSON.stringify(compiled.warnings)}`,
+  );
+
+  let hasNativeClickListener = false;
+  walkAst(ast.instance, (node) => {
+    if (
+      node.type === "CallExpression" &&
+      node.callee?.type === "MemberExpression" &&
+      node.callee.property?.type === "Identifier" &&
+      node.callee.property.name === "addEventListener" &&
+      node.arguments?.[0]?.type === "Literal" &&
+      node.arguments[0].value === "click"
+    ) {
+      hasNativeClickListener = true;
+    }
+  });
+  assert.equal(
+    hasNativeClickListener,
+    false,
+    "ActionMenu.svelte must not register native addEventListener('click', ...) on the popover container, which stops propagation before Svelte 5 root delegation",
+  );
+
+  let popoverHasDelegatedOnclick = false;
+  walkAst(ast.fragment, (node) => {
+    if (node.type !== "RegularElement" || node.name !== "div") return;
+    const attrs = node.attributes ?? [];
+    const hasPopover = attrs.some((a) => a.type === "Attribute" && a.name === "popover");
+    const hasOnclick = attrs.some((a) => a.type === "Attribute" && a.name === "onclick");
+    if (hasPopover && hasOnclick) {
+      popoverHasDelegatedOnclick = true;
+    }
+  });
+  assert.equal(
+    popoverHasDelegatedOnclick,
+    true,
+    "ActionMenu.svelte popover container should use Svelte-delegated onclick to isolate row clicks",
+  );
+});
