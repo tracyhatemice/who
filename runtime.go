@@ -51,12 +51,14 @@ func (s *Server) ReloadFromDB(ctx context.Context) error {
 			Domain:    r.Domain,
 			IPVersion: r.IPVersion,
 			IAM:       r.IAM,
-			AccessKey: r.AccessKey,
-			SecretKey: r.SecretKey,
-			ZoneID:    r.ZoneID,
-			TTL:       r.TTL,
-			Disabled:  !r.Enabled,
-			Endpoint:  endpoint,
+			Credentials: map[string]string{
+				"access_key": r.AccessKey,
+				"secret_key": r.SecretKey,
+			},
+			ZoneID:   r.ZoneID,
+			TTL:      r.TTL,
+			Disabled: !r.Enabled,
+			Endpoint: endpoint,
 		})
 	}
 	ddnsDisp := ddns.NewDispatcherWithCallback(ddnsConfigs, s.onDDNSResult)

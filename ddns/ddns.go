@@ -33,17 +33,16 @@ type Entry struct {
 
 // Config holds provider-specific configuration.
 type Config struct {
-	ID        int64
-	Provider  string
-	Domain    string
-	IPVersion string
-	IAM       string
-	AccessKey string
-	SecretKey string
-	ZoneID    string
-	TTL       int
-	Disabled  bool
-	Endpoint  string
+	ID          int64
+	Provider    string
+	Domain      string
+	IPVersion   string
+	IAM         string
+	Credentials map[string]string
+	ZoneID      string
+	TTL         int
+	Disabled    bool
+	Endpoint    string
 }
 
 // Result describes the outcome of a single DDNS update attempt.
@@ -88,7 +87,7 @@ func NewDispatcherWithCallback(configs []Config, onResult func(Result)) *Dispatc
 		var provider Provider
 		switch cfg.Provider {
 		case "route53":
-			r53 := NewRoute53(cfg.AccessKey, cfg.SecretKey, cfg.ZoneID)
+			r53 := NewRoute53(cfg.Credentials["access_key"], cfg.Credentials["secret_key"], cfg.ZoneID)
 			if cfg.Endpoint != "" {
 				r53.SetEndpoint(cfg.Endpoint)
 			}
