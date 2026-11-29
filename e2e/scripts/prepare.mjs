@@ -142,8 +142,8 @@ function renderAutheliaConfig() {
 
   const template = fs.readFileSync(autheliaTemplatePath, "utf8");
   const rendered = template
-    .replace("{{JWKS_PEM_INDENTED}}", indentedPem)
-    .replace("{{CLIENT_SECRET_HASH}}", autheliaPBKDF2Hash(CLIENT_SECRET));
+    .replace("{{JWKS_PEM_INDENTED}}", () => indentedPem)
+    .replace("{{CLIENT_SECRET_HASH}}", () => autheliaPBKDF2Hash(CLIENT_SECRET));
 
   fs.writeFileSync(autheliaConfigPath, rendered, "utf8");
   fs.chmodSync(autheliaConfigPath, 0o644);

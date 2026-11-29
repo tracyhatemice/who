@@ -597,7 +597,8 @@ func hydrateClaimsFromUserInfo(
 	if claims.Email == "" {
 		claims.Email = uiClaims.Email
 	}
-	if claims.EmailVerified == nil {
+	if claims.EmailVerified == nil &&
+		(claims.Email == "" || uiClaims.Email == "" || strings.EqualFold(claims.Email, uiClaims.Email)) {
 		claims.EmailVerified = uiClaims.EmailVerified
 	}
 	if claims.Name == "" {

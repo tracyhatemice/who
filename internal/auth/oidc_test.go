@@ -1432,3 +1432,101 @@ func TestOIDCCallbackUserInfoPreservesIDTokenClaimsAndHandlesNameFallback(t *tes
 	errRec := runMockOIDCFlow(t, mux, idp, "https://who.example.org/who", true)
 	mustRedirect(t, errRec, "/who/?auth_error=auth_failed", "/userinfo 500 when ID token lacks email")
 }
+
+func TestOIDCCallbackDoesNotCrossBindUserInfoEmailVerified(t *testing.T) {
+	ctx := context.Background()
+	db := openAuthTestDB(t)
+	idp := newMockOIDCIdP(t)
+
+	mgr, err := auth.NewManager(auth.Config{
+		Issuer:        idp.server.URL,
+		ClientID:      "who-admin",
+		ClientSecret:  "super-secret",
+		BasePath:      "/who",
+		AllowedEmails: []string{"admin@example.com"},
+		HTTPClient:    idp.server.Client(),
+	}, db, fixedClientIP)
+	mustNoErr(t, err, "NewManager")
+
+	mux := http.NewServeMux()
+	mgr.RegisterRoutes(mux)
+
+	// 1. UserInfo email_verified=true for a different email must NOT verify ID token email.
+	idp.setNextClaims(idTokenClaimsSpec{
+		Sub:   "user-cross",
+		Email: "admin@example.com",
+	})
+	idp.setUserInfoHandler(func(w http.ResponseWriter, _ *http.Request) {
+		writeTestJSON(w, map[string]any{
+			"sub":            "user-cross",
+			"email":          "other@example.com",
+			"email_verified": true,
+			"name":           "Other Email User",
+		})
+	})
+
+	deniedRec := runMockOIDCFlow(t, mux, idp, "https://who.example.org/who", true)
+	mustRedirect(t, deniedRec, "/who/?auth_error=access_denied", "cross-email email_verified must not be adopted")
+	if c := findCookie(deniedRec.Result().Cookies(), "who_session"); c != nil && c.Value != "" {
+		t.Fatalf("expected no who_session cookie on cross-bound UserInfo email_verified, got %+v", c)
+	}
+
+	sessions, err := db.ListSessions(ctx)
+	mustNoErr(t, err, "ListSessions after cross-bind attempt")
+	if len(sessions) != 0 {
+		t.Fatalf("expected 0 sessions after cross-bind attempt, got %+v", sessions)
+	}
+
+	audits, _, err := db.QueryAuditLogs(ctx, storage.AuditLogFilter{Category: "auth", Limit: 10})
+	mustNoErr(t, err, "QueryAuditLogs")
+	if len(audits) != 1 || audits[0].Action != "login_denied" {
+		t.Fatalf("expected 1 login_denied audit log, got %+v", audits)
+	}
+
+	// 2. Case-insensitive matching email in UserInfo adopts email_verified=true.
+	idp.setNextClaims(idTokenClaimsSpec{
+		Sub:   "user-case",
+		Email: "Admin@Example.COM",
+		Name:  "Admin User",
+	})
+	idp.setUserInfoHandler(func(w http.ResponseWriter, _ *http.Request) {
+		writeTestJSON(w, map[string]any{
+			"sub":            "user-case",
+			"email":          "admin@example.com",
+			"email_verified": true,
+		})
+	})
+	caseRec := runMockOIDCFlow(t, mux, idp, "https://who.example.org/who", true)
+	mustRedirect(t, caseRec, "/who/", "case-insensitive matching UserInfo email")
+
+	// 3. Omitted email in UserInfo still adopts email_verified=true for the ID token email.
+	idp.setNextClaims(idTokenClaimsSpec{
+		Sub:   "user-omitted-ui-email",
+		Email: "admin@example.com",
+	})
+	idp.setUserInfoHandler(func(w http.ResponseWriter, _ *http.Request) {
+		writeTestJSON(w, map[string]any{
+			"sub":            "user-omitted-ui-email",
+			"email_verified": true,
+			"name":           "Omitted Email User",
+		})
+	})
+	omittedRec := runMockOIDCFlow(t, mux, idp, "https://who.example.org/who", true)
+	mustRedirect(t, omittedRec, "/who/", "omitted UserInfo email adopts email_verified")
+
+	sessions, err = db.ListSessions(ctx)
+	mustNoErr(t, err, "ListSessions")
+	if len(sessions) != 2 {
+		t.Fatalf("expected 2 sessions, got %+v", sessions)
+	}
+	bySub := map[string]storage.Session{}
+	for _, s := range sessions {
+		bySub[s.Sub] = s
+	}
+	if u := bySub["user-case"]; !u.EmailVerified || u.Email != "Admin@Example.COM" {
+		t.Fatalf("unexpected user-case session: %+v", u)
+	}
+	if u := bySub["user-omitted-ui-email"]; !u.EmailVerified || u.Email != "admin@example.com" || u.Name != "Omitted Email User" {
+		t.Fatalf("unexpected user-omitted-ui-email session: %+v", u)
+	}
+}

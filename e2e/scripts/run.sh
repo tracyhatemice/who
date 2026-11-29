@@ -51,7 +51,7 @@ fi
 
 cleanup() {
   local exit_code=$?
-  trap - EXIT
+  trap - EXIT INT TERM
   if [[ "$exit_code" -ne 0 ]]; then
     dump_logs
   fi
@@ -61,6 +61,8 @@ cleanup() {
 
 if [[ "$mode" == "full" ]]; then
   trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
 fi
 
 wait_for_stack() {
@@ -75,7 +77,10 @@ wait_for_stack() {
   for url in "${endpoints[@]}"; do
     while true; do
       if [[ "$url" == https://* ]]; then
-        if curl -fsS --cacert "$CA_CERT" --max-time 5 "$url" >/dev/null 2>&1; then
+        if curl -fsS --cacert "$CA_CERT" \
+          --resolve "app.who.localhost:18443:127.0.0.1" \
+          --resolve "auth.who.localhost:18443:127.0.0.1" \
+          --max-time 5 "$url" >/dev/null 2>&1; then
           break
         fi
       else
@@ -97,6 +102,7 @@ wait_for_stack() {
 }
 
 node "$E2E_DIR/scripts/prepare.mjs"
+rm -f "$LOGS_OUT"
 compose up -d --build
 wait_for_stack
 
