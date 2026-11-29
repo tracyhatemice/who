@@ -225,3 +225,220 @@
     animation: spin 0.9s linear infinite;
   }
 }
+
+/* Top-layer <dialog> entry & exit animations (Chrome/Edge native + Firefox/Safari data-closing fallback) */
+dialog.who-drawer {
+  position: fixed;
+  inset: 0 0 0 auto;
+  margin: 0;
+  margin-inline-start: auto;
+  width: min(38rem, 100dvw);
+  height: 100svh;
+  max-width: none;
+  max-height: none;
+  overflow: hidden;
+  opacity: 0.96;
+  transition-property: transform, opacity, display, overlay;
+  transition-duration: 240ms;
+  transition-timing-function: var(--ease-out);
+  transition-behavior: allow-discrete;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  dialog.who-drawer {
+    transform: translateX(100%);
+  }
+}
+
+dialog.who-drawer[open]:where(:not([data-closing])) {
+  opacity: 1;
+
+  @starting-style {
+    opacity: 0.96;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    transform: translateX(0);
+
+    @starting-style {
+      transform: translateX(100%);
+    }
+  }
+}
+
+dialog.mobile-nav-dialog {
+  position: fixed;
+  inset: 0 auto 0 0;
+  margin: 0;
+  width: min(18rem, 86dvw);
+  height: 100svh;
+  max-width: none;
+  max-height: none;
+  overflow: hidden;
+  opacity: 0.96;
+  transition-property: transform, opacity, display, overlay;
+  transition-duration: 240ms;
+  transition-timing-function: var(--ease-out);
+  transition-behavior: allow-discrete;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  dialog.mobile-nav-dialog {
+    transform: translateX(-100%);
+  }
+}
+
+dialog.mobile-nav-dialog[open]:where(:not([data-closing])) {
+  opacity: 1;
+
+  @starting-style {
+    opacity: 0.96;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    transform: translateX(0);
+
+    @starting-style {
+      transform: translateX(-100%);
+    }
+  }
+}
+
+dialog.who-dialog {
+  opacity: 0;
+  transition-property: transform, opacity, display, overlay;
+  transition-duration: 180ms;
+  transition-timing-function: var(--ease-out);
+  transition-behavior: allow-discrete;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  dialog.who-dialog {
+    transform: scale(0.975);
+  }
+}
+
+dialog.who-dialog[open]:where(:not([data-closing])) {
+  opacity: 1;
+
+  @starting-style {
+    opacity: 0;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    transform: scale(1);
+
+    @starting-style {
+      transform: scale(0.975);
+    }
+  }
+}
+
+dialog.who-drawer::backdrop,
+dialog.mobile-nav-dialog::backdrop,
+dialog.who-dialog::backdrop {
+  background-color: rgb(0 0 0 / 0);
+  backdrop-filter: blur(0px);
+  transition-property: background-color, backdrop-filter, display, overlay;
+  transition-duration: 240ms;
+  transition-timing-function: var(--ease-out);
+  transition-behavior: allow-discrete;
+}
+
+dialog.who-dialog::backdrop {
+  transition-duration: 180ms;
+}
+
+dialog.who-drawer[open]:where(:not([data-closing]))::backdrop,
+dialog.mobile-nav-dialog[open]:where(:not([data-closing]))::backdrop,
+dialog.who-dialog[open]:where(:not([data-closing]))::backdrop {
+  background-color: rgb(0 0 0 / 0.45);
+  backdrop-filter: blur(2px);
+
+  @starting-style {
+    background-color: rgb(0 0 0 / 0);
+    backdrop-filter: blur(0px);
+  }
+}
+
+.dark dialog.who-drawer[open]:where(:not([data-closing]))::backdrop,
+.dark dialog.mobile-nav-dialog[open]:where(:not([data-closing]))::backdrop,
+.dark dialog.who-dialog[open]:where(:not([data-closing]))::backdrop {
+  background-color: rgb(0 0 0 / 0.65);
+
+  @starting-style {
+    background-color: rgb(0 0 0 / 0);
+    backdrop-filter: blur(0px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  dialog.who-drawer,
+  dialog.mobile-nav-dialog,
+  dialog.who-dialog,
+  dialog.who-drawer::backdrop,
+  dialog.mobile-nav-dialog::backdrop,
+  dialog.who-dialog::backdrop {
+    transition-duration: 100ms;
+  }
+}
+
+/* Anchored top-layer popovers (ActionMenu, TimeRangePicker) */
+[popover].who-popover-anchored {
+  opacity: 0;
+  transition-property: opacity, transform, display, overlay;
+  transition-duration: 150ms;
+  transition-timing-function: var(--ease-out);
+  transition-behavior: allow-discrete;
+}
+
+@supports selector(:popover-open) {
+  @media (prefers-reduced-motion: no-preference) {
+    [popover].who-popover-anchored {
+      transform: translateY(-0.25rem);
+    }
+  }
+}
+
+[popover].who-popover-anchored:popover-open {
+  opacity: 1;
+  transition-duration: 110ms;
+
+  @starting-style {
+    opacity: 0;
+  }
+
+  @supports selector(:popover-open) {
+    @media (prefers-reduced-motion: no-preference) {
+      transform: translateY(0);
+
+      @starting-style {
+        transform: translateY(-0.25rem);
+      }
+    }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [popover].who-popover-anchored {
+    transition-duration: 100ms;
+  }
+}
+
+@supports (position-area: block-end) {
+  [popover].who-popover-anchored {
+    position-area: block-end span-inline-end;
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+    inset: auto;
+    margin: 0;
+    margin-block: 0.25rem;
+  }
+}
+
+@supports not (position-area: block-end) {
+  [popover].who-popover-anchored {
+    position: fixed;
+    inset: auto;
+    margin: 0;
+  }
+}

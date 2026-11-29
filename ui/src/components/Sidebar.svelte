@@ -7,10 +7,12 @@ import {
   signOut,
   toggleTheme,
 } from "../lib/state.svelte.js";
+import { closeTopLayer, isOutsideElementRect } from "../lib/topLayer.js";
 import Button from "./Button.svelte";
 import Icon from "./Icon.svelte";
 
 let mobileDialog = $state(null);
+let pressedOutsideMobile = false;
 
 const mountPrefix = $derived(basePath());
 const GROUPS = [
@@ -25,11 +27,13 @@ const GROUPS = [
 $effect(() => {
   if (!mobileDialog) return;
   if (app.mobileMenuOpen) {
+    mobileDialog.removeAttribute("data-closing");
+    pressedOutsideMobile = false;
     if (!mobileDialog.open) {
       mobileDialog.showModal();
     }
   } else if (mobileDialog.open) {
-    mobileDialog.close();
+    closeTopLayer(mobileDialog);
   }
 });
 
@@ -50,9 +54,28 @@ $effect(() => {
   return () => mql.removeEventListener("change", handleViewportChange);
 });
 
-function handleMobileBackdropClick(e) {
-  if (e.target === mobileDialog) {
-    app.mobileMenuOpen = false;
+function handleMobilePointerDown(e) {
+  if (!mobileDialog) return;
+  pressedOutsideMobile =
+    e.target === mobileDialog && isOutsideElementRect(e, mobileDialog);
+}
+
+function handleMobilePointerUp(e) {
+  if (!mobileDialog) return;
+  if (
+    pressedOutsideMobile &&
+    e.target === mobileDialog &&
+    isOutsideElementRect(e, mobileDialog)
+  ) {
+    closeTopLayer(mobileDialog);
+  }
+  pressedOutsideMobile = false;
+}
+
+function handleMobileCancel(e) {
+  if (e.cancelable) {
+    e.preventDefault();
+    closeTopLayer(mobileDialog);
   }
 }
 
@@ -225,12 +248,21 @@ function selectNav(e, viewId) {
 <dialog
   bind:this={mobileDialog}
   aria-label="Main navigation"
-  onclick={handleMobileBackdropClick}
+  onpointerdown={handleMobilePointerDown}
+  onpointerup={handleMobilePointerUp}
+  onpointercancel={() => {
+    pressedOutsideMobile = false;
+  }}
+  oncancel={handleMobileCancel}
   onclose={() => {
-    mobileDialog.returnValue = "";
+    if (mobileDialog) {
+      mobileDialog.returnValue = "";
+      mobileDialog.removeAttribute("data-closing");
+    }
+    pressedOutsideMobile = false;
     app.mobileMenuOpen = false;
   }}
-  class="mobile-nav-dialog m-0 h-svh max-h-none w-[min(18rem,86dvw)] max-w-none border-r border-sidebar-border bg-sidebar p-0 text-sidebar-foreground shadow-overlay backdrop:bg-black/45 backdrop:backdrop-blur-[2px] md:hidden"
+  class="mobile-nav-dialog border-0 border-r border-sidebar-border bg-sidebar p-0 text-sidebar-foreground shadow-overlay md:hidden"
 >
   {@render sidebarBody(true)}
 </dialog>
@@ -260,9 +292,5 @@ function selectNav(e, viewId) {
   .sb-hint.on {
     opacity: 1;
     scale: 1;
-  }
-
-  .mobile-nav-dialog:not([open]) {
-    display: none;
   }
 </style>
