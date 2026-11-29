@@ -1,4 +1,5 @@
 <script>
+import { untrack } from "svelte";
 import Button from "../components/Button.svelte";
 import Empty from "../components/Empty.svelte";
 import Icon from "../components/Icon.svelte";
@@ -48,7 +49,7 @@ async function load(isManual = false) {
 
 $effect(() => {
   app.dataVersion;
-  load(false);
+  untrack(() => load(false));
 });
 
 const totalTraffic24h = $derived(

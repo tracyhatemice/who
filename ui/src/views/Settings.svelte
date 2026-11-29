@@ -1,5 +1,5 @@
 <script>
-import { tick } from "svelte";
+import { tick, untrack } from "svelte";
 import Button from "../components/Button.svelte";
 import Empty from "../components/Empty.svelte";
 import Icon from "../components/Icon.svelte";
@@ -173,7 +173,7 @@ async function loadAll(preserveDirty = false) {
 
 $effect(() => {
   app.dataVersion;
-  loadAll(true);
+  untrack(() => loadAll(true));
 });
 
 const isRetentionDirty = $derived.by(() => {

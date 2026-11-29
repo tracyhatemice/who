@@ -1,5 +1,5 @@
 <script>
-import { onMount } from "svelte";
+import { onMount, untrack } from "svelte";
 import Button from "./components/Button.svelte";
 import CopyText from "./components/CopyText.svelte";
 import Dialog from "./components/Dialog.svelte";
@@ -60,7 +60,7 @@ async function openRecordModal(mode = "create", rec = null, existing = null) {
 $effect(() => {
   if (app.createRecordOpen) {
     app.createRecordOpen = false;
-    openRecordModal("create", null, null);
+    untrack(() => openRecordModal("create", null, null));
   }
 });
 

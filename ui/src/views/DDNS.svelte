@@ -1,4 +1,5 @@
 <script>
+import { untrack } from "svelte";
 import Button from "../components/Button.svelte";
 import CopyText from "../components/CopyText.svelte";
 import Empty from "../components/Empty.svelte";
@@ -163,7 +164,7 @@ async function load(isManual = false) {
 
 $effect(() => {
   app.dataVersion;
-  load(false);
+  untrack(() => load(false));
 });
 
 const facets = $derived.by(() => {
