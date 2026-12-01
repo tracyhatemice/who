@@ -47,6 +47,9 @@ type DeliveryDTO struct {
 	DurationMs int64  `json:"durationMs"`
 	Error      string `json:"error"`
 	CreatedAt  int64  `json:"createdAt"`
+	OldIP      string `json:"oldIp,omitempty"`
+	NewIP      string `json:"newIp,omitempty"`
+	Source     string `json:"source,omitempty"`
 }
 
 // IPChangeDTO is the camelCase JSON representation of an IP transition with child deliveries.
@@ -229,12 +232,26 @@ type AuditLogPageDTO struct {
 
 // IPHistoryPageDTO is the camelCase JSON response returned by record and global IP history endpoints.
 type IPHistoryPageDTO struct {
-	Items      []IPChangeDTO `json:"items"`
-	Total      int64         `json:"total"`
-	Page       int           `json:"page"`
-	PageSize   int           `json:"pageSize"`
-	TotalPages int           `json:"totalPages"`
-	NextCursor int64         `json:"nextCursor"`
+	Items      []IPChangeDTO         `json:"items"`
+	Total      int64                 `json:"total"`
+	Page       int                   `json:"page"`
+	PageSize   int                   `json:"pageSize"`
+	TotalPages int                   `json:"totalPages"`
+	NextCursor int64                 `json:"nextCursor"`
+	Top        *storage.TopBreakdown `json:"top,omitempty"`
+	Facets     map[string][]string   `json:"facets,omitempty"`
+}
+
+// DeliveryLogPageDTO is the camelCase JSON response returned by GET /api/v1/delivery-logs.
+type DeliveryLogPageDTO struct {
+	Items      []DeliveryDTO         `json:"items"`
+	Total      int64                 `json:"total"`
+	Page       int                   `json:"page"`
+	PageSize   int                   `json:"pageSize"`
+	TotalPages int                   `json:"totalPages"`
+	NextCursor int64                 `json:"nextCursor"`
+	Top        *storage.TopBreakdown `json:"top,omitempty"`
+	Facets     map[string][]string   `json:"facets,omitempty"`
 }
 
 // SessionDTO is the safe JSON representation of an active admin session without raw or full hashed tokens.
@@ -413,6 +430,7 @@ func (s *Server) buildAdminAPIMux() *http.ServeMux {
 
 	mux.HandleFunc("GET /access-logs", s.handleAPIAccessLogs)
 	mux.HandleFunc("GET /ip-history", s.handleAPIIPHistory)
+	mux.HandleFunc("GET /delivery-logs", s.handleAPIDeliveryLogs)
 	mux.HandleFunc("GET /audit-logs", s.handleAPIAuditLogs)
 
 	mux.HandleFunc("GET /settings", s.handleAPIGetSettings)
@@ -1950,17 +1968,10 @@ func rangeParamToFromMs(raw string) int64 {
 }
 
 func (s *Server) handleAPIIPHistory(w http.ResponseWriter, r *http.Request) {
-	iam := strings.TrimSpace(r.URL.Query().Get("iam"))
-	pageNum, pageSize, cursor := parsePaginationParams(r)
+	filter := parseIPHistoryFilter(r)
+	filter.IAMs = s.expandIAMAliases(filter.IAMs)
 
-	var members []string
-	if iam != "" {
-		if aliasList, isAlias := s.aliasMembers(iam); isAlias {
-			members = aliasList
-		}
-	}
-
-	page, err := s.db.QueryIPHistoryPage(r.Context(), iam, members, pageNum, pageSize, cursor)
+	page, err := s.db.QueryIPHistoryPageFiltered(r.Context(), filter)
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "failed to query ip history")
 		return
@@ -1973,7 +1984,95 @@ func (s *Server) handleAPIIPHistory(w http.ResponseWriter, r *http.Request) {
 		PageSize:   page.PageSize,
 		TotalPages: page.TotalPages,
 		NextCursor: page.NextCursor,
+		Top:        page.Top,
+		Facets:     page.Facets,
 	})
+}
+
+func parseIPHistoryFilter(r *http.Request) storage.IPHistoryFilter {
+	q := r.URL.Query()
+	page, pageSize, cursor := parsePaginationParams(r)
+	fromMs, toMs := parseTimeWindow(q)
+
+	return storage.IPHistoryFilter{
+		FromMs:        fromMs,
+		ToMs:          toMs,
+		IAMs:          parseCSVOrRepeat(q, "iam"),
+		Sources:       parseCSVOrRepeat(q, "source"),
+		IPs:           parseCSVOrRepeat(q, "ip"),
+		Deliveries:    parseCSVOrRepeat(q, "delivery"),
+		Query:         strings.TrimSpace(coalesceStr(q.Get("q"), q.Get("query"))),
+		Page:          page,
+		PageSize:      pageSize,
+		Cursor:        cursor,
+		View:          strings.ToLower(strings.TrimSpace(q.Get("view"))),
+		IncludeFacets: parseBoolParam(q.Get("facets")),
+	}
+}
+
+func (s *Server) expandIAMAliases(iams []string) []string {
+	if len(iams) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(iams))
+	seen := make(map[string]bool, len(iams))
+	add := func(name string) {
+		if name != "" && !seen[name] {
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	for _, iam := range iams {
+		add(iam)
+		if members, isAlias := s.aliasMembers(iam); isAlias {
+			for _, m := range members {
+				add(m)
+			}
+		}
+	}
+	return out
+}
+
+func (s *Server) handleAPIDeliveryLogs(w http.ResponseWriter, r *http.Request) {
+	filter := parseDeliveryLogFilter(r)
+	page, err := s.db.QueryDeliveryLogsPage(r.Context(), filter)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to query delivery logs")
+		return
+	}
+
+	writeAPIJSON(w, http.StatusOK, DeliveryLogPageDTO{
+		Items:      toDeliveryDTOs(page.Items),
+		Total:      page.Total,
+		Page:       page.Page,
+		PageSize:   page.PageSize,
+		TotalPages: page.TotalPages,
+		NextCursor: page.NextCursor,
+		Top:        page.Top,
+		Facets:     page.Facets,
+	})
+}
+
+func parseDeliveryLogFilter(r *http.Request) storage.DeliveryLogFilter {
+	q := r.URL.Query()
+	page, pageSize, cursor := parsePaginationParams(r)
+	fromMs, toMs := parseTimeWindow(q)
+
+	return storage.DeliveryLogFilter{
+		FromMs:        fromMs,
+		ToMs:          toMs,
+		IAMs:          parseCSVOrRepeat(q, "iam"),
+		Kinds:         parseCSVOrRepeat(q, "kind"),
+		Statuses:      parseCSVOrRepeat(q, "status"),
+		Targets:       parseCSVOrRepeat(q, "target"),
+		Triggers:      parseCSVOrRepeat(q, "trigger"),
+		Query:         strings.TrimSpace(coalesceStr(q.Get("q"), q.Get("query"))),
+		Page:          page,
+		PageSize:      pageSize,
+		Cursor:        cursor,
+		View:          strings.ToLower(strings.TrimSpace(q.Get("view"))),
+		IncludeFacets: parseBoolParam(q.Get("facets")),
+	}
 }
 
 func (s *Server) handleAPIAuditLogs(w http.ResponseWriter, r *http.Request) {
@@ -3225,6 +3324,9 @@ func toDeliveryDTO(d *storage.DeliveryLogEntry) DeliveryDTO {
 		DurationMs: d.DurationMs,
 		Error:      d.Error,
 		CreatedAt:  d.CreatedAt,
+		OldIP:      d.OldIP,
+		NewIP:      d.NewIP,
+		Source:     d.Source,
 	}
 }
 

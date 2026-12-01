@@ -1673,3 +1673,244 @@ func verifyRecordHistoryPaginatedHTTP(ctx context.Context, t *testing.T, h *apiT
 		t.Fatalf("unexpected paginated record history response: %+v", page)
 	}
 }
+
+func TestAPIIPHistoryFilteredAndDeliveryLogs(t *testing.T) {
+	ctx := context.Background()
+	h := newAPITestHarness(t, "", "")
+
+	histAID, histBID, histBSec := seedIPHistoryAndDeliveryFixture(ctx, t, h)
+	verifyIPHistoryFilteredHTTP(t, h, histAID, histBID, histBSec)
+	verifyDeliveryLogsHTTP(t, h)
+}
+
+func seedIPHistoryAndDeliveryFixture(
+	ctx context.Context,
+	t *testing.T,
+	h *apiTestHarness,
+) (histAID, histBID, histBSec int64) {
+	t.Helper()
+
+	// Seed alias all-nodes -> [node-a, node-b] (without initial IPs so ip_history contains only the 2 seeded transitions).
+	assertAPIStatus(t, h.doJSON(http.MethodPost, "/api/v1/records", map[string]any{
+		"iam": "node-a",
+	}), http.StatusCreated, "create node-a")
+	assertAPIStatus(t, h.doJSON(http.MethodPost, "/api/v1/records", map[string]any{
+		"iam": "node-b",
+	}), http.StatusCreated, "create node-b")
+	assertAPIStatus(t, h.doJSON(http.MethodPost, "/api/v1/records", map[string]any{
+		"iam":     "all-nodes",
+		"isAlias": true,
+		"alias":   []string{"node-a", "node-b"},
+	}), http.StatusCreated, "create all-nodes alias")
+
+	nowSec := time.Now().Unix()
+	histASec := nowSec - 3600
+	histBSec = nowSec - 60
+
+	var err error
+	histAID, err = h.db.RecordIPChange(ctx, storage.IPHistoryEntry{
+		IAM:       "node-a",
+		OldIP:     "198.51.100.1",
+		NewIP:     "203.0.113.10",
+		Source:    "iam",
+		ClientIP:  "203.0.113.10",
+		CreatedAt: histASec,
+	})
+	if err != nil {
+		t.Fatalf("RecordIPChange node-a: %v", err)
+	}
+	histBID, err = h.db.RecordIPChange(ctx, storage.IPHistoryEntry{
+		IAM:       "node-b",
+		OldIP:     "198.51.100.2",
+		NewIP:     "203.0.113.20",
+		Source:    "manual",
+		ClientIP:  "198.51.100.42",
+		CreatedAt: histBSec,
+	})
+	if err != nil {
+		t.Fatalf("RecordIPChange node-b: %v", err)
+	}
+
+	// Linked deliveries: histA has pure ok; histB has mixed ok + error; plus standalone webhook error.
+	for _, dl := range []storage.DeliveryLogEntry{
+		{
+			HistoryID:  histAID,
+			IAM:        "node-a",
+			Kind:       "ddns",
+			TargetID:   1,
+			Target:     "a.example.org",
+			Status:     "ok",
+			HTTPStatus: http.StatusOK,
+			DurationMs: 42,
+			CreatedAt:  histASec*1000 + 100,
+		},
+		{
+			HistoryID:  histBID,
+			IAM:        "node-b",
+			Kind:       "ddns",
+			TargetID:   2,
+			Target:     "b.example.org",
+			Status:     "ok",
+			HTTPStatus: http.StatusOK,
+			DurationMs: 35,
+			CreatedAt:  histBSec*1000 + 100,
+		},
+		{
+			HistoryID:  histBID,
+			IAM:        "node-b",
+			Kind:       "touch",
+			TargetID:   3,
+			Target:     "/var/run/node-b.json",
+			Status:     "error",
+			DurationMs: 5,
+			Error:      "permission denied",
+			CreatedAt:  histBSec*1000 + 200,
+		},
+		{
+			HistoryID:  0,
+			IAM:        "node-a",
+			Kind:       "webhook",
+			TargetID:   4,
+			Target:     "https://hooks.example.org/notify",
+			Status:     "error",
+			DurationMs: 1500,
+			Error:      "timeout",
+			CreatedAt:  nowSec*1000 - 5000,
+		},
+	} {
+		if insErr := h.db.InsertDeliveryLog(ctx, dl); insErr != nil {
+			t.Fatalf("InsertDeliveryLog: %v", insErr)
+		}
+	}
+
+	return histAID, histBID, histBSec
+}
+
+func verifyIPHistoryFilteredHTTP(t *testing.T, h *apiTestHarness, histAID, histBID, histBSec int64) {
+	t.Helper()
+
+	// 1. Backward-compatible alias expansion on GET /api/v1/ip-history?iam=all-nodes&page=1&pageSize=10
+	aliasRec := h.doJSON(http.MethodGet, "/api/v1/ip-history?iam=all-nodes&page=1&pageSize=10", nil)
+	assertAPIStatus(t, aliasRec, http.StatusOK, "GET /ip-history?iam=all-nodes")
+	var aliasPage IPHistoryPageDTO
+	decodeAPIJSON(t, aliasRec, &aliasPage, "decode alias ip-history")
+	if aliasPage.Total != 2 || len(aliasPage.Items) != 2 || aliasPage.Page != 1 || aliasPage.PageSize != 10 {
+		t.Fatalf("expected 2 member transitions for alias all-nodes, got %+v", aliasPage)
+	}
+
+	// 2. Delivery filter & facets on GET /api/v1/ip-history?delivery=ok&facets=1
+	okRec := h.doJSON(http.MethodGet, "/api/v1/ip-history?delivery=ok&facets=1", nil)
+	assertAPIStatus(t, okRec, http.StatusOK, "GET /ip-history?delivery=ok&facets=1")
+	var okPage IPHistoryPageDTO
+	decodeAPIJSON(t, okRec, &okPage, "decode ip-history delivery=ok")
+	if okPage.Total != 1 || len(okPage.Items) != 1 || okPage.Items[0].ID != histAID {
+		t.Fatalf("expected only pure-ok transition (%d), got %+v", histAID, okPage)
+	}
+	if len(okPage.Facets["iam"]) == 0 {
+		t.Fatalf("expected non-empty facets.iam on ip-history, got %+v", okPage.Facets)
+	}
+
+	// 3. Top view on GET /api/v1/ip-history?view=top
+	histTopRec := h.doJSON(http.MethodGet, "/api/v1/ip-history?view=top", nil)
+	assertAPIStatus(t, histTopRec, http.StatusOK, "GET /ip-history?view=top")
+	var histTopPage IPHistoryPageDTO
+	decodeAPIJSON(t, histTopRec, &histTopPage, "decode ip-history view=top")
+	if histTopPage.Top == nil || histTopPage.Top.Total <= 0 {
+		t.Fatalf("expected ip-history top.total > 0, got %+v", histTopPage.Top)
+	}
+	for _, groupKey := range []string{"iams", "sources", "newIps", "clientIps"} {
+		if len(histTopPage.Top.Groups[groupKey]) == 0 {
+			t.Fatalf("expected non-empty ip-history top.groups.%s, got %+v", groupKey, histTopPage.Top.Groups)
+		}
+	}
+
+	// 4. Millisecond window against Unix-second ip_history rows: GET /api/v1/ip-history?from=<ms>&to=<ms>
+	winURL := fmt.Sprintf("/api/v1/ip-history?from=%d&to=%d", (histBSec-10)*1000, (histBSec+10)*1000)
+	winRec := h.doJSON(http.MethodGet, winURL, nil)
+	assertAPIStatus(t, winRec, http.StatusOK, "GET /ip-history?from&to")
+	var winPage IPHistoryPageDTO
+	decodeAPIJSON(t, winRec, &winPage, "decode ip-history time window")
+	if winPage.Total != 1 || len(winPage.Items) != 1 || winPage.Items[0].ID != histBID {
+		t.Fatalf("expected only histB (%d) inside millisecond window, got %+v", histBID, winPage)
+	}
+}
+
+func verifyDeliveryLogsHTTP(t *testing.T, h *apiTestHarness) {
+	t.Helper()
+
+	// 5. GET /api/v1/delivery-logs?facets=1: linked rows have oldIp/newIp/source, standalone omits them, facets populated.
+	dlRec := h.doJSON(http.MethodGet, "/api/v1/delivery-logs?facets=1", nil)
+	assertAPIStatus(t, dlRec, http.StatusOK, "GET /delivery-logs?facets=1")
+	var dlRaw struct {
+		Items  []map[string]any    `json:"items"`
+		Total  int64               `json:"total"`
+		Facets map[string][]string `json:"facets"`
+	}
+	decodeAPIJSON(t, dlRec, &dlRaw, "decode delivery-logs raw")
+	if dlRaw.Total != 4 || len(dlRaw.Items) != 4 {
+		t.Fatalf("expected 4 delivery logs, got total=%d items=%d", dlRaw.Total, len(dlRaw.Items))
+	}
+	if len(dlRaw.Facets["iam"]) == 0 || len(dlRaw.Facets["target"]) == 0 {
+		t.Fatalf("expected populated facets.iam and facets.target, got %+v", dlRaw.Facets)
+	}
+	assertDeliveryLogJoinFields(t, dlRaw.Items)
+
+	// 6. GET /api/v1/delivery-logs?trigger=manual&status=error returns only standalone webhook error row.
+	manualRec := h.doJSON(http.MethodGet, "/api/v1/delivery-logs?trigger=manual&status=error", nil)
+	assertAPIStatus(t, manualRec, http.StatusOK, "GET /delivery-logs?trigger=manual&status=error")
+	var manualPage DeliveryLogPageDTO
+	decodeAPIJSON(t, manualRec, &manualPage, "decode delivery-logs manual error")
+	if manualPage.Total != 1 || len(manualPage.Items) != 1 ||
+		manualPage.Items[0].HistoryID != 0 ||
+		manualPage.Items[0].Kind != "webhook" ||
+		manualPage.Items[0].Status != "error" ||
+		manualPage.Items[0].Error != "timeout" {
+		t.Fatalf("expected single standalone webhook error row, got %+v", manualPage)
+	}
+
+	// 7. GET /api/v1/delivery-logs?view=top returns top.groups with targets, iams, kinds, statuses.
+	dlTopRec := h.doJSON(http.MethodGet, "/api/v1/delivery-logs?view=top", nil)
+	assertAPIStatus(t, dlTopRec, http.StatusOK, "GET /delivery-logs?view=top")
+	var dlTopPage DeliveryLogPageDTO
+	decodeAPIJSON(t, dlTopRec, &dlTopPage, "decode delivery-logs view=top")
+	if dlTopPage.Top == nil || dlTopPage.Top.Total != 4 {
+		t.Fatalf("expected delivery-logs top.total == 4, got %+v", dlTopPage.Top)
+	}
+	for _, groupKey := range []string{"targets", "iams", "kinds", "statuses"} {
+		if len(dlTopPage.Top.Groups[groupKey]) == 0 {
+			t.Fatalf("expected non-empty delivery-logs top.groups.%s, got %+v", groupKey, dlTopPage.Top.Groups)
+		}
+	}
+
+	// 8. Unauthenticated GET /api/v1/delivery-logs returns 401.
+	unauthRec := httptest.NewRecorder()
+	h.mux.ServeHTTP(unauthRec, httptest.NewRequest(http.MethodGet, "/api/v1/delivery-logs", nil))
+	assertAPIStatus(t, unauthRec, http.StatusUnauthorized, "unauthenticated GET /api/v1/delivery-logs")
+}
+
+func assertDeliveryLogJoinFields(t *testing.T, items []map[string]any) {
+	t.Helper()
+
+	var sawLinked, sawStandalone bool
+	for _, it := range items {
+		hid, _ := it["historyId"].(float64)
+		if hid == 0 {
+			sawStandalone = true
+			for _, omittedKey := range []string{"oldIp", "newIp", "source"} {
+				if _, exists := it[omittedKey]; exists {
+					t.Fatalf("expected %s to be omitted on standalone delivery row, got %+v", omittedKey, it)
+				}
+			}
+			continue
+		}
+		sawLinked = true
+		for _, reqKey := range []string{"oldIp", "newIp", "source"} {
+			if val, _ := it[reqKey].(string); val == "" {
+				t.Fatalf("expected non-empty %s on linked delivery row, got %+v", reqKey, it)
+			}
+		}
+	}
+	if !sawLinked || !sawStandalone {
+		t.Fatalf("expected both linked and standalone delivery rows, sawLinked=%v sawStandalone=%v", sawLinked, sawStandalone)
+	}
+}
