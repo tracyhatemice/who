@@ -174,10 +174,12 @@ function startLogin() {
             variant="secondary"
             size="lg"
             class="w-full"
+            leadingIcon="refresh"
+            iconSize={15}
+            spinLeading
             loading={checking}
             onclick={recheck}
           >
-            <Icon name="refresh" size={15} />
             Re-check OIDC status
           </Button>
         </div>
@@ -212,11 +214,12 @@ function startLogin() {
             variant="primary"
             size="lg"
             href={loginHref()}
+            leadingIcon="shield"
+            iconSize={16}
             loading={redirecting}
             onclick={startLogin}
             class="w-full"
           >
-            <Icon name="shield" size={16} />
             {redirecting ? "Redirecting to provider…" : "Sign in with OIDC"}
           </Button>
         </div>

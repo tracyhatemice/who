@@ -306,10 +306,11 @@ async function handleDelete(rule) {
     <Button
       variant="ghost"
       size="sm"
+      leadingIcon="refresh"
+      spinLeading
       loading={refreshing}
       onclick={() => load(true)}
     >
-      <Icon name="refresh" size={14} />
       <span class="hidden sm:inline">Refresh</span>
     </Button>
     <Button variant="primary" size="sm" onclick={openCreate}>
@@ -467,13 +468,14 @@ async function handleDelete(rule) {
                   <Button
                     variant="secondary"
                     size="xs"
+                    leadingIcon="bolt"
+                    iconSize={12.5}
                     loading={syncing}
                     disabled={busy}
                     aria-label="Sync {rule.domain}"
                     title="Trigger DNS update now"
                     onclick={() => handleSync(rule)}
                   >
-                    <Icon name="bolt" size={12.5} />
                     Sync
                   </Button>
 

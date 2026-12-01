@@ -363,10 +363,11 @@ function handleRowKeydown(e, iam) {
     <Button
       variant="ghost"
       size="sm"
+      leadingIcon="refresh"
+      spinLeading
       loading={refreshing}
       onclick={() => load(true)}
     >
-      <Icon name="refresh" size={14} />
       <span class="hidden sm:inline">Refresh</span>
     </Button>
     <Button
@@ -565,13 +566,14 @@ function handleRowKeydown(e, iam) {
                   <Button
                     variant="secondary"
                     size="xs"
+                    leadingIcon="bolt"
+                    iconSize={12.5}
                     loading={syncing}
                     disabled={syncDisabled}
                     aria-label="Sync {r.iam}"
                     title={syncTooltip(r)}
                     onclick={(e) => handleSync(e, r)}
                   >
-                    <Icon name="bolt" size={12.5} />
                     Sync
                   </Button>
 

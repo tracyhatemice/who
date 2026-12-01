@@ -5,6 +5,9 @@ let {
   variant = "secondary",
   size = "md",
   icon = false,
+  leadingIcon = undefined,
+  iconSize = 14,
+  spinLeading = false,
   href = undefined,
   type = "button",
   loading = false,
@@ -41,6 +44,18 @@ const classes = $derived(
 );
 </script>
 
+{#snippet leadingSlot()}
+  {#if leadingIcon}
+    {#if loading && !spinLeading}
+      <Icon name="loader" size={iconSize} />
+    {:else}
+      <Icon name={leadingIcon} size={iconSize} class={loading ? "spin" : ""} />
+    {/if}
+  {:else if loading}
+    <Icon name="loader" size={iconSize} />
+  {/if}
+{/snippet}
+
 {#if href}
   <a
     bind:this={ref}
@@ -49,7 +64,7 @@ const classes = $derived(
     class={classes}
     {...rest}
   >
-    {#if loading}<Icon name="loader" size={14} />{/if}
+    {@render leadingSlot()}
     {@render children?.()}
   </a>
 {:else}
@@ -61,7 +76,7 @@ const classes = $derived(
     class={classes}
     {...rest}
   >
-    {#if loading}<Icon name="loader" size={14} />{/if}
+    {@render leadingSlot()}
     {@render children?.()}
   </button>
 {/if}

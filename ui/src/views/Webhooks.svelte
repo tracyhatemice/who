@@ -240,10 +240,11 @@ async function handleDelete(hook) {
     <Button
       variant="ghost"
       size="sm"
+      leadingIcon="refresh"
+      spinLeading
       loading={refreshing}
       onclick={() => load(true)}
     >
-      <Icon name="refresh" size={14} />
       <span class="hidden sm:inline">Refresh</span>
     </Button>
     <Button variant="primary" size="sm" onclick={openCreate}>
@@ -400,13 +401,14 @@ async function handleDelete(hook) {
                   <Button
                     variant="secondary"
                     size="xs"
+                    leadingIcon="bolt"
+                    iconSize={12.5}
                     loading={testing}
                     disabled={busy}
                     aria-label="Test {hook.url}"
                     title="Send test webhook request"
                     onclick={() => handleTest(hook)}
                   >
-                    <Icon name="bolt" size={12.5} />
                     Test
                   </Button>
 
