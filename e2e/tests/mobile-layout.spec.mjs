@@ -1,10 +1,15 @@
+import fs from "node:fs";
+import path from "node:path";
 import { expect, test } from "@playwright/test";
-import { APP_URL, apiFetch, rawAppFetch } from "./helpers.mjs";
+import { APP_URL, TOUCH_HOST_DIR, apiFetch, rawAppFetch } from "./helpers.mjs";
 
 const MOBILE_RECORDS = Array.from(
   { length: 25 },
   (_, idx) => `e2e-mob-${String(idx + 1).padStart(2, "0")}`,
 );
+const MOBILE_TOUCH_PATH = "/touch/e2e-mobile.json";
+const MOBILE_TOUCH_FILE = "e2e-mobile.json";
+let mobileTouchId = null;
 
 const OVERFLOW_VIEWS = [
   {
@@ -26,6 +31,22 @@ const OVERFLOW_VIEWS = [
   {
     id: "access",
     heading: "Access Log",
+    waitReady: async (page) => {
+      await expect(page.locator('#main [aria-busy="true"]')).toHaveCount(0);
+      await expect(page.locator("tbody tr").first()).toBeVisible();
+    },
+  },
+  {
+    id: "history",
+    heading: "IP History",
+    waitReady: async (page) => {
+      await expect(page.locator('#main [aria-busy="true"]')).toHaveCount(0);
+      await expect(page.locator("tbody tr").first()).toBeVisible();
+    },
+  },
+  {
+    id: "deliveries",
+    heading: "Delivery Log",
     waitReady: async (page) => {
       await expect(page.locator('#main [aria-busy="true"]')).toHaveCount(0);
       await expect(page.locator("tbody tr").first()).toBeVisible();
@@ -93,6 +114,15 @@ async function measureMainAndHeader(page, scrollTarget) {
 
 test.describe("Mobile Viewport Layout, Sticky Header & Navigation Drawer (390x844)", () => {
   test.beforeAll(async () => {
+    const existingTouch = await apiFetch("GET", "/touch");
+    if (existingTouch.ok) {
+      for (const item of existingTouch.data?.items ?? []) {
+        if (item.iam === MOBILE_RECORDS[0] || item.path === MOBILE_TOUCH_PATH) {
+          const del = await apiFetch("DELETE", `/touch/${item.id}`);
+          expect([200, 204, 404]).toContain(del.status);
+        }
+      }
+    }
     for (const iam of MOBILE_RECORDS) {
       await apiFetch("DELETE", `/records/${encodeURIComponent(iam)}`);
     }
@@ -111,6 +141,18 @@ test.describe("Mobile Viewport Layout, Sticky Header & Navigation Drawer (390x84
         },
       });
       expect(res.status).toBe(201);
+    }
+
+    const touchRes = await apiFetch("POST", "/touch", {
+      body: { iam: MOBILE_RECORDS[0], path: MOBILE_TOUCH_PATH },
+    });
+    expect(touchRes.status).toBe(201);
+    mobileTouchId = touchRes.data?.id ?? null;
+    expect(mobileTouchId).toBeTruthy();
+
+    for (let i = 0; i < 10; i++) {
+      const writeRes = await apiFetch("POST", `/touch/${mobileTouchId}/write`);
+      expect(writeRes.status).toBe(200);
     }
 
     const headers = { "User-Agent": "who-e2e-mobile/1.0" };
@@ -141,12 +183,28 @@ test.describe("Mobile Viewport Layout, Sticky Header & Navigation Drawer (390x84
       )
       .toBeGreaterThanOrEqual(beforeAccessTotal + 30);
 
+    const historyCheck = await apiFetch("GET", "/ip-history?pageSize=1");
+    expect(historyCheck.status).toBe(200);
+    expect(historyCheck.data?.total ?? 0).toBeGreaterThanOrEqual(10);
+
+    const deliveryCheck = await apiFetch("GET", "/delivery-logs?pageSize=1");
+    expect(deliveryCheck.status).toBe(200);
+    expect(deliveryCheck.data?.total ?? 0).toBeGreaterThanOrEqual(10);
+
     const auditCheck = await apiFetch("GET", "/audit-logs?pageSize=1");
     expect(auditCheck.status).toBe(200);
     expect(auditCheck.data?.total ?? 0).toBeGreaterThanOrEqual(25);
   });
 
   test.afterAll(async () => {
+    if (mobileTouchId) {
+      const del = await apiFetch("DELETE", `/touch/${mobileTouchId}`);
+      expect([200, 204, 404]).toContain(del.status);
+      mobileTouchId = null;
+    }
+    await fs.promises.rm(path.join(TOUCH_HOST_DIR, MOBILE_TOUCH_FILE), {
+      force: true,
+    });
     for (const iam of MOBILE_RECORDS) {
       const res = await apiFetch("DELETE", `/records/${encodeURIComponent(iam)}`);
       expect([200, 204, 404]).toContain(res.status);
