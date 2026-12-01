@@ -113,13 +113,16 @@ export function deliveryKindLabel(kind) {
   return kind || "Delivery";
 }
 
+export function deliveryOutcomeLabel(d) {
+  if (!d) return "";
+  const isOk = d.status === "ok";
+  if (d.httpStatus > 0) {
+    return `${d.httpStatus} ${isOk ? "OK" : "Error"}`;
+  }
+  return isOk ? "OK" : "Error";
+}
+
 export function deliveryStatusLabel(d) {
   if (!d) return "";
-  const dur = formatDurationMs(d.durationMs);
-  if (d.status === "ok") {
-    return d.httpStatus > 0 ? `${d.httpStatus} OK · ${dur}` : `OK · ${dur}`;
-  }
-  return d.httpStatus > 0
-    ? `${d.httpStatus} Error · ${dur}`
-    : `Error · ${dur}`;
+  return `${deliveryOutcomeLabel(d)} · ${formatDurationMs(d.durationMs)}`;
 }

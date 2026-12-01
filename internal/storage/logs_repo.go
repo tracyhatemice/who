@@ -135,22 +135,74 @@ func (db *DB) QueryIPHistoryPage(
 	page, pageSize int,
 	cursor int64,
 ) (IPHistoryPage, error) {
-	baseConds, baseArgs := buildIPHistoryConds(iam, members)
+	var iams []string
+	if len(members) > 0 {
+		iams = members
+	} else if iam != "" {
+		iams = []string{iam}
+	}
+	return db.QueryIPHistoryPageFiltered(ctx, IPHistoryFilter{
+		IAMs:     iams,
+		Page:     page,
+		PageSize: pageSize,
+		Cursor:   cursor,
+	})
+}
+
+// QueryIPHistoryPageFiltered returns filtered ip_history transitions with offset or keyset pagination,
+// hydrated delivery outcomes, and optional Top breakdowns and autocomplete facets.
+//
+//nolint:gocritic // hugeParam: value semantics match storage API contract.
+func (db *DB) QueryIPHistoryPageFiltered(ctx context.Context, filter IPHistoryFilter) (IPHistoryPage, error) {
+	baseConds, baseArgs := buildIPHistoryFilterConds(&filter)
+
 	total, err := db.countRows(ctx, "ip_history", baseConds, baseArgs)
 	if err != nil {
 		return IPHistoryPage{}, err
 	}
-	bounds := clampPagination(page, pageSize, 0, total)
-	if total == 0 {
-		return IPHistoryPage{
-			Items:      []IPHistoryWithDeliveries{},
-			Total:      0,
-			Page:       bounds.page,
-			PageSize:   bounds.pageSize,
-			TotalPages: 0,
-		}, nil
+	bounds := clampPagination(filter.Page, filter.PageSize, filter.Limit, total)
+
+	page := IPHistoryPage{
+		Items:      []IPHistoryWithDeliveries{},
+		Total:      total,
+		Page:       bounds.page,
+		PageSize:   bounds.pageSize,
+		TotalPages: bounds.totalPages,
 	}
 
+	if strings.EqualFold(strings.TrimSpace(filter.View), "top") {
+		top, topErr := db.queryIPHistoryTop(ctx, total, baseConds, baseArgs)
+		if topErr != nil {
+			return IPHistoryPage{}, topErr
+		}
+		page.Top = top
+	} else if total > 0 {
+		items, nextCursor, fetchErr := db.fetchIPHistoryItems(ctx, baseConds, baseArgs, bounds, filter.Cursor)
+		if fetchErr != nil {
+			return IPHistoryPage{}, fetchErr
+		}
+		page.Items = items
+		page.NextCursor = nextCursor
+	}
+
+	if filter.IncludeFacets {
+		facets, facetErr := db.queryIPHistoryFacets(ctx, filter.FromMs, filter.ToMs)
+		if facetErr != nil {
+			return IPHistoryPage{}, facetErr
+		}
+		page.Facets = facets
+	}
+
+	return page, nil
+}
+
+func (db *DB) fetchIPHistoryItems(
+	ctx context.Context,
+	baseConds []string,
+	baseArgs []any,
+	bounds pageBounds,
+	cursor int64,
+) ([]IPHistoryWithDeliveries, int64, error) {
 	query, args, err := db.preparePagedQuery(
 		ctx,
 		"ip_history",
@@ -161,12 +213,12 @@ func (db *DB) QueryIPHistoryPage(
 		cursor,
 	)
 	if err != nil {
-		return IPHistoryPage{}, err
+		return nil, 0, err
 	}
 
 	rows, err := db.sql.QueryContext(ctx, query, args...)
 	if err != nil {
-		return IPHistoryPage{}, err
+		return nil, 0, err
 	}
 	defer func() { _ = rows.Close() }()
 
@@ -174,7 +226,7 @@ func (db *DB) QueryIPHistoryPage(
 	for rows.Next() {
 		var h IPHistoryEntry
 		if scanErr := rows.Scan(&h.ID, &h.IAM, &h.OldIP, &h.NewIP, &h.Source, &h.ClientIP, &h.CreatedAt); scanErr != nil {
-			return IPHistoryPage{}, scanErr
+			return nil, 0, scanErr
 		}
 		items = append(items, IPHistoryWithDeliveries{
 			IPHistoryEntry: h,
@@ -182,7 +234,7 @@ func (db *DB) QueryIPHistoryPage(
 		})
 	}
 	if rowsErr := rows.Err(); rowsErr != nil {
-		return IPHistoryPage{}, rowsErr
+		return nil, 0, rowsErr
 	}
 	_ = rows.Close()
 
@@ -193,33 +245,319 @@ func (db *DB) QueryIPHistoryPage(
 	}
 
 	if hydErr := db.hydrateHistoryDeliveries(ctx, items); hydErr != nil {
-		return IPHistoryPage{}, hydErr
+		return nil, 0, hydErr
 	}
-	return IPHistoryPage{
-		Items:      items,
+	return items, nextCursor, nil
+}
+
+func buildIPHistoryFilterConds(f *IPHistoryFilter) (conds []string, args []any) {
+	conds, args = buildSecTimeConds(f.FromMs, f.ToMs)
+	appendExactOrGroup(&conds, &args, "iam", f.IAMs, false)
+	appendOrGroup(&conds, &args, f.Sources, buildIPHistorySourceCond)
+	appendOrGroup(&conds, &args, f.IPs, buildIPHistoryIPCond)
+	appendOrGroup(&conds, &args, f.Deliveries, buildIPHistoryDeliveryCond)
+	if f.Query != "" {
+		pat := "%" + escapeLike(f.Query) + "%"
+		conds = append(conds, `(iam LIKE ? ESCAPE '\' OR old_ip LIKE ? ESCAPE '\' OR new_ip LIKE ? ESCAPE '\' OR source LIKE ? ESCAPE '\' OR client_ip LIKE ? ESCAPE '\')`)
+		args = append(args, pat, pat, pat, pat, pat)
+	}
+	return conds, args
+}
+
+func buildSecTimeConds(fromMs, toMs int64) (conds []string, args []any) {
+	if fromMs > 0 {
+		conds = append(conds, "created_at >= ?")
+		args = append(args, fromMs/millisPerSecond)
+	}
+	if toMs > 0 {
+		conds = append(conds, "created_at <= ?")
+		args = append(args, toMs/millisPerSecond)
+	}
+	return conds, args
+}
+
+func buildIPHistorySourceCond(raw string) (clause string, args []any, ok bool) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return "", nil, false
+	}
+	return "LOWER(source) = LOWER(?)", []any{v}, true
+}
+
+func buildIPHistoryIPCond(raw string) (clause string, args []any, ok bool) {
+	return buildMultiColIPCond(raw, "old_ip", "new_ip", "client_ip")
+}
+
+func buildIPHistoryDeliveryCond(raw string) (clause string, args []any, ok bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return "", nil, false
+	case "ok":
+		return "(EXISTS (SELECT 1 FROM delivery_logs d WHERE d.history_id = ip_history.id AND d.status = 'ok') AND NOT EXISTS (SELECT 1 FROM delivery_logs d WHERE d.history_id = ip_history.id AND d.status = 'error'))", nil, true
+	case "error", "failed":
+		return "EXISTS (SELECT 1 FROM delivery_logs d WHERE d.history_id = ip_history.id AND d.status = 'error')", nil, true
+	case "none":
+		return "NOT EXISTS (SELECT 1 FROM delivery_logs d WHERE d.history_id = ip_history.id)", nil, true
+	default:
+		return "1 = 0", nil, true
+	}
+}
+
+func (db *DB) queryIPHistoryTop(ctx context.Context, total int64, baseConds []string, baseArgs []any) (*TopBreakdown, error) {
+	specs := []topGroupSpec{
+		{
+			groupKey:  "iams",
+			selectCol: "iam",
+			nonEmpty:  "iam != ''",
+			filterKey: "iam",
+		},
+		{
+			groupKey:  "sources",
+			selectCol: "source",
+			nonEmpty:  "source != ''",
+			filterKey: "source",
+		},
+		{
+			groupKey:  "newIps",
+			selectCol: "new_ip",
+			nonEmpty:  "new_ip != ''",
+			filterKey: "ip",
+		},
+		{
+			groupKey:  "clientIps",
+			selectCol: "client_ip",
+			nonEmpty:  "client_ip != ''",
+			filterKey: "ip",
+		},
+	}
+	return db.queryTopGroups(ctx, "ip_history", total, baseConds, baseArgs, specs)
+}
+
+func (db *DB) queryIPHistoryFacets(ctx context.Context, fromMs, toMs int64) (map[string][]string, error) {
+	timeConds, timeArgs := buildSecTimeConds(fromMs, toMs)
+	specs := []facetSpec{
+		{key: "iam", selectCol: "iam", groupCol: "iam", nonEmpty: "iam != ''"},
+	}
+	facets, err := db.queryFacetSpecs(ctx, "ip_history", timeConds, timeArgs, specs)
+	if err != nil {
+		return nil, err
+	}
+	ips, err := db.queryUnionIPFacets(ctx, "ip_history", "new_ip", "client_ip", timeConds, timeArgs)
+	if err != nil {
+		return nil, err
+	}
+	facets["ip"] = ips
+	return facets, nil
+}
+
+// QueryDeliveryLogsPage returns filtered delivery_logs rows (joined with ip_history metadata)
+// with offset or keyset pagination, totals, and optional Top breakdowns and autocomplete facets.
+//
+//nolint:gocritic // hugeParam: value semantics match storage API contract.
+func (db *DB) QueryDeliveryLogsPage(ctx context.Context, filter DeliveryLogFilter) (DeliveryLogPage, error) {
+	countConds, countArgs := buildDeliveryFilterConds(&filter, "")
+
+	total, err := db.countRows(ctx, "delivery_logs", countConds, countArgs)
+	if err != nil {
+		return DeliveryLogPage{}, err
+	}
+	bounds := clampPagination(filter.Page, filter.PageSize, filter.Limit, total)
+
+	page := DeliveryLogPage{
+		Items:      []DeliveryLogEntry{},
 		Total:      total,
 		Page:       bounds.page,
 		PageSize:   bounds.pageSize,
 		TotalPages: bounds.totalPages,
-		NextCursor: nextCursor,
-	}, nil
+	}
+
+	if strings.EqualFold(strings.TrimSpace(filter.View), "top") {
+		top, topErr := db.queryDeliveryTop(ctx, total, countConds, countArgs)
+		if topErr != nil {
+			return DeliveryLogPage{}, topErr
+		}
+		page.Top = top
+	} else if total > 0 {
+		joinConds, joinArgs := buildDeliveryFilterConds(&filter, "d.")
+		items, nextCursor, fetchErr := db.fetchDeliveryLogItems(ctx, joinConds, joinArgs, bounds, filter.Cursor)
+		if fetchErr != nil {
+			return DeliveryLogPage{}, fetchErr
+		}
+		page.Items = items
+		page.NextCursor = nextCursor
+	}
+
+	if filter.IncludeFacets {
+		facets, facetErr := db.queryDeliveryFacets(ctx, filter.FromMs, filter.ToMs)
+		if facetErr != nil {
+			return DeliveryLogPage{}, facetErr
+		}
+		page.Facets = facets
+	}
+
+	return page, nil
 }
 
-func buildIPHistoryConds(iam string, members []string) (conds []string, args []any) {
-	if len(members) > 0 {
-		placeholders := make([]string, len(members))
-		for i, m := range members {
-			placeholders[i] = "?"
-			args = append(args, m)
-		}
-		conds = append(conds, "iam IN ("+strings.Join(placeholders, ",")+")")
-		return conds, args
+func (db *DB) fetchDeliveryLogItems(
+	ctx context.Context,
+	joinConds []string,
+	joinArgs []any,
+	bounds pageBounds,
+	cursor int64,
+) ([]DeliveryLogEntry, int64, error) {
+	query, args, err := db.preparePagedQueryPrefixed(
+		ctx,
+		"delivery_logs",
+		"d.",
+		`SELECT d.id, COALESCE(d.history_id, 0), d.iam, d.kind, d.target_id, d.target,
+			d.status, d.http_status, d.duration_ms, d.error, d.created_at,
+			COALESCE(h.old_ip, ''), COALESCE(h.new_ip, ''), COALESCE(h.source, '')
+		 FROM delivery_logs d
+		 LEFT JOIN ip_history h ON h.id = d.history_id`,
+		joinConds,
+		joinArgs,
+		bounds,
+		cursor,
+	)
+	if err != nil {
+		return nil, 0, err
 	}
-	if iam != "" {
-		conds = append(conds, "iam = ?")
-		args = append(args, iam)
+
+	rows, err := db.sql.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	items := []DeliveryLogEntry{}
+	for rows.Next() {
+		var d DeliveryLogEntry
+		if scanErr := rows.Scan(
+			&d.ID,
+			&d.HistoryID,
+			&d.IAM,
+			&d.Kind,
+			&d.TargetID,
+			&d.Target,
+			&d.Status,
+			&d.HTTPStatus,
+			&d.DurationMs,
+			&d.Error,
+			&d.CreatedAt,
+			&d.OldIP,
+			&d.NewIP,
+			&d.Source,
+		); scanErr != nil {
+			return nil, 0, scanErr
+		}
+		items = append(items, d)
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		return nil, 0, rowsErr
+	}
+	_ = rows.Close()
+
+	var nextCursor int64
+	if len(items) > bounds.pageSize {
+		items = items[:bounds.pageSize]
+		nextCursor = items[bounds.pageSize-1].ID
+	}
+	return items, nextCursor, nil
+}
+
+func buildDeliveryFilterConds(f *DeliveryLogFilter, prefix string) (conds []string, args []any) {
+	if f.FromMs > 0 {
+		conds = append(conds, prefix+"created_at >= ?")
+		args = append(args, f.FromMs)
+	}
+	if f.ToMs > 0 {
+		conds = append(conds, prefix+"created_at <= ?")
+		args = append(args, f.ToMs)
+	}
+	appendExactOrGroup(&conds, &args, prefix+"iam", f.IAMs, false)
+	appendOrGroup(&conds, &args, f.Kinds, func(raw string) (string, []any, bool) {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			return "", nil, false
+		}
+		return "LOWER(" + prefix + "kind) = LOWER(?)", []any{v}, true
+	})
+	appendOrGroup(&conds, &args, f.Statuses, buildDeliveryStatusCond(prefix))
+	appendExactOrGroup(&conds, &args, prefix+"target", f.Targets, false)
+	appendOrGroup(&conds, &args, f.Triggers, buildDeliveryTriggerCond(prefix))
+	if f.Query != "" {
+		pat := "%" + escapeLike(f.Query) + "%"
+		conds = append(conds, `(`+prefix+`iam LIKE ? ESCAPE '\' OR `+prefix+`kind LIKE ? ESCAPE '\' OR `+prefix+`target LIKE ? ESCAPE '\' OR `+prefix+`status LIKE ? ESCAPE '\' OR `+prefix+`error LIKE ? ESCAPE '\')`)
+		args = append(args, pat, pat, pat, pat, pat)
 	}
 	return conds, args
+}
+
+func buildDeliveryStatusCond(prefix string) func(string) (string, []any, bool) {
+	return func(raw string) (string, []any, bool) {
+		s := strings.ToLower(strings.TrimSpace(raw))
+		if s == "" {
+			return "", nil, false
+		}
+		if s == "failed" {
+			s = "error"
+		}
+		return "LOWER(" + prefix + "status) = LOWER(?)", []any{s}, true
+	}
+}
+
+func buildDeliveryTriggerCond(prefix string) func(string) (string, []any, bool) {
+	return func(raw string) (string, []any, bool) {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "":
+			return "", nil, false
+		case "change", "ip_change", "linked":
+			return prefix + "history_id IS NOT NULL", nil, true
+		case "manual", "standalone", "test":
+			return prefix + "history_id IS NULL", nil, true
+		default:
+			return "1 = 0", nil, true
+		}
+	}
+}
+
+func (db *DB) queryDeliveryTop(ctx context.Context, total int64, baseConds []string, baseArgs []any) (*TopBreakdown, error) {
+	specs := []topGroupSpec{
+		{
+			groupKey:  "targets",
+			selectCol: "target",
+			nonEmpty:  "target != ''",
+			filterKey: "target",
+		},
+		{
+			groupKey:  "iams",
+			selectCol: "iam",
+			nonEmpty:  "iam != ''",
+			filterKey: "iam",
+		},
+		{
+			groupKey:  "kinds",
+			selectCol: "kind",
+			nonEmpty:  "kind != ''",
+			filterKey: "kind",
+		},
+		{
+			groupKey:  "statuses",
+			selectCol: "status",
+			nonEmpty:  "status != ''",
+			filterKey: "status",
+		},
+	}
+	return db.queryTopGroups(ctx, "delivery_logs", total, baseConds, baseArgs, specs)
+}
+
+func (db *DB) queryDeliveryFacets(ctx context.Context, fromMs, toMs int64) (map[string][]string, error) {
+	timeConds, timeArgs := buildTimeConds(fromMs, toMs)
+	specs := []facetSpec{
+		{key: "iam", selectCol: "iam", groupCol: "iam", nonEmpty: "iam != ''"},
+		{key: "target", selectCol: "target", groupCol: "target", nonEmpty: "target != ''"},
+	}
+	return db.queryFacetSpecs(ctx, "delivery_logs", timeConds, timeArgs, specs)
 }
 
 func (db *DB) hydrateHistoryDeliveries(ctx context.Context, items []IPHistoryWithDeliveries) error {
@@ -508,19 +846,33 @@ func buildStatusCond(raw string) (clause string, args []any, ok bool) {
 }
 
 func buildAccessIPCond(raw string) (clause string, args []any, ok bool) {
+	return buildMultiColIPCond(raw, "client_ip", "result_ip")
+}
+
+func buildMultiColIPCond(raw string, cols ...string) (clause string, args []any, ok bool) {
 	v := strings.TrimSpace(raw)
 	if v == "" {
 		return "", nil, false
 	}
+	parts := make([]string, 0, len(cols)*2)
 	if parsed := net.ParseIP(v); parsed != nil {
 		canon := parsed.String()
-		if canon != v {
-			return "(client_ip = ? OR client_ip = ? OR result_ip = ? OR result_ip = ?)", []any{v, canon, v, canon}, true
+		for _, col := range cols {
+			parts = append(parts, col+" = ?")
+			args = append(args, v)
+			if canon != v {
+				parts = append(parts, col+" = ?")
+				args = append(args, canon)
+			}
 		}
-		return "(client_ip = ? OR result_ip = ?)", []any{v, v}, true
+		return "(" + strings.Join(parts, " OR ") + ")", args, true
 	}
 	pat := "%" + escapeLike(v) + "%"
-	return `(client_ip LIKE ? ESCAPE '\' OR result_ip LIKE ? ESCAPE '\')`, []any{pat, pat}, true
+	for _, col := range cols {
+		parts = append(parts, col+` LIKE ? ESCAPE '\'`)
+		args = append(args, pat)
+	}
+	return "(" + strings.Join(parts, " OR ") + ")", args, true
 }
 
 func buildUserAgentCond(raw string) (clause string, args []any, ok bool) {
@@ -598,7 +950,7 @@ func (db *DB) queryAccessFacets(ctx context.Context, fromMs, toMs int64) (map[st
 	if err != nil {
 		return nil, err
 	}
-	ips, err := db.queryAccessIPFacets(ctx, timeConds, timeArgs)
+	ips, err := db.queryUnionIPFacets(ctx, "access_logs", "client_ip", "result_ip", timeConds, timeArgs)
 	if err != nil {
 		return nil, err
 	}
@@ -606,14 +958,19 @@ func (db *DB) queryAccessFacets(ctx context.Context, fromMs, toMs int64) (map[st
 	return facets, nil
 }
 
-func (db *DB) queryAccessIPFacets(ctx context.Context, timeConds []string, timeArgs []any) ([]string, error) {
-	clientConds := append(append([]string{}, timeConds...), "client_ip != ''")
-	resultConds := append(append([]string{}, timeConds...), "result_ip != ''")
+func (db *DB) queryUnionIPFacets(
+	ctx context.Context,
+	table, col1, col2 string,
+	timeConds []string,
+	timeArgs []any,
+) ([]string, error) {
+	c1 := append(append([]string{}, timeConds...), col1+" != ''")
+	c2 := append(append([]string{}, timeConds...), col2+" != ''")
 
 	query := `SELECT ip_val, SUM(c) AS total_c FROM (
-		SELECT client_ip AS ip_val, COUNT(*) AS c FROM access_logs WHERE ` + strings.Join(clientConds, " AND ") + ` GROUP BY client_ip
+		SELECT ` + col1 + ` AS ip_val, COUNT(*) AS c FROM ` + table + ` WHERE ` + strings.Join(c1, " AND ") + ` GROUP BY ` + col1 + `
 		UNION ALL
-		SELECT result_ip AS ip_val, COUNT(*) AS c FROM access_logs WHERE ` + strings.Join(resultConds, " AND ") + ` GROUP BY result_ip
+		SELECT ` + col2 + ` AS ip_val, COUNT(*) AS c FROM ` + table + ` WHERE ` + strings.Join(c2, " AND ") + ` GROUP BY ` + col2 + `
 	)
 	GROUP BY ip_val
 	ORDER BY total_c DESC, ip_val ASC
@@ -1170,14 +1527,14 @@ func (db *DB) pruneTableBatches(ctx context.Context, table string, cutoff int64)
 	}
 }
 
-func (db *DB) cursorClause(ctx context.Context, table string, cursor int64) (clause string, args []any, err error) {
+func (db *DB) cursorClausePrefixed(ctx context.Context, table, prefix string, cursor int64) (clause string, args []any, err error) {
 	var cTime int64
 	err = db.sql.QueryRowContext(ctx, "SELECT created_at FROM "+table+" WHERE id = ?", cursor).Scan(&cTime)
 	if err == nil {
-		return "(created_at < ? OR (created_at = ? AND id < ?))", []any{cTime, cTime, cursor}, nil
+		return "(" + prefix + "created_at < ? OR (" + prefix + "created_at = ? AND " + prefix + "id < ?))", []any{cTime, cTime, cursor}, nil
 	}
 	if errors.Is(err, sql.ErrNoRows) {
-		return "id < ?", []any{cursor}, nil
+		return prefix + "id < ?", []any{cursor}, nil
 	}
 	return "", nil, err
 }
@@ -1245,10 +1602,21 @@ func (db *DB) preparePagedQuery(
 	bounds pageBounds,
 	cursor int64,
 ) (query string, args []any, err error) {
+	return db.preparePagedQueryPrefixed(ctx, table, "", baseSelect, baseConds, baseArgs, bounds, cursor)
+}
+
+func (db *DB) preparePagedQueryPrefixed(
+	ctx context.Context,
+	table, prefix, baseSelect string,
+	baseConds []string,
+	baseArgs []any,
+	bounds pageBounds,
+	cursor int64,
+) (query string, args []any, err error) {
 	conds := append([]string{}, baseConds...)
 	args = append([]any{}, baseArgs...)
 	if cursor > 0 {
-		cClause, cArgs, cErr := db.cursorClause(ctx, table, cursor)
+		cClause, cArgs, cErr := db.cursorClausePrefixed(ctx, table, prefix, cursor)
 		if cErr != nil {
 			return "", nil, cErr
 		}
@@ -1260,7 +1628,7 @@ func (db *DB) preparePagedQuery(
 	if len(conds) > 0 {
 		query += " WHERE " + strings.Join(conds, " AND ")
 	}
-	query += " ORDER BY created_at DESC, id DESC LIMIT ?"
+	query += " ORDER BY " + prefix + "created_at DESC, " + prefix + "id DESC LIMIT ?"
 	args = append(args, bounds.pageSize+1)
 	if cursor <= 0 && bounds.offset > 0 {
 		query += " OFFSET ?"

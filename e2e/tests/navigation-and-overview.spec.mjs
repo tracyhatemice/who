@@ -8,6 +8,8 @@ const SECTIONS = [
   { id: "webhooks", label: "Webhooks" },
   { id: "touch", label: "Touch Files" },
   { id: "access", label: "Access Log" },
+  { id: "history", label: "IP History" },
+  { id: "deliveries", label: "Delivery Log" },
   { id: "audit", label: "Audit Log" },
   { id: "settings", label: "Settings" },
 ];
@@ -65,7 +67,7 @@ test.describe("Desktop Navigation, Overview, Shortcuts, Theme & Zero Idle Pollin
     expect(consoleErrors).toEqual([]);
   });
 
-  test("navigates across all 8 sections via Sidebar and redirects legacy integrations routes", async ({
+  test("navigates across all 10 sections via Sidebar and redirects legacy integrations routes", async ({
     page,
   }) => {
     const { pageErrors, consoleErrors } = attachErrorCollector(page);
@@ -95,7 +97,7 @@ test.describe("Desktop Navigation, Overview, Shortcuts, Theme & Zero Idle Pollin
     expect(consoleErrors).toEqual([]);
   });
 
-  test("supports keyboard navigation chords (g r, g a), slash search focus, and Ctrl+B sidebar toggle", async ({
+  test("supports keyboard navigation chords (g r, g h, g l, g a), slash search focus, and Ctrl+B sidebar toggle", async ({
     page,
   }) => {
     const { pageErrors, consoleErrors } = attachErrorCollector(page);
@@ -111,6 +113,16 @@ test.describe("Desktop Navigation, Overview, Shortcuts, Theme & Zero Idle Pollin
     await page.keyboard.press("r");
     await expect(page).toHaveURL(`${APP_URL}/who/#/records`);
     await expect(mainHeading).toHaveText("Records");
+
+    await page.keyboard.press("g");
+    await page.keyboard.press("h");
+    await expect(page).toHaveURL(`${APP_URL}/who/#/history`);
+    await expect(mainHeading).toHaveText("IP History");
+
+    await page.keyboard.press("g");
+    await page.keyboard.press("l");
+    await expect(page).toHaveURL(`${APP_URL}/who/#/deliveries`);
+    await expect(mainHeading).toHaveText("Delivery Log");
 
     await page.keyboard.press("g");
     await page.keyboard.press("a");
@@ -176,7 +188,67 @@ test.describe("Desktop Navigation, Overview, Shortcuts, Theme & Zero Idle Pollin
     expect(consoleErrors).toEqual([]);
   });
 
-  test("triggers zero idle polling /api/v1/ requests on Overview, Records, DDNS, and Settings", async ({
+  test("deep-links from Overview KPI and section links to IP History and Delivery Log", async ({
+    page,
+  }) => {
+    const { pageErrors, consoleErrors } = attachErrorCollector(page);
+
+    await page.goto("/who/#/overview");
+    const mainHeading = page.locator("#main header h1");
+    const sidebar = page.locator('aside[aria-label="Main navigation"]');
+    const kpiSection = page.locator('section[aria-label="Key metrics"]');
+
+    await expect(mainHeading).toHaveText("Overview");
+    await expect(kpiSection).toBeVisible();
+
+    // 1. 24h IP Changes KPI card -> #/history?range=24h
+    await kpiSection.getByRole("button", { name: /24h IP Changes/i }).click();
+    await expect(page).toHaveURL(`${APP_URL}/who/#/history?range=24h`);
+    await expect(mainHeading).toHaveText("IP History");
+    const timePickerBtn = page.getByRole("button", { name: /^Time range:/ });
+    await expect(timePickerBtn).toHaveAttribute("aria-label", /Last 24 hours/);
+    await expect(timePickerBtn).toContainText("Last 24 hours");
+
+    // 2. Clicking bare sidebar IP History resets range back to All time
+    await sidebar.getByRole("link", { name: "IP History", exact: true }).click();
+    await expect(page).toHaveURL(`${APP_URL}/who/#/history`);
+    await expect(timePickerBtn).toHaveAttribute("aria-label", /All time/);
+    await expect(timePickerBtn).toContainText("All time");
+
+    // 3. Overview -> Recent IP Transitions "All history" -> #/history
+    await sidebar.getByRole("link", { name: "Overview", exact: true }).click();
+    await expect(mainHeading).toHaveText("Overview");
+    await expect(kpiSection).toBeVisible();
+    const recentTransitionsSection = page.locator("section", {
+      has: page.getByRole("heading", { name: "Recent IP Transitions", level: 2 }),
+    });
+    await recentTransitionsSection
+      .getByRole("button", { name: /All history/i })
+      .click();
+    await expect(page).toHaveURL(`${APP_URL}/who/#/history`);
+    await expect(mainHeading).toHaveText("IP History");
+
+    // 4. Overview -> Recent Delivery Failures "All failures" -> #/deliveries?status=error
+    await sidebar.getByRole("link", { name: "Overview", exact: true }).click();
+    await expect(mainHeading).toHaveText("Overview");
+    await expect(kpiSection).toBeVisible();
+    const recentFailuresSection = page.locator("section", {
+      has: page.getByRole("heading", { name: "Recent Delivery Failures", level: 2 }),
+    });
+    await recentFailuresSection
+      .getByRole("button", { name: /All failures/i })
+      .click();
+    await expect(page).toHaveURL(`${APP_URL}/who/#/deliveries?status=error`);
+    await expect(mainHeading).toHaveText("Delivery Log");
+    await expect(
+      page.getByRole("button", { name: "Remove status:error filter" }),
+    ).toBeVisible();
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
+
+  test("triggers zero idle polling /api/v1/ requests on Overview, Records, DDNS, IP History, Delivery Log, and Settings", async ({
     page,
   }) => {
     const { pageErrors, consoleErrors } = attachErrorCollector(page);
@@ -195,6 +267,16 @@ test.describe("Desktop Navigation, Overview, Shortcuts, Theme & Zero Idle Pollin
       {
         id: "ddns",
         heading: "DDNS",
+        readyLocator: () => page.locator("#main header h1"),
+      },
+      {
+        id: "history",
+        heading: "IP History",
+        readyLocator: () => page.locator("#main header h1"),
+      },
+      {
+        id: "deliveries",
+        heading: "Delivery Log",
         readyLocator: () => page.locator("#main header h1"),
       },
       {
@@ -219,7 +301,7 @@ test.describe("Desktop Navigation, Overview, Shortcuts, Theme & Zero Idle Pollin
       };
 
       page.on("request", onRequest);
-      await page.waitForTimeout(2500);
+      await page.waitForTimeout(3000);
       page.off("request", onRequest);
 
       expect(idleRequests, `Unexpected idle API calls on #/${target.id}`).toEqual([]);

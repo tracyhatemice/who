@@ -749,13 +749,13 @@ function summarizeUserAgent(ua) {
                           variant="danger-ghost"
                           size="xs"
                           icon
+                          leadingIcon="trash"
+                          iconSize={13.5}
                           loading={deleting}
                           disabled={inUse || deleting}
                           aria-label="Delete secret {sec.name}"
                           onclick={() => handleDeleteSecret(sec)}
-                        >
-                          <Icon name="trash" size={13.5} />
-                        </Button>
+                        />
                       </span>
                     </div>
                   </td>
@@ -892,7 +892,7 @@ function summarizeUserAgent(ua) {
               IP &amp; delivery history retention (days)
             </label>
             <p id="{uid}-history-hint" class="text-xs text-muted-foreground">
-              Applies to <code class="font-mono">ip_history</code> and associated <code class="font-mono">delivery_logs</code>.
+              Applies to <code class="font-mono">ip_history</code> transitions plus linked and standalone <code class="font-mono">delivery_logs</code>.
             </p>
             {#if retentionErrors.history}
               <p id="{uid}-history-err" class="mt-1 flex items-center gap-1 text-xs text-error">
@@ -925,10 +925,11 @@ function summarizeUserAgent(ua) {
           <Button
             variant="secondary"
             size="sm"
+            leadingIcon="trash"
+            iconSize={13.5}
             loading={pruning}
             onclick={handlePruneNow}
           >
-            <Icon name="trash" size={13.5} />
             Prune Now
           </Button>
 
@@ -1113,10 +1114,11 @@ function summarizeUserAgent(ua) {
             <Button
               variant="secondary"
               size="sm"
+              leadingIcon="download"
+              iconSize={14}
               loading={exporting}
               onclick={handleExportBackup}
             >
-              <Icon name="download" size={14} />
               Export JSON
             </Button>
           </div>
@@ -1221,9 +1223,10 @@ function summarizeUserAgent(ua) {
               variant={importMode === "replace" ? "danger" : "primary"}
               size="sm"
               disabled={!parsedBackup}
+              leadingIcon="upload"
+              iconSize={14}
               loading={importing}
             >
-              <Icon name="upload" size={14} />
               {importMode === "replace" ? "Replace All from JSON" : "Import JSON"}
             </Button>
           </div>

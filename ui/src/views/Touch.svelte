@@ -263,10 +263,11 @@ async function handleDelete(item) {
     <Button
       variant="ghost"
       size="sm"
+      leadingIcon="refresh"
+      spinLeading
       loading={refreshing}
       onclick={() => load(true)}
     >
-      <Icon name="refresh" size={14} />
       <span class="hidden sm:inline">Refresh</span>
     </Button>
     <Button
@@ -442,12 +443,13 @@ async function handleDelete(item) {
                   <Button
                     variant="secondary"
                     size="xs"
+                    leadingIcon="persist"
+                    iconSize={12.5}
                     loading={writing}
                     disabled={busy}
                     aria-label="Write Now {item.path}"
                     onclick={() => handleWriteNow(item)}
                   >
-                    <Icon name="persist" size={12.5} />
                     Write Now
                   </Button>
 
@@ -558,10 +560,11 @@ async function handleDelete(item) {
     {#snippet footer()}
       <Button
         variant="secondary"
+        leadingIcon="persist"
+        iconSize={13.5}
         loading={writingId === previewItem.id}
         onclick={() => handleWriteNow(previewItem)}
       >
-        <Icon name="persist" size={13.5} />
         Write Now
       </Button>
       <Button variant="primary" onclick={() => (previewItem = null)}>

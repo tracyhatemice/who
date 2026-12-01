@@ -257,10 +257,11 @@ const subtitle = $derived.by(() => {
       <Button
         variant="primary"
         size="xs"
+        leadingIcon="persist"
+        iconSize={13}
         loading={persisting}
         onclick={handlePersist}
       >
-        <Icon name="persist" size={13} />
         Persist
       </Button>
     {:else if record}
@@ -268,11 +269,12 @@ const subtitle = $derived.by(() => {
         <Button
           variant="secondary"
           size="xs"
+          leadingIcon="bolt"
+          iconSize={13}
           loading={syncing}
           onclick={handleSync}
           title="Re-trigger DDNS, webhook, and touch-file side effects"
         >
-          <Icon name="bolt" size={13} />
           Sync Now
         </Button>
       {/if}
@@ -367,10 +369,11 @@ const subtitle = $derived.by(() => {
               <Button
                 variant="ghost"
                 size="xs"
+                leadingIcon="key"
+                iconSize={12.5}
                 loading={rotating}
                 onclick={handleRotateToken}
               >
-                <Icon name="key" size={12.5} />
                 {record.hasToken ? "Rotate Token" : "Add Token"}
               </Button>
               {#if record.hasToken}
@@ -398,10 +401,12 @@ const subtitle = $derived.by(() => {
         <Button
           variant="ghost"
           size="xs"
-          disabled={loading || loadingHistory}
+          leadingIcon="refresh"
+          iconSize={12.5}
+          spinLeading
+          loading={loading || loadingHistory}
           onclick={() => iam && loadDrawerData(iam, page, pageSize)}
         >
-          <Icon name="refresh" size={12.5} />
           Refresh
         </Button>
       </div>

@@ -221,6 +221,9 @@ export const listAccessLogs = (params = {}) =>
 export const listIPHistory = (params = {}) =>
   api("GET", `/ip-history${qs(params)}`);
 
+export const listDeliveryLogs = (params = {}) =>
+  api("GET", `/delivery-logs${qs(params)}`);
+
 export const listAuditLogs = (params = {}) =>
   api("GET", `/audit-logs${qs(params)}`);
 

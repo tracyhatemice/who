@@ -351,10 +351,11 @@ function handleRowKeydown(e, row) {
     <Button
       variant="ghost"
       size="sm"
+      leadingIcon="refresh"
+      spinLeading
       loading={refreshing}
       onclick={() => load(true)}
     >
-      <Icon name="refresh" size={14} />
       <span class="hidden sm:inline">Refresh</span>
     </Button>
     <TimeRangePicker

@@ -17,6 +17,8 @@ const DATA_LOADING_COMPONENTS = [
   "views/Touch.svelte",
   "views/Settings.svelte",
   "views/AccessLog.svelte",
+  "views/IPHistory.svelte",
+  "views/DeliveryLog.svelte",
   "views/AuditLog.svelte",
   "views/RecordDrawer.svelte",
 ];
@@ -330,5 +332,104 @@ test("ActionMenu avoids native click addEventListener so Svelte 5 delegated item
     popoverHasDelegatedOnclick,
     true,
     "ActionMenu.svelte popover container should use Svelte-delegated onclick to isolate row clicks",
+  );
+});
+
+test("loading Button components animate icons in place instead of prepending a second icon", () => {
+  const buttonPath = path.join(SRC_DIR, "components/Button.svelte");
+  const buttonSrc = fs.readFileSync(buttonPath, "utf8");
+  const buttonCompiled = compile(buttonSrc, {
+    generate: "client",
+    filename: "components/Button.svelte",
+  });
+  const buttonAst = parse(buttonSrc, {
+    modern: true,
+    filename: "components/Button.svelte",
+  });
+  const propNames = new Set();
+  walkAst(buttonAst.instance, (node) => {
+    if (
+      node.type === "VariableDeclarator" &&
+      isCallTo(node.init, "$props") &&
+      node.id?.type === "ObjectPattern"
+    ) {
+      for (const prop of node.id.properties ?? []) {
+        if (prop.type === "Property" && prop.key?.type === "Identifier") {
+          propNames.add(prop.key.name);
+        }
+      }
+    }
+  });
+  const errors = [];
+  if (buttonCompiled.warnings.length > 0) {
+    errors.push(
+      `components/Button.svelte: expected 0 Svelte compiler warnings, got ${JSON.stringify(buttonCompiled.warnings)}`,
+    );
+  }
+  if (!propNames.has("leadingIcon")) {
+    errors.push("components/Button.svelte: must accept leadingIcon in $props()");
+  }
+  if (!propNames.has("spinLeading")) {
+    errors.push("components/Button.svelte: must accept spinLeading in $props()");
+  }
+
+  function hasDirectIconChild(nodes) {
+    for (const child of nodes ?? []) {
+      if (!child || typeof child !== "object") continue;
+      if (child.type === "Component") {
+        if (child.name === "Icon") return true;
+        continue;
+      }
+      if (child.type === "IfBlock") {
+        if (hasDirectIconChild(child.consequent?.nodes)) return true;
+        if (child.alternate) {
+          if (child.alternate.type === "IfBlock") {
+            if (hasDirectIconChild([child.alternate])) return true;
+          } else if (hasDirectIconChild(child.alternate.nodes)) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  const svelteFiles = [];
+  for (const dir of ["views", "components"]) {
+    const absDir = path.join(SRC_DIR, dir);
+    for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
+      if (entry.isFile() && entry.name.endsWith(".svelte")) {
+        svelteFiles.push(path.posix.join(dir, entry.name));
+      }
+    }
+  }
+  svelteFiles.sort();
+
+  for (const relPath of svelteFiles) {
+    const src = fs.readFileSync(path.join(SRC_DIR, relPath), "utf8");
+    const ast = parse(src, { modern: true, filename: relPath });
+
+    walkAst(ast.fragment, (node) => {
+      if (node.type !== "Component" || node.name !== "Button") return;
+      const hasLoading = (node.attributes ?? []).some(
+        (a) => a.type === "Attribute" && a.name === "loading",
+      );
+      if (!hasLoading) return;
+
+      if (hasDirectIconChild(node.fragment?.nodes)) {
+        const line =
+          node.loc?.start?.line ??
+          (typeof node.start === "number"
+            ? src.slice(0, node.start).split("\n").length
+            : "?");
+        errors.push(`${relPath}:${line}: <Button loading={...}> renders a direct <Icon> child`);
+      }
+    });
+  }
+
+  assert.deepEqual(
+    errors,
+    [],
+    `Loading Button violations:\n${errors.join("\n")}`,
   );
 });

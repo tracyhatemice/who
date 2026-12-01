@@ -172,12 +172,32 @@ type DeliveryLogEntry struct {
 	DurationMs int64  `json:"duration_ms"`
 	Error      string `json:"error"`
 	CreatedAt  int64  `json:"created_at"`
+	OldIP      string `json:"old_ip,omitempty"`
+	NewIP      string `json:"new_ip,omitempty"`
+	Source     string `json:"source,omitempty"`
 }
 
 // IPHistoryWithDeliveries pairs an IP transition with its child delivery outcomes.
 type IPHistoryWithDeliveries struct {
 	IPHistoryEntry
 	Deliveries []DeliveryLogEntry `json:"deliveries"`
+}
+
+// IPHistoryFilter specifies filtering, pagination, view, and facet options for QueryIPHistoryPageFiltered.
+type IPHistoryFilter struct {
+	FromMs        int64
+	ToMs          int64
+	IAMs          []string
+	Sources       []string
+	IPs           []string
+	Deliveries    []string
+	Query         string
+	Page          int
+	PageSize      int
+	Limit         int
+	Cursor        int64
+	View          string
+	IncludeFacets bool
 }
 
 // IPHistoryPage holds a paginated slice of IP transitions with total counts and pagination metadata.
@@ -188,6 +208,38 @@ type IPHistoryPage struct {
 	PageSize   int                       `json:"page_size"`
 	TotalPages int                       `json:"total_pages"`
 	NextCursor int64                     `json:"next_cursor"`
+	Top        *TopBreakdown             `json:"top,omitempty"`
+	Facets     map[string][]string       `json:"facets,omitempty"`
+}
+
+// DeliveryLogFilter specifies filtering, pagination, view, and facet options for QueryDeliveryLogsPage.
+type DeliveryLogFilter struct {
+	FromMs        int64
+	ToMs          int64
+	IAMs          []string
+	Kinds         []string
+	Statuses      []string
+	Targets       []string
+	Triggers      []string
+	Query         string
+	Page          int
+	PageSize      int
+	Limit         int
+	Cursor        int64
+	View          string
+	IncludeFacets bool
+}
+
+// DeliveryLogPage holds a paginated delivery log slice alongside totals, optional Top breakdown, and facets.
+type DeliveryLogPage struct {
+	Items      []DeliveryLogEntry  `json:"items"`
+	Total      int64               `json:"total"`
+	Page       int                 `json:"page"`
+	PageSize   int                 `json:"page_size"`
+	TotalPages int                 `json:"total_pages"`
+	NextCursor int64               `json:"next_cursor"`
+	Top        *TopBreakdown       `json:"top,omitempty"`
+	Facets     map[string][]string `json:"facets,omitempty"`
 }
 
 // TopItem represents a ranked aggregate entry inside a TopBreakdown group.
