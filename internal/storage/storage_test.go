@@ -1586,3 +1586,314 @@ func containsString(items []string, target string) bool {
 	}
 	return false
 }
+
+func TestIPHistoryFilteredQueriesTopAndFacets(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t)
+
+	nowSec := time.Now().Unix()
+
+	h1, err := db.RecordIPChange(ctx, storage.IPHistoryEntry{
+		IAM:       "home-a",
+		OldIP:     "198.51.100.1",
+		NewIP:     "203.0.113.10",
+		Source:    "iam",
+		ClientIP:  "203.0.113.10",
+		CreatedAt: nowSec - 7200,
+	})
+	mustNoErr(t, err, "RecordIPChange h1")
+
+	h2, err := db.RecordIPChange(ctx, storage.IPHistoryEntry{
+		IAM:       "home-b",
+		OldIP:     "2001:db8::1",
+		NewIP:     "2001:db8::2",
+		Source:    "admin",
+		ClientIP:  "198.51.100.99",
+		CreatedAt: nowSec - 1800,
+	})
+	mustNoErr(t, err, "RecordIPChange h2")
+
+	h3, err := db.RecordIPChange(ctx, storage.IPHistoryEntry{
+		IAM:       "home-a",
+		OldIP:     "203.0.113.10",
+		NewIP:     "203.0.113.11",
+		Source:    "sync",
+		ClientIP:  "198.51.100.5",
+		CreatedAt: nowSec - 600,
+	})
+	mustNoErr(t, err, "RecordIPChange h3")
+
+	h4, err := db.RecordIPChange(ctx, storage.IPHistoryEntry{
+		IAM:       "office",
+		OldIP:     "",
+		NewIP:     "198.51.100.50",
+		Source:    "iam",
+		ClientIP:  "198.51.100.50",
+		CreatedAt: nowSec - 300,
+	})
+	mustNoErr(t, err, "RecordIPChange h4")
+
+	mustNoErr(t, db.InsertDeliveryLog(ctx, storage.DeliveryLogEntry{
+		HistoryID: h1,
+		IAM:       "home-a",
+		Kind:      "ddns",
+		Target:    "a.example.com",
+		Status:    "ok",
+		CreatedAt: (nowSec - 7200) * 1000,
+	}), "InsertDeliveryLog h1 ddns")
+
+	mustNoErr(t, db.InsertDeliveryLog(ctx, storage.DeliveryLogEntry{
+		HistoryID: h2,
+		IAM:       "home-b",
+		Kind:      "ddns",
+		Target:    "b.example.com",
+		Status:    "ok",
+		CreatedAt: (nowSec - 1800) * 1000,
+	}), "InsertDeliveryLog h2 ddns")
+
+	mustNoErr(t, db.InsertDeliveryLog(ctx, storage.DeliveryLogEntry{
+		HistoryID: h2,
+		IAM:       "home-b",
+		Kind:      "webhook",
+		Target:    "http://mock/hook",
+		Status:    "error",
+		Error:     "boom",
+		CreatedAt: (nowSec-1800)*1000 + 1,
+	}), "InsertDeliveryLog h2 webhook")
+
+	mustNoErr(t, db.InsertDeliveryLog(ctx, storage.DeliveryLogEntry{
+		HistoryID: h4,
+		IAM:       "office",
+		Kind:      "touch",
+		Target:    "/touch/office.json",
+		Status:    "error",
+		Error:     "denied",
+		CreatedAt: (nowSec - 300) * 1000,
+	}), "InsertDeliveryLog h4 touch")
+
+	assertHistoryIDs := func(label string, filter storage.IPHistoryFilter, want ...int64) {
+		t.Helper()
+		page, qErr := db.QueryIPHistoryPageFiltered(ctx, filter)
+		mustNoErr(t, qErr, label)
+		got := make([]int64, len(page.Items))
+		for i, item := range page.Items {
+			got[i] = item.ID
+		}
+		if !reflect.DeepEqual(got, want) || page.Total != int64(len(want)) {
+			t.Fatalf("%s: got IDs=%v total=%d, want IDs=%v", label, got, page.Total, want)
+		}
+	}
+
+	// 1. Time window (sec conversion, excludes h1 & h4).
+	assertHistoryIDs("time window", storage.IPHistoryFilter{
+		FromMs: (nowSec - 3600) * 1000,
+		ToMs:   (nowSec - 500) * 1000,
+	}, h3, h2)
+
+	// 2-5. Delivery outcome filters.
+	assertHistoryIDs("deliveries=ok", storage.IPHistoryFilter{Deliveries: []string{"ok"}}, h1)
+	assertHistoryIDs("deliveries=error", storage.IPHistoryFilter{Deliveries: []string{"error"}}, h4, h2)
+	assertHistoryIDs("deliveries=none", storage.IPHistoryFilter{Deliveries: []string{"none"}}, h3)
+	assertHistoryIDs("deliveries=ok,none", storage.IPHistoryFilter{Deliveries: []string{"ok", "none"}}, h3, h1)
+
+	// 6. Case-insensitive source filter.
+	assertHistoryIDs("sources=SYNC", storage.IPHistoryFilter{Sources: []string{"SYNC"}}, h3)
+
+	// 7. IP filters (canonical IPv6 on new_ip, client_ip, old_ip).
+	assertHistoryIDs("ips=canonical ipv6", storage.IPHistoryFilter{IPs: []string{"2001:0db8::0002"}}, h2)
+	assertHistoryIDs("ips=client_ip", storage.IPHistoryFilter{IPs: []string{"198.51.100.99"}}, h2)
+	assertHistoryIDs("ips=old_ip", storage.IPHistoryFilter{IPs: []string{"198.51.100.1"}}, h1)
+
+	// 8. Query substring filter.
+	assertHistoryIDs("query=office", storage.IPHistoryFilter{Query: "office"}, h4)
+
+	// 9. Top breakdown and facets.
+	topPage, err := db.QueryIPHistoryPageFiltered(ctx, storage.IPHistoryFilter{
+		View:          "top",
+		IncludeFacets: true,
+	})
+	mustNoErr(t, err, "QueryIPHistoryPageFiltered(view=top)")
+	if len(topPage.Items) != 0 || topPage.Top == nil || topPage.Top.Total != 4 {
+		t.Fatalf("unexpected ip_history top page: items=%d top=%+v", len(topPage.Items), topPage.Top)
+	}
+	for _, groupKey := range []string{"iams", "sources", "newIps", "clientIps"} {
+		if len(topPage.Top.Groups[groupKey]) == 0 {
+			t.Fatalf("expected non-empty ip_history Top group %q, got %+v", groupKey, topPage.Top.Groups)
+		}
+	}
+	assertTopGroupPercentSum(t, "ip_history iams", topPage.Top.Groups["iams"], 100.0)
+	for _, facetKey := range []string{"iam", "ip"} {
+		if len(topPage.Facets[facetKey]) == 0 {
+			t.Fatalf("expected non-empty ip_history facet %q, got %+v", facetKey, topPage.Facets)
+		}
+	}
+	if !containsString(topPage.Facets["ip"], "2001:db8::2") || !containsString(topPage.Facets["ip"], "198.51.100.99") {
+		t.Fatalf("expected merged new_ip and client_ip in ip facet, got %+v", topPage.Facets["ip"])
+	}
+}
+
+func TestDeliveryLogsFilteredQueriesTopAndFacets(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t)
+
+	nowMs := time.Now().UnixMilli()
+	h1 := seedDeliveryLogsFixture(ctx, t, db, nowMs)
+	ids := verifyDeliveryLogsDefaultAndJoin(ctx, t, db, h1)
+	verifyDeliveryLogsFiltersAndTop(ctx, t, db, nowMs, ids)
+}
+
+func seedDeliveryLogsFixture(ctx context.Context, t *testing.T, db *storage.DB, nowMs int64) int64 {
+	t.Helper()
+
+	h1, err := db.RecordIPChange(ctx, storage.IPHistoryEntry{
+		IAM:       "home-a",
+		OldIP:     "198.51.100.1",
+		NewIP:     "203.0.113.10",
+		Source:    "iam",
+		ClientIP:  "203.0.113.10",
+		CreatedAt: (nowMs - 6000) / 1000,
+	})
+	mustNoErr(t, err, "RecordIPChange h1")
+
+	entries := []storage.DeliveryLogEntry{
+		{
+			HistoryID:  h1,
+			IAM:        "home-a",
+			Kind:       "ddns",
+			TargetID:   1,
+			Target:     "a.example.com",
+			Status:     "ok",
+			HTTPStatus: http.StatusOK,
+			DurationMs: 42,
+			CreatedAt:  nowMs - 5000,
+		},
+		{
+			HistoryID:  h1,
+			IAM:        "home-a",
+			Kind:       "webhook",
+			TargetID:   2,
+			Target:     "http://mock/hook",
+			Status:     "error",
+			HTTPStatus: http.StatusInternalServerError,
+			Error:      "boom",
+			CreatedAt:  nowMs - 4000,
+		},
+		{
+			HistoryID:  0,
+			IAM:        "home-a",
+			Kind:       "ddns",
+			TargetID:   1,
+			Target:     "a.example.com",
+			Status:     "ok",
+			HTTPStatus: http.StatusOK,
+			DurationMs: 31,
+			CreatedAt:  nowMs - 3000,
+		},
+		{
+			HistoryID: 0,
+			IAM:       "office",
+			Kind:      "touch",
+			TargetID:  3,
+			Target:    "/touch/office.json",
+			Status:    "error",
+			Error:     "permission denied",
+			CreatedAt: nowMs - 1000,
+		},
+	}
+	for i := range entries {
+		mustNoErr(t, db.InsertDeliveryLog(ctx, entries[i]), fmt.Sprintf("InsertDeliveryLog d%d", i+1))
+	}
+	return h1
+}
+
+func verifyDeliveryLogsDefaultAndJoin(ctx context.Context, t *testing.T, db *storage.DB, h1 int64) [4]int64 {
+	t.Helper()
+
+	allPage, err := db.QueryDeliveryLogsPage(ctx, storage.DeliveryLogFilter{})
+	mustNoErr(t, err, "QueryDeliveryLogsPage(all)")
+	if allPage.Total != 4 || len(allPage.Items) != 4 {
+		t.Fatalf("expected 4 delivery logs, got total=%d len=%d", allPage.Total, len(allPage.Items))
+	}
+
+	// Ordered newest first: [d4, d3, d2, d1].
+	ids := [4]int64{allPage.Items[0].ID, allPage.Items[1].ID, allPage.Items[2].ID, allPage.Items[3].ID}
+	for _, item := range allPage.Items[:2] {
+		if item.HistoryID != 0 || item.OldIP != "" || item.NewIP != "" || item.Source != "" {
+			t.Fatalf("expected empty joined history fields for standalone row, got %+v", item)
+		}
+	}
+	for _, item := range allPage.Items[2:] {
+		if item.HistoryID != h1 || item.OldIP != "198.51.100.1" || item.NewIP != "203.0.113.10" || item.Source != "iam" {
+			t.Fatalf("expected joined history fields for linked row, got %+v", item)
+		}
+	}
+
+	verifyDeliveryLogsCursor(ctx, t, db, ids)
+	return ids
+}
+
+func verifyDeliveryLogsCursor(ctx context.Context, t *testing.T, db *storage.DB, ids [4]int64) {
+	t.Helper()
+
+	cPage1, err := db.QueryDeliveryLogsPage(ctx, storage.DeliveryLogFilter{PageSize: 2})
+	mustNoErr(t, err, "QueryDeliveryLogsPage(cursor page 1)")
+	if len(cPage1.Items) != 2 || cPage1.NextCursor != ids[1] {
+		t.Fatalf("unexpected cursor page 1: len=%d nextCursor=%d want=%d", len(cPage1.Items), cPage1.NextCursor, ids[1])
+	}
+	cPage2, err := db.QueryDeliveryLogsPage(ctx, storage.DeliveryLogFilter{PageSize: 2, Cursor: cPage1.NextCursor})
+	mustNoErr(t, err, "QueryDeliveryLogsPage(cursor page 2)")
+	if len(cPage2.Items) != 2 || cPage2.Items[0].ID != ids[2] || cPage2.Items[1].ID != ids[3] || cPage2.NextCursor != 0 {
+		t.Fatalf("unexpected cursor page 2: %+v", cPage2)
+	}
+}
+
+func verifyDeliveryLogsFiltersAndTop(ctx context.Context, t *testing.T, db *storage.DB, nowMs int64, ids [4]int64) {
+	t.Helper()
+
+	d4ID, d3ID, d2ID, d1ID := ids[0], ids[1], ids[2], ids[3]
+	assertDeliveryIDs := func(label string, filter storage.DeliveryLogFilter, want ...int64) {
+		t.Helper()
+		page, qErr := db.QueryDeliveryLogsPage(ctx, filter)
+		mustNoErr(t, qErr, label)
+		got := make([]int64, len(page.Items))
+		for i, item := range page.Items {
+			got[i] = item.ID
+		}
+		if !reflect.DeepEqual(got, want) || page.Total != int64(len(want)) {
+			t.Fatalf("%s: got IDs=%v total=%d, want IDs=%v", label, got, page.Total, want)
+		}
+	}
+
+	assertDeliveryIDs("triggers=manual", storage.DeliveryLogFilter{Triggers: []string{"manual"}}, d4ID, d3ID)
+	assertDeliveryIDs("triggers=change", storage.DeliveryLogFilter{Triggers: []string{"change"}}, d2ID, d1ID)
+	assertDeliveryIDs("statuses=error kinds=webhook,touch", storage.DeliveryLogFilter{
+		Statuses: []string{"error"},
+		Kinds:    []string{"webhook", "touch"},
+	}, d4ID, d2ID)
+	assertDeliveryIDs("time window", storage.DeliveryLogFilter{
+		FromMs: nowMs - 4500,
+		ToMs:   nowMs - 2500,
+	}, d3ID, d2ID)
+	assertDeliveryIDs("query=permission", storage.DeliveryLogFilter{Query: "permission"}, d4ID)
+	assertDeliveryIDs("targets=a.example.com", storage.DeliveryLogFilter{Targets: []string{"a.example.com"}}, d3ID, d1ID)
+
+	topPage, err := db.QueryDeliveryLogsPage(ctx, storage.DeliveryLogFilter{
+		View:          "top",
+		IncludeFacets: true,
+	})
+	mustNoErr(t, err, "QueryDeliveryLogsPage(view=top)")
+	if len(topPage.Items) != 0 || topPage.Top == nil || topPage.Top.Total != 4 {
+		t.Fatalf("unexpected delivery_logs top page: items=%d top=%+v", len(topPage.Items), topPage.Top)
+	}
+	for _, groupKey := range []string{"targets", "iams", "kinds", "statuses"} {
+		if len(topPage.Top.Groups[groupKey]) == 0 {
+			t.Fatalf("expected non-empty delivery_logs Top group %q, got %+v", groupKey, topPage.Top.Groups)
+		}
+	}
+	assertTopGroupPercentSum(t, "delivery_logs statuses", topPage.Top.Groups["statuses"], 100.0)
+	for _, facetKey := range []string{"iam", "target"} {
+		if len(topPage.Facets[facetKey]) == 0 {
+			t.Fatalf("expected non-empty delivery_logs facet %q, got %+v", facetKey, topPage.Facets)
+		}
+	}
+}
