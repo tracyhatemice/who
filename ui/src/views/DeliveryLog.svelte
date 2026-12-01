@@ -13,7 +13,7 @@ import { listDeliveryLogs } from "../lib/api.js";
 import { addUniqueChip } from "../lib/filterQuery.js";
 import {
   deliveryKindLabel,
-  deliveryStatusLabel,
+  deliveryOutcomeLabel,
   formatDateTime,
   formatDurationMs,
   formatRelative,
@@ -486,7 +486,7 @@ const topSections = $derived(
                   dot
                   class="tabular-nums"
                 >
-                  {deliveryStatusLabel(row)}
+                  {deliveryOutcomeLabel(row)}
                 </Tag>
               </td>
 

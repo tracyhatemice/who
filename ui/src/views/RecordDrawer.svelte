@@ -401,10 +401,12 @@ const subtitle = $derived.by(() => {
         <Button
           variant="ghost"
           size="xs"
-          disabled={loading || loadingHistory}
+          leadingIcon="refresh"
+          iconSize={12.5}
+          spinLeading
+          loading={loading || loadingHistory}
           onclick={() => iam && loadDrawerData(iam, page, pageSize)}
         >
-          <Icon name="refresh" size={12.5} />
           Refresh
         </Button>
       </div>

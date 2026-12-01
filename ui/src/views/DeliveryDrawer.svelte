@@ -23,6 +23,7 @@ import Icon from "../components/Icon.svelte";
 import Tag from "../components/Tag.svelte";
 import {
   deliveryKindLabel,
+  deliveryOutcomeLabel,
   formatDateTime,
   formatDurationMs,
   formatNumber,
@@ -51,13 +52,7 @@ $effect(() => () => clearTimeout(copyTimer));
 
 const statusTone = $derived(entry?.status === "ok" ? "success" : "danger");
 
-const statusBadgeText = $derived.by(() => {
-  if (!entry) return "";
-  if (entry.status === "ok") {
-    return entry.httpStatus > 0 ? `HTTP ${entry.httpStatus} OK` : "OK";
-  }
-  return entry.httpStatus > 0 ? `HTTP ${entry.httpStatus} Error` : "Error";
-});
+const statusBadgeText = $derived(deliveryOutcomeLabel(entry));
 
 const utcIso = $derived.by(() => {
   const ms = toEpochMs(entry?.createdAt);
@@ -104,7 +99,7 @@ async function copyError() {
 
 <Drawer
   bind:open={drawerOpen}
-  title={entry ? `${deliveryKindLabel(entry.kind)} · ${entry.iam}` : "Delivery Details"}
+  title={entry ? (entry.iam ? `${deliveryKindLabel(entry.kind)} · ${entry.iam}` : `${deliveryKindLabel(entry.kind)} Delivery`) : "Delivery Details"}
   description={entry ? `Delivery #${entry.id} · ${formatRelative(entry.createdAt)}` : ""}
   onclose={() => onclose?.()}
 >

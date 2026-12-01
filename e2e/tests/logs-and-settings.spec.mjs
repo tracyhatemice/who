@@ -436,7 +436,6 @@ test.describe("Access Log, IP History, Delivery Log, Audit Log & Settings", () =
         await expect(refreshBtn.locator("svg")).toHaveCount(1);
         await expect(refreshBtn.locator("svg")).toHaveClass(/\bspin\b/);
 
-        await page.waitForTimeout(150);
         releaseRefresh();
         await resPromise;
 
@@ -497,6 +496,19 @@ test.describe("Access Log, IP History, Delivery Log, Audit Log & Settings", () =
 
       const iamRes = await rawAppFetch("GET", `/iam/${DELIVERY_HOST}/198.51.100.151`);
       expect(iamRes.status).toBe(200);
+
+      await expect
+        .poll(
+          async () => {
+            const res = await apiFetch(
+              "GET",
+              `/delivery-logs?iam=${encodeURIComponent(DELIVERY_HOST)}&trigger=change&pageSize=1`,
+            );
+            return res.data?.total ?? 0;
+          },
+          { timeout: 10_000, intervals: [150] },
+        )
+        .toBeGreaterThanOrEqual(1);
 
       // Create webhook against failing sink and trigger standalone manual test
       const hookRes = await apiFetch("POST", "/webhooks", {
