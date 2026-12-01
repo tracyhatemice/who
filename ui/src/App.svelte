@@ -18,6 +18,8 @@ import {
 import AccessLog from "./views/AccessLog.svelte";
 import AuditLog from "./views/AuditLog.svelte";
 import DDNS from "./views/DDNS.svelte";
+import DeliveryLog from "./views/DeliveryLog.svelte";
+import IPHistory from "./views/IPHistory.svelte";
 import Login from "./views/Login.svelte";
 import Overview from "./views/Overview.svelte";
 import RecordDrawer from "./views/RecordDrawer.svelte";
@@ -200,6 +202,10 @@ const tokenCurlSnippet = $derived.by(() => {
           <Touch />
         {:else if app.route.view === "access"}
           <AccessLog />
+        {:else if app.route.view === "history"}
+          <IPHistory />
+        {:else if app.route.view === "deliveries"}
+          <DeliveryLog />
         {:else if app.route.view === "audit"}
           <AuditLog />
         {:else if app.route.view === "settings"}

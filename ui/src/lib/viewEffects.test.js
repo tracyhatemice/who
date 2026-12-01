@@ -17,6 +17,8 @@ const DATA_LOADING_COMPONENTS = [
   "views/Touch.svelte",
   "views/Settings.svelte",
   "views/AccessLog.svelte",
+  "views/IPHistory.svelte",
+  "views/DeliveryLog.svelte",
   "views/AuditLog.svelte",
   "views/RecordDrawer.svelte",
 ];

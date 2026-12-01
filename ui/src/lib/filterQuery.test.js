@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   addUniqueChip,
+  DEFAULT_VALID_VIEWS,
   getSuggestions,
   matchesClientFilters,
   normalizeLegacyRoute,
   parseFilterInput,
+  parseRouteHash,
   splitLiveFilterDraft,
 } from "./filterQuery.js";
 
@@ -280,5 +282,61 @@ test("normalizeLegacyRoute maps legacy integrations hashes and preserves canonic
   assert.deepEqual(normalizeLegacyRoute(""), {
     view: "overview",
     sub: null,
+  });
+});
+
+test("DEFAULT_VALID_VIEWS includes history and deliveries telemetry views", () => {
+  assert.equal(DEFAULT_VALID_VIEWS.has("history"), true);
+  assert.equal(DEFAULT_VALID_VIEWS.has("deliveries"), true);
+});
+
+test("parseRouteHash parses canonical routes, query params, legacy redirects, and unknown fallback", () => {
+  assert.deepEqual(parseRouteHash("#/history?range=24h"), {
+    view: "history",
+    sub: null,
+    query: { range: "24h" },
+    queryString: "range=24h",
+  });
+  assert.deepEqual(parseRouteHash("#/deliveries?status=error&kind=webhook"), {
+    view: "deliveries",
+    sub: null,
+    query: { status: "error", kind: "webhook" },
+    queryString: "status=error&kind=webhook",
+  });
+  assert.deepEqual(parseRouteHash("#/integrations/webhooks"), {
+    view: "webhooks",
+    sub: null,
+    query: {},
+    queryString: "",
+  });
+  assert.deepEqual(parseRouteHash("#/unknown?foo=bar"), {
+    view: "overview",
+    sub: null,
+    query: {},
+    queryString: "",
+  });
+  assert.deepEqual(parseRouteHash("#/history"), {
+    view: "history",
+    sub: null,
+    query: {},
+    queryString: "",
+  });
+  assert.deepEqual(parseRouteHash(""), {
+    view: "overview",
+    sub: null,
+    query: {},
+    queryString: "",
+  });
+  assert.deepEqual(parseRouteHash("#/history?&"), {
+    view: "history",
+    sub: null,
+    query: {},
+    queryString: "",
+  });
+  assert.deepEqual(parseRouteHash("#/overview?tab=1"), {
+    view: "overview",
+    sub: null,
+    query: { tab: "1" },
+    queryString: "tab=1",
   });
 });

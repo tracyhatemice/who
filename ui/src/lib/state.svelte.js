@@ -7,7 +7,7 @@ import {
   createAuthGateRedirector,
   resolveAuthErrorCode,
 } from "./authRedirect.js";
-import { normalizeLegacyRoute } from "./filterQuery.js";
+import { normalizeLegacyRoute, parseRouteHash } from "./filterQuery.js";
 
 export const NAV_ITEMS = [
   {
@@ -59,6 +59,22 @@ export const NAV_ITEMS = [
     description: "Searchable HTTP request log across /whoami, /iam, and /whois endpoints.",
   },
   {
+    id: "history",
+    label: "IP History",
+    icon: "history",
+    chord: "h",
+    group: "observe",
+    description: "Global timeline of IP transitions across all records and aliases.",
+  },
+  {
+    id: "deliveries",
+    label: "Delivery Log",
+    icon: "bolt",
+    chord: "l",
+    group: "observe",
+    description: "DDNS, webhook, and touch-file delivery outcomes and diagnostics.",
+  },
+  {
     id: "audit",
     label: "Audit Log",
     icon: "shield",
@@ -99,7 +115,7 @@ export const app = $state({
   authenticated: false,
   user: null,
   authError: "",
-  route: { view: "overview" },
+  route: { view: "overview", sub: null, query: {}, queryString: "" },
   sidebarOpen: true,
   mobileMenuOpen: false,
   theme: "system",
@@ -184,25 +200,36 @@ export function setTheme(pref) {
 }
 
 export function parseHash() {
-  if (typeof location === "undefined") return { view: "overview", sub: null };
-  const raw = location.hash.replace(/^#\/?/, "").split("?")[0];
-  const [first = "", second] = raw.split("/");
-  const normalized = normalizeLegacyRoute(first, second, VALID_VIEWS);
-  const canonicalHash = `#/${normalized.view}${normalized.sub ? `/${encodeURIComponent(normalized.sub)}` : ""}`;
+  if (typeof location === "undefined") {
+    return { view: "overview", sub: null, query: {}, queryString: "" };
+  }
+  const raw = location.hash.replace(/^#\/?/, "");
+  const first = raw.split("?")[0].split("/")[0] ?? "";
+  const parsed = parseRouteHash(location.hash, VALID_VIEWS);
+  const canonicalHash = `#/${parsed.view}${parsed.sub ? `/${encodeURIComponent(parsed.sub)}` : ""}${parsed.queryString ? `?${parsed.queryString}` : ""}`;
   if (
-    first.toLowerCase() === "integrations" &&
+    first.trim().toLowerCase() === "integrations" &&
     typeof history !== "undefined" &&
     location.hash !== canonicalHash
   ) {
     history.replaceState(null, "", canonicalHash);
   }
-  return normalized;
+  return parsed;
 }
 
 export function navigate(target) {
   const next = typeof target === "string" ? { view: target } : target;
   const normalized = normalizeLegacyRoute(next?.view, next?.sub, VALID_VIEWS);
-  const hash = `#/${normalized.view}${normalized.sub ? `/${encodeURIComponent(normalized.sub)}` : ""}`;
+  const sp = new URLSearchParams();
+  if (next?.query && typeof next.query === "object") {
+    for (const [k, v] of Object.entries(next.query)) {
+      if (v !== undefined && v !== null && v !== "") {
+        sp.set(k, String(v));
+      }
+    }
+  }
+  const queryStr = sp.toString();
+  const hash = `#/${normalized.view}${normalized.sub ? `/${encodeURIComponent(normalized.sub)}` : ""}${queryStr ? `?${queryStr}` : ""}`;
   if (typeof location !== "undefined" && location.hash !== hash) {
     history.pushState(null, "", hash);
   }
@@ -303,7 +330,7 @@ export async function initApp() {
   app.route = parseHash();
   if (!location.hash || location.hash === "#" || location.hash === "#/") {
     history.replaceState(null, "", "#/overview");
-    app.route = { view: "overview", sub: null };
+    app.route = { view: "overview", sub: null, query: {}, queryString: "" };
   }
 
   await refreshAuth();

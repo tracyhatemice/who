@@ -5,6 +5,8 @@ export const DEFAULT_VALID_VIEWS = new Set([
   "webhooks",
   "touch",
   "access",
+  "history",
+  "deliveries",
   "audit",
   "settings",
 ]);
@@ -460,4 +462,47 @@ export function normalizeLegacyRoute(
     return { view: rawFirst, sub };
   }
   return { view: "overview", sub: null };
+}
+
+/**
+ * Parse a full URL hash (e.g. `#/history?range=24h`) into `{ view, sub, query, queryString }`.
+ * Legacy `#/integrations*` paths are normalized via `normalizeLegacyRoute`, and `?query` is
+ * only parsed when the route matched a valid (non-fallback) view.
+ *
+ * @param {string} rawHash
+ * @param {Set<string>} [validViews]
+ * @returns {{ view: string, sub: string | null, query: Record<string, string>, queryString: string }}
+ */
+export function parseRouteHash(rawHash, validViews = DEFAULT_VALID_VIEWS) {
+  const stripped = String(rawHash ?? "").replace(/^#\/?/, "");
+  const qIdx = stripped.indexOf("?");
+  const pathPart = qIdx >= 0 ? stripped.slice(0, qIdx) : stripped;
+  const rawQuery = qIdx >= 0 ? stripped.slice(qIdx + 1) : "";
+  const [first = "", second] = pathPart.split("/");
+  const rawFirst = first.trim().toLowerCase();
+  const valid = validViews instanceof Set ? validViews : DEFAULT_VALID_VIEWS;
+  const normalized = normalizeLegacyRoute(first, second, valid);
+  const matchedRoute = rawFirst === "integrations" || valid.has(rawFirst);
+
+  if (!matchedRoute || !rawQuery) {
+    return {
+      view: normalized.view,
+      sub: normalized.sub,
+      query: {},
+      queryString: "",
+    };
+  }
+
+  const sp = new URLSearchParams(rawQuery);
+  const query = {};
+  for (const [k, v] of sp.entries()) {
+    query[k] = v;
+  }
+  const queryString = Object.keys(query).length > 0 ? rawQuery : "";
+  return {
+    view: normalized.view,
+    sub: normalized.sub,
+    query,
+    queryString,
+  };
 }

@@ -166,19 +166,25 @@ function openCreateRecord() {
       </button>
 
       <!-- 24h IP Changes -->
-      <div
-        class="flex flex-col justify-between rounded-xl border border-border bg-card p-4 shadow-panel"
+      <button
+        type="button"
+        onclick={() => navigate({ view: "history", query: { range: "24h" } })}
+        class="group flex flex-col justify-between rounded-xl border border-border bg-card p-4 text-left shadow-panel transition-colors hover:border-input focus-visible:ring-2 focus-visible:ring-ring/60"
       >
-        <div class="flex items-center justify-between gap-2">
+        <div class="flex w-full items-center justify-between gap-2">
           <span class="text-xs font-medium text-muted-foreground">
             24h IP Changes
           </span>
-          <Icon name="history" size={15} class="text-faint-foreground" />
+          <Icon
+            name="history"
+            size={15}
+            class="text-faint-foreground transition-colors group-hover:text-foreground"
+          />
         </div>
         <div class="mt-2.5 text-2xl font-semibold tracking-tight tabular-nums text-foreground">
           {formatNumber(data.changes24h)}
         </div>
-        <div class="mt-2 truncate text-xs text-muted-foreground tabular-nums">
+        <div class="mt-2 w-full truncate text-xs text-muted-foreground tabular-nums">
           {#if data.recentChanges?.length}
             Latest: <span class="font-mono text-foreground">{data.recentChanges[0].iam}</span>
             · {formatRelative(data.recentChanges[0].createdAt)}
@@ -186,7 +192,7 @@ function openCreateRecord() {
             No IP transitions recorded yet
           {/if}
         </div>
-      </div>
+      </button>
 
       <!-- DDNS Health -->
       <button
@@ -345,8 +351,8 @@ function openCreateRecord() {
               Select a transition to inspect full record &amp; delivery history
             </p>
           </div>
-          <Button variant="ghost" size="xs" onclick={() => navigate("records")}>
-            All records
+          <Button variant="ghost" size="xs" onclick={() => navigate("history")}>
+            All history
             <Icon name="chevron-right" size={13} />
           </Button>
         </div>
@@ -414,9 +420,19 @@ function openCreateRecord() {
               DDNS, webhook, and touch file errors from recent dispatches
             </p>
           </div>
-          {#if data.deliveryErrors24h > 0}
-            <Tag tone="danger">{formatNumber(data.deliveryErrors24h)} in 24h</Tag>
-          {/if}
+          <div class="flex shrink-0 items-center gap-2">
+            {#if data.deliveryErrors24h > 0}
+              <Tag tone="danger">{formatNumber(data.deliveryErrors24h)} in 24h</Tag>
+            {/if}
+            <Button
+              variant="ghost"
+              size="xs"
+              onclick={() => navigate({ view: "deliveries", query: { status: "error" } })}
+            >
+              All failures
+              <Icon name="chevron-right" size={13} />
+            </Button>
+          </div>
         </div>
 
         {#if !data.recentErrors?.length}

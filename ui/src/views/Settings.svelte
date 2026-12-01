@@ -892,7 +892,7 @@ function summarizeUserAgent(ua) {
               IP &amp; delivery history retention (days)
             </label>
             <p id="{uid}-history-hint" class="text-xs text-muted-foreground">
-              Applies to <code class="font-mono">ip_history</code> and associated <code class="font-mono">delivery_logs</code>.
+              Applies to <code class="font-mono">ip_history</code> transitions plus linked and standalone <code class="font-mono">delivery_logs</code>.
             </p>
             {#if retentionErrors.history}
               <p id="{uid}-history-err" class="mt-1 flex items-center gap-1 text-xs text-error">
