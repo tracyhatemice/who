@@ -327,7 +327,7 @@ The `e2e/` workspace runs full-stack browser and API verification with Playwrigh
 - **GLAuth (`ghcr.io/glauth/glauth:v2.5.4`)**: Lightweight LDAP directory backing `admin@who.localhost` and `denied@who.localhost`.
 - **Authelia (`authelia/authelia:4.39`)**: OIDC Identity Provider (Authorization Code + `S256` PKCE + `UserInfo`) backed by GLAuth and generated RSA JWKS.
 - **`who` (built from root `Dockerfile`)**: Configured with `WHO_BASE_PATH=/who`, `WHO_OIDC_ALLOWED_EMAILS=admin@who.localhost`, and `WHO_DDNS_ENDPOINT=http://mock-sink:9999`.
-- **`mock-sink` (`node:24-alpine`)**: HTTP sink capturing outbound Route53 XML `UPSERT` requests and webhook deliveries on `http://127.0.0.1:19999`.
+- **`mock-sink` (`node:26-alpine`)**: HTTP sink capturing outbound Route53 XML `UPSERT` requests and webhook deliveries on `http://127.0.0.1:19999`.
 
 ```console
 # One-time Playwright setup (installs e2e deps and Chromium browser binary)

@@ -9,7 +9,7 @@ LOGS_OUT="$E2E_DIR/.generated/compose-logs.txt"
 
 if ! command -v node >/dev/null 2>&1 || ! command -v pnpm >/dev/null 2>&1; then
   nvm_root="${NVM_DIR:-$HOME/.nvm}"
-  for nvm_bin in "$nvm_root"/versions/node/v24*/bin "$nvm_root"/versions/node/*/bin; do
+  for nvm_bin in "$nvm_root"/versions/node/v26*/bin "$nvm_root"/versions/node/*/bin; do
     if [[ -x "$nvm_bin/node" && -x "$nvm_bin/pnpm" ]]; then
       export PATH="$nvm_bin:$PATH"
       break

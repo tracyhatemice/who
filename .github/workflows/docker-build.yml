@@ -34,12 +34,10 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "24"
+          node-version: "26"
 
-      - name: Enable pnpm
-        env:
-          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
-        run: corepack enable && corepack prepare pnpm@10.33.0 --activate
+      - name: Install pnpm
+        run: npm install -g pnpm@10.33.0
 
       - name: Run UI checks
         run: pnpm --dir ui install --frozen-lockfile && pnpm --dir ui run check
@@ -57,12 +55,10 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "24"
+          node-version: "26"
 
-      - name: Enable pnpm
-        env:
-          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
-        run: corepack enable && corepack prepare pnpm@10.33.0 --activate
+      - name: Install pnpm
+        run: npm install -g pnpm@10.33.0
 
       - name: Install E2E dependencies
         run: pnpm --dir e2e install --frozen-lockfile
