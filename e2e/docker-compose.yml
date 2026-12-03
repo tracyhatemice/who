@@ -50,7 +50,7 @@ services:
       - e2e
 
   mock-sink:
-    image: node:24-alpine
+    image: node:26-alpine
     command: ["node", "/app/server.mjs"]
     environment:
       PORT: "9999"
