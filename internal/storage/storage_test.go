@@ -1101,6 +1101,7 @@ func verifyAuditOverviewAndPrune(ctx context.Context, t *testing.T, db *storage.
 	if overview.IAMHits24h != 2 || overview.WhoisHits24h != 1 || overview.WhoamiHits24h != 2 || overview.DeliveryErrors24h != 1 {
 		t.Fatalf("unexpected OverviewStats: %+v", overview)
 	}
+	assertOverviewRecentErrorTransition(t, overview.RecentErrors, oldHistID, "198.51.100.0", "iam")
 
 	pruneRes1, err := db.PruneLogs(ctx, storage.Settings{
 		AccessLogRetentionDays: 30,
@@ -1120,6 +1121,22 @@ func verifyAuditOverviewAndPrune(ctx context.Context, t *testing.T, db *storage.
 	mustNoErr(t, err, "PruneLogs(history=30)")
 	if pruneRes2.HistoryDeleted != 1 {
 		t.Fatalf("expected HistoryDeleted=1, got %+v", pruneRes2)
+	}
+}
+
+func assertOverviewRecentErrorTransition(
+	t *testing.T,
+	entries []storage.DeliveryLogEntry,
+	wantHistoryID int64,
+	wantNewIP, wantSource string,
+) {
+	t.Helper()
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 recent delivery error, got %+v", entries)
+	}
+	got := entries[0]
+	if got.HistoryID != wantHistoryID || got.NewIP != wantNewIP || got.Source != wantSource {
+		t.Fatalf("expected hydrated ip_history fields (history=%d newIP=%q source=%q), got %+v", wantHistoryID, wantNewIP, wantSource, got)
 	}
 }
 

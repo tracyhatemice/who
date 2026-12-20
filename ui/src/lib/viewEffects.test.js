@@ -927,3 +927,72 @@ test("deferred minors: shared clipboard helper, drawer wrapping/flex-wrap, IPHis
   });
   assert.equal(nameThTight, true, "Settings.svelte Provider Secrets Name <th> must use px-4");
 });
+
+test("Overview uses min-w-0 cards, compact single-line rows without clientIp overflow or line-clamp-2, and wires DeliveryDrawer", () => {
+  const relPath = "views/Overview.svelte";
+  const src = fs.readFileSync(path.join(SRC_DIR, relPath), "utf8");
+  const ast = parse(src, { modern: true, filename: relPath });
+  const compiled = compile(src, { generate: "client", filename: relPath });
+  assert.deepEqual(
+    compiled.warnings,
+    [],
+    `expected 0 Svelte warnings in ${relPath}, got: ${JSON.stringify(compiled.warnings)}`,
+  );
+
+  // All KPI card buttons inside Key metrics section must carry min-w-0
+  let kpiBtnCount = 0;
+  walkAst(ast.fragment, (node) => {
+    if (node.type !== "RegularElement" || node.name !== "section") return;
+    const aria = (node.attributes ?? []).find(
+      (a) => a.type === "Attribute" && a.name === "aria-label",
+    );
+    if (!aria || !src.slice(aria.start, aria.end).includes("Key metrics")) return;
+    walkAst(node.fragment, (inner) => {
+      if (inner.type === "RegularElement" && inner.name === "button") {
+        kpiBtnCount++;
+        assert.equal(
+          getStaticClassTokens(inner).includes("min-w-0"),
+          true,
+          "Overview KPI card <button> must include min-w-0",
+        );
+      }
+    });
+  });
+  assert.equal(kpiBtnCount, 4, "expected 4 KPI card buttons on Overview");
+
+  // Lower grid uses xl:grid-cols-2 (avoids 355px half-width squeeze at 1024px)
+  assert.equal(
+    hasElementWithClass(ast.fragment, "div", "xl:grid-cols-2"),
+    true,
+    "Overview lower grid must use xl:grid-cols-2",
+  );
+
+  // No multi-line line-clamp-2 error box or shrink-0 clientIp right column
+  assert.equal(
+    hasElementWithClass(ast.fragment, null, "line-clamp-2"),
+    false,
+    "Overview must use compact single-line truncated error text instead of line-clamp-2",
+  );
+  assert.equal(
+    src.includes("change.clientIp"),
+    false,
+    "Overview Recent IP Transitions row must not render shrink-0 clientIp column (shown in RecordDrawer)",
+  );
+
+  // Renders always-mounted DeliveryDrawer with reactive selectedDeliveryId pruning
+  assert.equal(
+    hasComponent(ast.fragment, "DeliveryDrawer"),
+    true,
+    "Overview must render DeliveryDrawer for Recent Delivery Failures",
+  );
+  assert.equal(
+    hasInstanceBinding(ast.instance, "selectedDeliveryId"),
+    true,
+    "Overview must declare reactive selectedDeliveryId",
+  );
+  assert.match(
+    src,
+    /if\s*\(\s*selectedDeliveryId\s*!==\s*null\s*&&\s*!/,
+    "Overview must prune stale selectedDeliveryId after reload",
+  );
+});

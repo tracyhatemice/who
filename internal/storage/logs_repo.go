@@ -1438,10 +1438,13 @@ func (db *DB) populateOverviewHits(ctx context.Context, sinceMs int64, summary *
 func (db *DB) queryRecentDeliveryErrors(ctx context.Context, limit int) ([]DeliveryLogEntry, error) {
 	rows, err := db.sql.QueryContext(
 		ctx,
-		`SELECT id, COALESCE(history_id, 0), iam, kind, target_id, target, status, http_status, duration_ms, error, created_at
-		 FROM delivery_logs
-		 WHERE status = 'error'
-		 ORDER BY created_at DESC, id DESC
+		`SELECT d.id, COALESCE(d.history_id, 0), d.iam, d.kind, d.target_id, d.target,
+			d.status, d.http_status, d.duration_ms, d.error, d.created_at,
+			COALESCE(h.old_ip, ''), COALESCE(h.new_ip, ''), COALESCE(h.source, '')
+		 FROM delivery_logs d
+		 LEFT JOIN ip_history h ON h.id = d.history_id
+		 WHERE d.status = 'error'
+		 ORDER BY d.created_at DESC, d.id DESC
 		 LIMIT ?`,
 		limit,
 	)
@@ -1452,8 +1455,23 @@ func (db *DB) queryRecentDeliveryErrors(ctx context.Context, limit int) ([]Deliv
 
 	out := []DeliveryLogEntry{}
 	for rows.Next() {
-		d, scanErr := scanDeliveryLog(rows)
-		if scanErr != nil {
+		var d DeliveryLogEntry
+		if scanErr := rows.Scan(
+			&d.ID,
+			&d.HistoryID,
+			&d.IAM,
+			&d.Kind,
+			&d.TargetID,
+			&d.Target,
+			&d.Status,
+			&d.HTTPStatus,
+			&d.DurationMs,
+			&d.Error,
+			&d.CreatedAt,
+			&d.OldIP,
+			&d.NewIP,
+			&d.Source,
+		); scanErr != nil {
 			return nil, scanErr
 		}
 		out = append(out, d)
