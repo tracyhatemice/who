@@ -1,5 +1,6 @@
 <script>
 import { untrack } from "svelte";
+import ActionMenu from "../components/ActionMenu.svelte";
 import Button from "../components/Button.svelte";
 import CopyText from "../components/CopyText.svelte";
 import Empty from "../components/Empty.svelte";
@@ -19,6 +20,7 @@ import {
 } from "../lib/api.js";
 import { matchesClientFilters } from "../lib/filterQuery.js";
 import {
+  deliveryOutcomeLabel,
   deliveryStatusLabel,
   formatDateTime,
   formatDurationMs,
@@ -36,6 +38,7 @@ import {
   openRecordDrawer,
 } from "../lib/state.svelte.js";
 import { confirmDialog, toast } from "../lib/toast.svelte.js";
+import DDNSDrawer from "./DDNSDrawer.svelte";
 import DDNSModal from "./DDNSModal.svelte";
 
 const FILTER_SCHEMA = [
@@ -127,10 +130,13 @@ let pageSize = $state(25);
 
 let busyId = $state(null);
 let syncingId = $state(null);
+let selectedId = $state(null);
 
 let modalOpen = $state(false);
 let modalMode = $state("create");
 let modalRule = $state(null);
+
+const selectedRule = $derived(rules.find((r) => r.id === selectedId) ?? null);
 
 let reqSeq = 0;
 
@@ -147,6 +153,9 @@ async function load(isManual = false) {
     ]);
     if (seq !== reqSeq) return;
     rules = ddnsRes?.items ?? [];
+    if (selectedId !== null && !rules.some((r) => r.id === selectedId)) {
+      selectedId = null;
+    }
     existingRecords = recRes?.items ?? [];
     secrets = secRes?.items ?? [];
     loadError = "";
@@ -288,6 +297,7 @@ async function handleDelete(rule) {
   busyId = rule.id;
   try {
     await deleteDDNS(rule.id);
+    if (selectedId === rule.id) selectedId = null;
     toast.success(`Deleted ${rule.domain}`);
     bumpDataVersion();
   } catch (err) {
@@ -295,6 +305,62 @@ async function handleDelete(rule) {
   } finally {
     busyId = null;
   }
+}
+
+function openEdit(rule) {
+  modalMode = "edit";
+  modalRule = rule;
+  modalOpen = true;
+}
+
+function handleRowKeydown(e, rule) {
+  if (e.target !== e.currentTarget) return;
+  if (e.key === "Enter" || e.key === " ") {
+    e.preventDefault();
+    selectedId = rule.id;
+  }
+}
+
+function buildCompactMenu(rule, busy, syncing) {
+  return [
+    {
+      id: "inspect",
+      label: "Inspect Details",
+      icon: "info",
+      disabled: busy,
+      onclick: () => (selectedId = rule.id),
+    },
+    {
+      id: "sync",
+      label: "Sync Now",
+      icon: "bolt",
+      disabled: busy || syncing,
+      onclick: () => handleSync(rule),
+    },
+    {
+      id: "toggle",
+      label: rule.enabled ? "Pause Rule" : "Enable Rule",
+      icon: rule.enabled ? "lock" : "unlock",
+      disabled: busy,
+      onclick: () => handleToggle(rule, !rule.enabled),
+    },
+    {
+      id: "edit",
+      label: "Edit",
+      icon: "edit",
+      disabled: busy || syncing,
+      onclick: () => openEdit(rule),
+    },
+    {
+      id: "delete",
+      label: "Delete Rule",
+      icon: "trash",
+      danger: true,
+      disabled: busy || syncing,
+      dividerBefore: true,
+      onclick: () => handleDelete(rule),
+    },
+  ];
 }
 </script>
 
@@ -379,45 +445,67 @@ async function handleDelete(rule) {
       aria-label="DDNS rules"
       class="who-table-region overflow-x-auto rounded-xl border border-border bg-card shadow-panel outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
     >
-      <table class="who-resp-table w-full text-left text-sm">
+      <table class="who-table w-full text-left text-sm">
         <caption class="sr-only">DDNS rules</caption>
         <thead class="border-b border-border bg-sidebar/75 text-xs font-medium text-muted-foreground">
           <tr>
             <th scope="col" class="px-4 py-2.5 font-medium">Domain</th>
-            <th scope="col" class="px-3 py-2.5 font-medium">Provider</th>
-            <th scope="col" class="px-3 py-2.5 font-medium">IAM</th>
-            <th scope="col" class="px-3 py-2.5 font-medium">Type &amp; TTL</th>
-            <th scope="col" class="px-3 py-2.5 font-medium">Enabled</th>
-            <th scope="col" class="px-3 py-2.5 font-medium">Last Delivery</th>
-            <th scope="col" class="px-4 py-2.5 text-right font-medium">Actions</th>
+            <th scope="col" class="who-col-wide w-[112px] px-2 py-2.5 font-medium">Provider</th>
+            <th scope="col" class="w-[15%] px-2 py-2.5 font-medium">IAM</th>
+            <th scope="col" class="who-col-wide w-[152px] px-2 py-2.5 font-medium">Type &amp; TTL</th>
+            <th scope="col" class="who-col-med w-[70px] px-2 py-2.5 font-medium">Enabled</th>
+            <th scope="col" class="w-[154px] px-2.5 py-2.5 font-medium">Last Delivery</th>
+            <th scope="col" class="who-col-actions w-[174px] pl-2 pr-3 py-2.5 text-right font-medium">Actions</th>
           </tr>
         </thead>
-        <tbody class="divide-y divide-border">
+        <tbody>
           {#each paged.items as rule (rule.id)}
             {@const badge = ipVersionBadge(rule.ipVersion)}
             {@const busy = busyId === rule.id}
             {@const syncing = syncingId === rule.id}
-            <tr class="transition-colors hover:bg-muted/35">
-              <th scope="row" class="px-4 py-3 font-normal">
-                <CopyText inline value={rule.domain} label="Copy domain" class="-ms-1.5 font-semibold" />
+            <tr
+              tabindex="0"
+              aria-label="Inspect DDNS rule for {rule.domain}"
+              onclick={() => (selectedId = rule.id)}
+              onkeydown={(e) => handleRowKeydown(e, rule)}
+              class="cursor-pointer transition-colors hover:bg-muted/45 focus-visible:bg-muted/55 focus-visible:outline-none"
+            >
+              <th scope="row" class="who-slot-primary px-4 py-3 font-normal" title={rule.domain}>
+                <div class="flex min-w-0 items-center gap-1">
+                  <span class="min-w-0 truncate font-mono text-xs font-semibold text-foreground">
+                    {rule.domain}
+                  </span>
+                  <CopyText
+                    iconOnly
+                    value={rule.domain}
+                    label="Copy domain"
+                    class="who-copy-trail"
+                  />
+                </div>
               </th>
 
-              <td data-col="Provider" class="px-3 py-3 whitespace-nowrap">
+              <td data-col="Provider" class="who-col-wide px-2 py-3 whitespace-nowrap">
                 <Tag tone="brand">{providerLabel(rule.provider)}</Tag>
               </td>
 
-              <td data-col="IAM" class="px-3 py-3 whitespace-nowrap">
+              <td data-col="IAM" class="who-slot-secondary px-2 py-3" title={rule.iam}>
                 <button
                   type="button"
-                  onclick={() => openRecordDrawer(rule.iam)}
-                  class="inline-flex items-center gap-1 rounded-md border border-border bg-sidebar px-2 py-0.5 font-mono text-xs text-foreground transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring/60"
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    openRecordDrawer(rule.iam);
+                  }}
+                  class="who-iam-wide max-w-full min-w-0 items-center gap-1 rounded-md border border-border bg-sidebar px-2 py-0.5 font-mono text-xs text-foreground transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring/60"
                 >
-                  {rule.iam}
+                  <span class="truncate">{rule.iam}</span>
                 </button>
+                <span class="who-iam-narrow truncate font-mono text-xs text-muted-foreground">
+                  {rule.iam}
+                </span>
               </td>
 
-              <td data-col="Type & TTL" class="px-3 py-3 whitespace-nowrap">
-                <div class="flex flex-wrap items-center gap-1.5">
+              <td data-col="Type & TTL" class="who-col-wide px-2 py-3 whitespace-nowrap">
+                <div class="flex flex-nowrap items-center gap-1.5">
                   <Tag tone={badge.tone}>{badge.label}</Tag>
                   <span class="font-mono text-xs tabular-nums text-muted-foreground">
                     {rule.ttl}s
@@ -425,7 +513,11 @@ async function handleDelete(rule) {
                 </div>
               </td>
 
-              <td data-col="Enabled" class="px-3 py-3 whitespace-nowrap">
+              <td
+                data-col="Enabled"
+                class="who-col-med px-2 py-3 whitespace-nowrap"
+                onclick={(e) => e.stopPropagation()}
+              >
                 <Switch
                   checked={rule.enabled}
                   disabled={busy}
@@ -434,10 +526,13 @@ async function handleDelete(rule) {
                 />
               </td>
 
-              <td data-col="Last Delivery" class="px-3 py-3">
+              <td data-col="Last Delivery" class="who-slot-meta px-2.5 py-3">
                 {#if rule.lastDelivery}
-                  <div class="flex flex-col items-start gap-1">
-                    <div class="flex flex-wrap items-center gap-1.5">
+                  <div class="who-iam-wide min-w-0">
+                    <div
+                      class="flex min-w-0 flex-col items-start gap-0.5"
+                      title={rule.lastDelivery.error || formatDateTime(rule.lastDelivery.createdAt)}
+                    >
                       <Tag
                         tone={rule.lastDelivery.status === "ok" ? "success" : "danger"}
                         dot
@@ -445,26 +540,38 @@ async function handleDelete(rule) {
                       >
                         {deliveryStatusLabel(rule.lastDelivery)}
                       </Tag>
-                      <span
-                        class="text-xs tabular-nums text-muted-foreground"
-                        title={formatDateTime(rule.lastDelivery.createdAt)}
-                      >
+                      <span class="text-xs tabular-nums text-muted-foreground">
                         {formatRelative(rule.lastDelivery.createdAt)}
                       </span>
                     </div>
-                    {#if rule.lastDelivery.error}
-                      <span class="max-w-xs truncate font-mono text-[11px] text-error" title={rule.lastDelivery.error}>
-                        {rule.lastDelivery.error}
-                      </span>
-                    {/if}
+                  </div>
+                  <div class="who-iam-narrow">
+                    <Tag
+                      tone={rule.lastDelivery.status === "ok" ? "success" : "danger"}
+                      dot
+                      class="tabular-nums"
+                    >
+                      {deliveryOutcomeLabel(rule.lastDelivery)}
+                    </Tag>
                   </div>
                 {:else}
-                  <span class="text-xs text-faint-foreground">Never</span>
+                  <div class="who-iam-wide">
+                    <span class="text-xs text-faint-foreground">
+                      {rule.enabled ? "Never" : "Paused"}
+                    </span>
+                  </div>
+                  <div class="who-iam-narrow">
+                    <Tag tone="neutral">{rule.enabled ? "Never" : "Paused"}</Tag>
+                  </div>
                 {/if}
               </td>
 
-              <td data-col="Actions" class="px-4 py-3 text-right whitespace-nowrap">
-                <div class="inline-flex flex-wrap items-center justify-end gap-1">
+              <td
+                data-col="Actions"
+                class="who-slot-trail who-col-actions pl-2 pr-3 py-3 text-right whitespace-nowrap"
+                onclick={(e) => e.stopPropagation()}
+              >
+                <div class="who-actions-desktop">
                   <Button
                     variant="secondary"
                     size="xs"
@@ -484,11 +591,7 @@ async function handleDelete(rule) {
                     size="xs"
                     disabled={busy || syncing}
                     aria-label="Edit {rule.domain}"
-                    onclick={() => {
-                      modalMode = "edit";
-                      modalRule = rule;
-                      modalOpen = true;
-                    }}
+                    onclick={() => openEdit(rule)}
                   >
                     <Icon name="edit" size={12.5} />
                     Edit
@@ -505,6 +608,14 @@ async function handleDelete(rule) {
                   >
                     <Icon name="trash" size={13.5} />
                   </Button>
+                </div>
+
+                <div class="who-actions-compact">
+                  <ActionMenu
+                    label="Actions for {rule.domain}"
+                    disabled={busy}
+                    items={buildCompactMenu(rule, busy, syncing)}
+                  />
                 </div>
               </td>
             </tr>
@@ -526,6 +637,17 @@ async function handleDelete(rule) {
   {/if}
 </div>
 
+<DDNSDrawer
+  rule={selectedRule}
+  busy={selectedRule ? busyId === selectedRule.id : false}
+  syncing={selectedRule ? syncingId === selectedRule.id : false}
+  onclose={() => (selectedId = null)}
+  ontoggle={handleToggle}
+  onsync={handleSync}
+  onedit={openEdit}
+  ondelete={handleDelete}
+/>
+
 <DDNSModal
   bind:open={modalOpen}
   mode={modalMode}
@@ -538,60 +660,3 @@ async function handleDelete(rule) {
     }
   }}
 />
-
-<style>
-  .who-table-region {
-    container-type: inline-size;
-  }
-
-  .who-resp-table {
-    border-collapse: separate;
-    border-spacing: 0;
-  }
-
-  .who-resp-table thead {
-    position: sticky;
-    inset-block-start: 0;
-    z-index: 1;
-  }
-
-  @container (width < 680px) {
-    .who-resp-table,
-    .who-resp-table tbody,
-    .who-resp-table tr,
-    .who-resp-table th,
-    .who-resp-table td {
-      display: block;
-    }
-
-    .who-resp-table thead {
-      display: none;
-    }
-
-    .who-resp-table tbody tr {
-      padding-block: 0.35rem;
-    }
-
-    .who-resp-table tbody th {
-      padding-bottom: 0.35rem;
-    }
-
-    .who-resp-table tbody td {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 0.75rem;
-      padding: 0.35rem 1rem;
-      text-align: right;
-    }
-
-    .who-resp-table tbody td::before {
-      content: attr(data-col);
-      font-size: 0.72rem;
-      font-weight: 500;
-      color: var(--muted-foreground);
-      text-align: left;
-      flex-shrink: 0;
-    }
-  }
-</style>

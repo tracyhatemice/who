@@ -1,5 +1,6 @@
 <script>
 import { untrack } from "svelte";
+import ActionMenu from "../components/ActionMenu.svelte";
 import Button from "../components/Button.svelte";
 import CopyText from "../components/CopyText.svelte";
 import Empty from "../components/Empty.svelte";
@@ -18,6 +19,7 @@ import {
 } from "../lib/api.js";
 import { matchesClientFilters } from "../lib/filterQuery.js";
 import {
+  deliveryOutcomeLabel,
   deliveryStatusLabel,
   formatDateTime,
   formatDurationMs,
@@ -30,6 +32,7 @@ import {
   openRecordDrawer,
 } from "../lib/state.svelte.js";
 import { confirmDialog, toast } from "../lib/toast.svelte.js";
+import WebhookDrawer from "./WebhookDrawer.svelte";
 import WebhookModal from "./WebhookModal.svelte";
 
 const FILTER_SCHEMA = [
@@ -87,10 +90,15 @@ let pageSize = $state(25);
 
 let busyId = $state(null);
 let testingId = $state(null);
+let selectedId = $state(null);
 
 let modalOpen = $state(false);
 let modalMode = $state("create");
 let modalItem = $state(null);
+
+const selectedWebhook = $derived(
+  webhooks.find((w) => w.id === selectedId) ?? null,
+);
 
 let reqSeq = 0;
 
@@ -103,6 +111,9 @@ async function load(isManual = false) {
     const [whRes, recRes] = await Promise.all([listWebhooks(), listRecords()]);
     if (seq !== reqSeq) return;
     webhooks = whRes?.items ?? [];
+    if (selectedId !== null && !webhooks.some((h) => h.id === selectedId)) {
+      selectedId = null;
+    }
     existingRecords = recRes?.items ?? [];
     loadError = "";
   } catch (err) {
@@ -222,6 +233,7 @@ async function handleDelete(hook) {
   busyId = hook.id;
   try {
     await deleteWebhook(hook.id);
+    if (selectedId === hook.id) selectedId = null;
     toast.success("Deleted webhook", hook.url);
     bumpDataVersion();
   } catch (err) {
@@ -229,6 +241,62 @@ async function handleDelete(hook) {
   } finally {
     busyId = null;
   }
+}
+
+function openEdit(hook) {
+  modalMode = "edit";
+  modalItem = hook;
+  modalOpen = true;
+}
+
+function handleRowKeydown(e, hook) {
+  if (e.target !== e.currentTarget) return;
+  if (e.key === "Enter" || e.key === " ") {
+    e.preventDefault();
+    selectedId = hook.id;
+  }
+}
+
+function buildCompactMenu(hook, busy, testing) {
+  return [
+    {
+      id: "inspect",
+      label: "Inspect Details",
+      icon: "info",
+      disabled: busy,
+      onclick: () => (selectedId = hook.id),
+    },
+    {
+      id: "test",
+      label: "Send Test Request",
+      icon: "bolt",
+      disabled: busy || testing,
+      onclick: () => handleTest(hook),
+    },
+    {
+      id: "toggle",
+      label: hook.enabled ? "Pause Webhook" : "Enable Webhook",
+      icon: hook.enabled ? "lock" : "unlock",
+      disabled: busy,
+      onclick: () => handleToggle(hook, !hook.enabled),
+    },
+    {
+      id: "edit",
+      label: "Edit",
+      icon: "edit",
+      disabled: busy || testing,
+      onclick: () => openEdit(hook),
+    },
+    {
+      id: "delete",
+      label: "Delete Webhook",
+      icon: "trash",
+      danger: true,
+      disabled: busy || testing,
+      dividerBefore: true,
+      onclick: () => handleDelete(hook),
+    },
+  ];
 }
 </script>
 
@@ -313,42 +381,62 @@ async function handleDelete(hook) {
       aria-label="HTTP webhooks"
       class="who-table-region overflow-x-auto rounded-xl border border-border bg-card shadow-panel outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
     >
-      <table class="who-resp-table w-full text-left text-sm">
+      <table class="who-table w-full text-left text-sm">
         <caption class="sr-only">HTTP webhooks</caption>
         <thead class="border-b border-border bg-sidebar/75 text-xs font-medium text-muted-foreground">
           <tr>
             <th scope="col" class="px-4 py-2.5 font-medium">Endpoint</th>
-            <th scope="col" class="px-3 py-2.5 font-medium">IAM</th>
-            <th scope="col" class="px-3 py-2.5 font-medium">Headers</th>
-            <th scope="col" class="px-3 py-2.5 font-medium">Enabled</th>
-            <th scope="col" class="px-3 py-2.5 font-medium">Last Delivery</th>
-            <th scope="col" class="px-4 py-2.5 text-right font-medium">Actions</th>
+            <th scope="col" class="w-[19%] px-2.5 py-2.5 font-medium">IAM</th>
+            <th scope="col" class="who-col-wide w-[92px] px-2.5 py-2.5 font-medium">Headers</th>
+            <th scope="col" class="who-col-med w-[74px] px-2.5 py-2.5 font-medium">Enabled</th>
+            <th scope="col" class="w-[154px] px-2.5 py-2.5 font-medium">Last Delivery</th>
+            <th scope="col" class="who-col-actions w-[176px] pl-2 pr-3 py-2.5 text-right font-medium">Actions</th>
           </tr>
         </thead>
-        <tbody class="divide-y divide-border">
+        <tbody>
           {#each paged.items as hook (hook.id)}
             {@const headerKeys = Object.keys(hook.headers ?? {})}
             {@const busy = busyId === hook.id}
             {@const testing = testingId === hook.id}
-            <tr class="transition-colors hover:bg-muted/35">
-              <th scope="row" class="max-w-md px-4 py-3 font-normal">
-                <div class="flex min-w-0 items-center gap-2">
+            <tr
+              tabindex="0"
+              aria-label="Inspect webhook {hook.method} {hook.url}"
+              onclick={() => (selectedId = hook.id)}
+              onkeydown={(e) => handleRowKeydown(e, hook)}
+              class="cursor-pointer transition-colors hover:bg-muted/45 focus-visible:bg-muted/55 focus-visible:outline-none"
+            >
+              <th scope="row" class="who-slot-primary px-4 py-3 font-normal" title="{hook.method} {hook.url}">
+                <div class="flex min-w-0 flex-nowrap items-center gap-1.5">
                   <Tag tone="brand" class="font-mono">{hook.method}</Tag>
-                  <CopyText inline value={hook.url} label="Copy webhook URL" class="min-w-0" />
+                  <span class="min-w-0 flex-1 truncate font-mono text-xs font-semibold text-foreground">
+                    {hook.url}
+                  </span>
+                  <CopyText
+                    iconOnly
+                    value={hook.url}
+                    label="Copy webhook URL"
+                    class="who-copy-trail"
+                  />
                 </div>
               </th>
 
-              <td data-col="IAM" class="px-3 py-3 whitespace-nowrap">
+              <td data-col="IAM" class="who-slot-secondary px-2.5 py-3" title={hook.iam}>
                 <button
                   type="button"
-                  onclick={() => openRecordDrawer(hook.iam)}
-                  class="inline-flex items-center gap-1 rounded-md border border-border bg-sidebar px-2 py-0.5 font-mono text-xs text-foreground transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring/60"
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    openRecordDrawer(hook.iam);
+                  }}
+                  class="who-iam-wide max-w-full min-w-0 items-center gap-1 rounded-md border border-border bg-sidebar px-2 py-0.5 font-mono text-xs text-foreground transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring/60"
                 >
-                  {hook.iam}
+                  <span class="truncate">{hook.iam}</span>
                 </button>
+                <span class="who-iam-narrow truncate font-mono text-xs text-muted-foreground">
+                  {hook.iam}
+                </span>
               </td>
 
-              <td data-col="Headers" class="px-3 py-3 whitespace-nowrap">
+              <td data-col="Headers" class="who-col-wide px-2.5 py-3 whitespace-nowrap">
                 {#if headerKeys.length > 0}
                   <Tag tone="outline" class="tabular-nums">
                     {headerKeys.length} {headerKeys.length === 1 ? "header" : "headers"}
@@ -358,7 +446,11 @@ async function handleDelete(hook) {
                 {/if}
               </td>
 
-              <td data-col="Enabled" class="px-3 py-3 whitespace-nowrap">
+              <td
+                data-col="Enabled"
+                class="who-col-med px-2.5 py-3 whitespace-nowrap"
+                onclick={(e) => e.stopPropagation()}
+              >
                 <Switch
                   checked={hook.enabled}
                   disabled={busy}
@@ -367,10 +459,13 @@ async function handleDelete(hook) {
                 />
               </td>
 
-              <td data-col="Last Delivery" class="px-3 py-3">
+              <td data-col="Last Delivery" class="who-slot-meta px-2.5 py-3">
                 {#if hook.lastDelivery}
-                  <div class="flex flex-col items-start gap-1">
-                    <div class="flex flex-wrap items-center gap-1.5">
+                  <div class="who-iam-wide min-w-0">
+                    <div
+                      class="flex min-w-0 flex-col items-start gap-0.5"
+                      title={hook.lastDelivery.error || formatDateTime(hook.lastDelivery.createdAt)}
+                    >
                       <Tag
                         tone={hook.lastDelivery.status === "ok" ? "success" : "danger"}
                         dot
@@ -378,26 +473,38 @@ async function handleDelete(hook) {
                       >
                         {deliveryStatusLabel(hook.lastDelivery)}
                       </Tag>
-                      <span
-                        class="text-xs tabular-nums text-muted-foreground"
-                        title={formatDateTime(hook.lastDelivery.createdAt)}
-                      >
+                      <span class="text-xs tabular-nums text-muted-foreground">
                         {formatRelative(hook.lastDelivery.createdAt)}
                       </span>
                     </div>
-                    {#if hook.lastDelivery.error}
-                      <span class="max-w-xs truncate font-mono text-[11px] text-error" title={hook.lastDelivery.error}>
-                        {hook.lastDelivery.error}
-                      </span>
-                    {/if}
+                  </div>
+                  <div class="who-iam-narrow">
+                    <Tag
+                      tone={hook.lastDelivery.status === "ok" ? "success" : "danger"}
+                      dot
+                      class="tabular-nums"
+                    >
+                      {deliveryOutcomeLabel(hook.lastDelivery)}
+                    </Tag>
                   </div>
                 {:else}
-                  <span class="text-xs text-faint-foreground">Never</span>
+                  <div class="who-iam-wide">
+                    <span class="text-xs text-faint-foreground">
+                      {hook.enabled ? "Never" : "Paused"}
+                    </span>
+                  </div>
+                  <div class="who-iam-narrow">
+                    <Tag tone="neutral">{hook.enabled ? "Never" : "Paused"}</Tag>
+                  </div>
                 {/if}
               </td>
 
-              <td data-col="Actions" class="px-4 py-3 text-right whitespace-nowrap">
-                <div class="inline-flex flex-wrap items-center justify-end gap-1">
+              <td
+                data-col="Actions"
+                class="who-slot-trail who-col-actions pl-2 pr-3 py-3 text-right whitespace-nowrap"
+                onclick={(e) => e.stopPropagation()}
+              >
+                <div class="who-actions-desktop">
                   <Button
                     variant="secondary"
                     size="xs"
@@ -417,11 +524,7 @@ async function handleDelete(hook) {
                     size="xs"
                     disabled={busy || testing}
                     aria-label="Edit {hook.url}"
-                    onclick={() => {
-                      modalMode = "edit";
-                      modalItem = hook;
-                      modalOpen = true;
-                    }}
+                    onclick={() => openEdit(hook)}
                   >
                     <Icon name="edit" size={12.5} />
                     Edit
@@ -438,6 +541,14 @@ async function handleDelete(hook) {
                   >
                     <Icon name="trash" size={13.5} />
                   </Button>
+                </div>
+
+                <div class="who-actions-compact">
+                  <ActionMenu
+                    label="Actions for {hook.url}"
+                    disabled={busy}
+                    items={buildCompactMenu(hook, busy, testing)}
+                  />
                 </div>
               </td>
             </tr>
@@ -459,66 +570,20 @@ async function handleDelete(hook) {
   {/if}
 </div>
 
+<WebhookDrawer
+  webhook={selectedWebhook}
+  busy={selectedWebhook ? busyId === selectedWebhook.id : false}
+  testing={selectedWebhook ? testingId === selectedWebhook.id : false}
+  onclose={() => (selectedId = null)}
+  ontoggle={handleToggle}
+  ontest={handleTest}
+  onedit={openEdit}
+  ondelete={handleDelete}
+/>
+
 <WebhookModal
   bind:open={modalOpen}
   mode={modalMode}
   webhook={modalItem}
   {existingRecords}
 />
-
-<style>
-  .who-table-region {
-    container-type: inline-size;
-  }
-
-  .who-resp-table {
-    border-collapse: separate;
-    border-spacing: 0;
-  }
-
-  .who-resp-table thead {
-    position: sticky;
-    inset-block-start: 0;
-    z-index: 1;
-  }
-
-  @container (width < 680px) {
-    .who-resp-table,
-    .who-resp-table tbody,
-    .who-resp-table tr,
-    .who-resp-table th,
-    .who-resp-table td {
-      display: block;
-    }
-
-    .who-resp-table thead {
-      display: none;
-    }
-
-    .who-resp-table tbody tr {
-      padding-block: 0.35rem;
-    }
-
-    .who-resp-table tbody th {
-      padding-bottom: 0.35rem;
-    }
-
-    .who-resp-table tbody td {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 0.75rem;
-      padding: 0.35rem 1rem;
-      text-align: right;
-    }
-
-    .who-resp-table tbody td::before {
-      content: attr(data-col);
-      font-size: 0.72rem;
-      font-weight: 500;
-      color: var(--muted-foreground);
-      text-align: left;
-      flex-shrink: 0;
-    }
-  }
-</style>

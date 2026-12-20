@@ -420,19 +420,19 @@ const topSections = $derived(
         ? 'opacity-65'
         : ''}"
     >
-      <table class="who-resp-table w-full text-left text-sm">
+      <table class="who-table w-full text-left text-sm">
         <caption class="sr-only">IP history entries</caption>
         <thead class="border-b border-border bg-sidebar/75 text-xs font-medium text-muted-foreground">
           <tr>
-            <th scope="col" class="px-4 py-2.5 font-medium">IAM</th>
-            <th scope="col" class="px-3 py-2.5 font-medium">Transition</th>
-            <th scope="col" class="px-3 py-2.5 font-medium">Source</th>
-            <th scope="col" class="px-3 py-2.5 font-medium">Deliveries</th>
-            <th scope="col" class="px-3 py-2.5 font-medium">Client IP</th>
-            <th scope="col" class="px-4 py-2.5 text-right font-medium">Timestamp</th>
+            <th scope="col" class="w-[17%] px-4 py-2.5 font-medium">IAM</th>
+            <th scope="col" class="px-2.5 py-2.5 font-medium">Transition</th>
+            <th scope="col" class="who-col-wide w-[76px] px-2.5 py-2.5 font-medium">Source</th>
+            <th scope="col" class="who-col-med w-[176px] px-2.5 py-2.5 font-medium">Deliveries</th>
+            <th scope="col" class="who-col-wide w-[14%] px-2.5 py-2.5 font-medium">Client IP</th>
+            <th scope="col" class="who-col-time w-[158px] pl-2 pr-4 py-2.5 text-right font-medium">Timestamp</th>
           </tr>
         </thead>
-        <tbody class="divide-y divide-border">
+        <tbody>
           {#each items as row (row.id)}
             {@const errCount = (row.deliveries ?? []).filter((d) => d.status === "error").length}
             {@const okCount = (row.deliveries ?? []).filter((d) => d.status === "ok").length}
@@ -443,31 +443,35 @@ const topSections = $derived(
               onkeydown={(e) => handleRowKeydown(e, row)}
               class="cursor-pointer transition-colors hover:bg-muted/45 focus-visible:bg-muted/55 focus-visible:outline-none"
             >
-              <th scope="row" class="px-4 py-3 font-normal whitespace-nowrap">
-                <code class="font-mono text-xs font-semibold text-foreground">
+              <th scope="row" class="who-slot-primary px-4 py-3 font-normal" title={row.iam}>
+                <code class="block truncate font-mono text-xs font-semibold text-foreground">
                   {row.iam}
                 </code>
               </th>
 
-              <td data-col="Transition" class="px-3 py-3">
-                <div class="who-transition inline-flex min-w-0 flex-wrap items-center gap-1.5 font-mono text-xs tabular-nums">
-                  <span class="rounded bg-muted px-1.5 py-0.5 break-all text-muted-foreground">
+              <td
+                data-col="Transition"
+                class="who-slot-secondary px-2.5 py-3"
+                title="{row.oldIp || 'unset'} → {row.newIp || 'cleared'}"
+              >
+                <div class="flex min-w-0 flex-nowrap items-center gap-1.5 font-mono text-xs tabular-nums">
+                  <span class="{row.oldIp ? 'max-w-[46%]' : 'shrink-0'} min-w-0 truncate rounded bg-muted px-1.5 py-0.5 text-muted-foreground">
                     {row.oldIp || "unset"}
                   </span>
                   <Icon name="arrow-right" size={12} class="shrink-0 text-faint-foreground" />
-                  <span class="rounded bg-sidebar px-1.5 py-0.5 font-semibold break-all text-foreground ring-1 ring-inset ring-border">
+                  <span class="min-w-0 truncate rounded bg-sidebar px-1.5 py-0.5 font-semibold text-foreground ring-1 ring-inset ring-border">
                     {row.newIp || "cleared"}
                   </span>
                 </div>
               </td>
 
-              <td data-col="Source" class="px-3 py-3 whitespace-nowrap">
+              <td data-col="Source" class="who-col-wide who-slot-trail px-2.5 py-3 whitespace-nowrap">
                 <Tag tone={sourceTone(row.source)}>{row.source || "iam"}</Tag>
               </td>
 
-              <td data-col="Deliveries" class="px-3 py-3 whitespace-nowrap">
+              <td data-col="Deliveries" class="who-col-med px-2.5 py-3 whitespace-nowrap">
                 {#if errCount > 0 || okCount > 0}
-                  <div class="inline-flex flex-wrap items-center justify-end gap-1">
+                  <div class="flex flex-nowrap items-center gap-1">
                     {#if errCount > 0}
                       <Tag tone="danger" dot class="tabular-nums">{errCount} failed</Tag>
                     {/if}
@@ -480,9 +484,9 @@ const topSections = $derived(
                 {/if}
               </td>
 
-              <td data-col="Client IP" class="px-3 py-3 whitespace-nowrap">
+              <td data-col="Client IP" class="who-col-wide px-2.5 py-3" title={row.clientIp || undefined}>
                 {#if row.clientIp}
-                  <code class="font-mono text-xs tabular-nums text-muted-foreground">
+                  <code class="block truncate font-mono text-xs tabular-nums text-muted-foreground">
                     {row.clientIp}
                   </code>
                 {:else}
@@ -492,14 +496,16 @@ const topSections = $derived(
 
               <td
                 data-col="Timestamp"
-                class="px-4 py-3 text-right whitespace-nowrap tabular-nums"
+                class="who-slot-meta who-col-time pl-2 pr-4 py-3 text-right tabular-nums"
                 title={formatDateTime(row.createdAt)}
               >
-                <div class="text-xs text-foreground">
-                  {formatRelative(row.createdAt)}
-                </div>
-                <div class="font-mono text-[10.5px] text-faint-foreground">
-                  {formatDateTime(row.createdAt)}
+                <div class="who-time-cell">
+                  <span class="text-xs text-foreground">
+                    {formatRelative(row.createdAt)}
+                  </span>
+                  <span class="who-time-exact font-mono text-[10.5px] text-faint-foreground">
+                    {formatDateTime(row.createdAt)}
+                  </span>
                 </div>
               </td>
             </tr>
@@ -520,64 +526,3 @@ const topSections = $derived(
     />
   {/if}
 </div>
-
-<style>
-  .who-table-region {
-    container-type: inline-size;
-  }
-
-  .who-resp-table {
-    border-collapse: separate;
-    border-spacing: 0;
-  }
-
-  .who-resp-table thead {
-    position: sticky;
-    inset-block-start: 0;
-    z-index: 1;
-  }
-
-  @container (width < 680px) {
-    .who-resp-table,
-    .who-resp-table tbody,
-    .who-resp-table tr,
-    .who-resp-table th,
-    .who-resp-table td {
-      display: block;
-    }
-
-    .who-resp-table thead {
-      display: none;
-    }
-
-    .who-resp-table tbody tr {
-      padding-block: 0.35rem;
-    }
-
-    .who-resp-table tbody th {
-      padding-bottom: 0.35rem;
-    }
-
-    .who-resp-table tbody td {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 0.75rem;
-      padding: 0.35rem 1rem;
-      text-align: right;
-    }
-
-    .who-resp-table tbody td::before {
-      content: attr(data-col);
-      font-size: 0.72rem;
-      font-weight: 500;
-      color: var(--muted-foreground);
-      text-align: left;
-      flex-shrink: 0;
-    }
-
-    .who-transition {
-      justify-content: flex-end;
-    }
-  }
-</style>

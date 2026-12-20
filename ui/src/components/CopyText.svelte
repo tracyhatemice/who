@@ -1,4 +1,5 @@
 <script>
+import { copyToClipboard } from "../lib/clipboard.js";
 import { toast } from "../lib/toast.svelte.js";
 import Icon from "./Icon.svelte";
 
@@ -6,6 +7,8 @@ let {
   value = "",
   label = "Copy to clipboard",
   inline = false,
+  iconOnly = false,
+  wrap = false,
   secret = false,
   class: className = "",
 } = $props();
@@ -17,18 +20,8 @@ async function copy(e) {
   e.stopPropagation();
   if (!value) return;
   try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(value);
-    } else {
-      const ta = document.createElement("textarea");
-      ta.value = value;
-      ta.style.position = "fixed";
-      ta.style.opacity = "0";
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand("copy");
-      ta.remove();
-    }
+    const ok = await copyToClipboard(value);
+    if (!ok) return;
     copied = true;
     clearTimeout(timer);
     timer = setTimeout(() => {
@@ -40,7 +33,21 @@ async function copy(e) {
 }
 </script>
 
-{#if inline}
+{#if iconOnly}
+  <button
+    type="button"
+    onclick={copy}
+    title={copied ? "Copied!" : label}
+    aria-label={copied ? "Copied" : `${label}: ${value}`}
+    class="grid size-6 shrink-0 place-items-center rounded-md text-faint-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 {className}"
+  >
+    <Icon
+      name={copied ? "check" : "copy"}
+      size={12.5}
+      class={copied ? "text-success" : ""}
+    />
+  </button>
+{:else if inline}
   <button
     type="button"
     onclick={copy}
@@ -57,10 +64,10 @@ async function copy(e) {
   </button>
 {:else}
   <div
-    class="flex h-9 w-full min-w-0 items-center gap-2 rounded-[10px] border border-border bg-muted/65 pr-1 pl-3 {className}"
+    class="flex {wrap ? 'min-h-9 items-start py-1.5' : 'h-9 items-center'} w-full min-w-0 gap-2 rounded-[10px] border border-border bg-muted/65 pr-1 pl-3 {className}"
   >
     <code
-      class="min-w-0 flex-1 truncate font-mono text-xs tabular-nums text-foreground {secret
+      class="min-w-0 flex-1 {wrap ? 'py-0.5 leading-relaxed break-all whitespace-pre-wrap' : 'truncate'} font-mono text-xs tabular-nums text-foreground {secret
         ? 'blur-[3px] transition-[filter] duration-150 hover:blur-none focus-within:blur-none'
         : ''}"
     >

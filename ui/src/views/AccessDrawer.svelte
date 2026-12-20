@@ -108,7 +108,7 @@ function inspectIamRecord() {
           <span class="text-[11px] font-medium tracking-wide text-faint-foreground uppercase">
             Request Path
           </span>
-          <CopyText value={`${entry.method} ${entry.path}`} label="Copy request path" />
+          <CopyText wrap value={`${entry.method} ${entry.path}`} label="Copy request path" />
         </div>
       </section>
 
@@ -123,7 +123,7 @@ function inspectIamRecord() {
             <div class="flex flex-col gap-1">
               <dt class="text-xs font-medium text-muted-foreground">IAM Name</dt>
               <dd class="flex items-center gap-2">
-                <CopyText value={entry.iam} label="Copy IAM name" />
+                <CopyText wrap value={entry.iam} label="Copy IAM name" />
               </dd>
             </div>
           {/if}
@@ -132,7 +132,7 @@ function inspectIamRecord() {
             <dt class="text-xs font-medium text-muted-foreground">Detected Client IP</dt>
             <dd>
               {#if entry.clientIp}
-                <CopyText value={entry.clientIp} label="Copy client IP" />
+                <CopyText wrap value={entry.clientIp} label="Copy client IP" />
               {:else}
                 <span class="text-xs text-faint-foreground">—</span>
               {/if}
@@ -146,7 +146,7 @@ function inspectIamRecord() {
             <dd class="flex flex-col gap-1.5">
               {#if resultIps.length > 0}
                 {#each resultIps as addr, idx (`${idx}:${addr}`)}
-                  <CopyText value={addr} label="Copy result IP" />
+                  <CopyText wrap value={addr} label="Copy result IP" />
                 {/each}
               {:else}
                 <span class="rounded-lg border border-dashed border-border px-3 py-2 text-xs text-muted-foreground">
