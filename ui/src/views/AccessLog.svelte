@@ -491,20 +491,20 @@ function handleRowKeydown(e, row) {
         ? 'opacity-65'
         : ''}"
     >
-      <table class="who-resp-table w-full text-left text-sm">
+      <table class="who-table w-full text-left text-sm">
         <caption class="sr-only">HTTP access log entries</caption>
         <thead class="border-b border-border bg-sidebar/75 text-xs font-medium text-muted-foreground">
           <tr>
             <th scope="col" class="px-4 py-2.5 font-medium">Endpoint</th>
-            <th scope="col" class="px-3 py-2.5 font-medium">IAM</th>
-            <th scope="col" class="px-3 py-2.5 font-medium">Client IP</th>
-            <th scope="col" class="px-3 py-2.5 font-medium">Result IP</th>
-            <th scope="col" class="px-3 py-2.5 font-medium">Status</th>
-            <th scope="col" class="px-3 py-2.5 font-medium">Latency</th>
-            <th scope="col" class="px-4 py-2.5 text-right font-medium">Time</th>
+            <th scope="col" class="who-col-med w-[15%] px-2.5 py-2.5 font-medium">IAM</th>
+            <th scope="col" class="who-col-wide w-[15%] px-2.5 py-2.5 font-medium">Client IP</th>
+            <th scope="col" class="who-col-med w-[15%] px-2.5 py-2.5 font-medium">Result IP</th>
+            <th scope="col" class="w-[64px] px-2.5 py-2.5 font-medium">Status</th>
+            <th scope="col" class="who-col-wide w-[70px] px-2.5 py-2.5 font-medium">Latency</th>
+            <th scope="col" class="who-col-time w-[158px] pl-2 pr-4 py-2.5 text-right font-medium">Time</th>
           </tr>
         </thead>
-        <tbody class="divide-y divide-border">
+        <tbody>
           {#each items as row (row.id)}
             {@const parsedResults = parseResultIps(row.resultIp)}
             {@const firstResultIp = parsedResults[0] ?? ""}
@@ -516,38 +516,50 @@ function handleRowKeydown(e, row) {
               onkeydown={(e) => handleRowKeydown(e, row)}
               class="cursor-pointer transition-colors hover:bg-muted/45 focus-visible:bg-muted/55 focus-visible:outline-none"
             >
-              <th scope="row" class="max-w-xs px-4 py-2.5 font-normal">
-                <div class="flex flex-wrap items-center gap-1.5">
-                  <span class="font-mono text-[11px] font-semibold text-muted-foreground">
+              <th
+                scope="row"
+                class="who-slot-primary px-4 py-2.5 font-normal"
+                title="{row.method} {row.path}"
+              >
+                <div class="flex min-w-0 flex-nowrap items-center gap-1.5">
+                  <span class="shrink-0 font-mono text-[11px] font-semibold text-muted-foreground">
                     {row.method}
                   </span>
-                  <code class="truncate font-mono text-xs font-medium text-foreground">
+                  <code class="min-w-0 flex-1 truncate font-mono text-xs font-medium text-foreground">
                     {row.path}
                   </code>
                   {#if row.changed}
-                    <Tag tone="brand" dot>IP Changed</Tag>
+                    <Tag tone="brand" dot>Changed</Tag>
                   {/if}
                 </div>
               </th>
 
-              <td data-col="IAM" class="px-3 py-2.5 whitespace-nowrap">
+              <td data-col="IAM" class="who-col-med px-2.5 py-2.5" title={row.iam || undefined}>
                 {#if row.iam}
-                  <code class="font-mono text-xs text-foreground">{row.iam}</code>
+                  <code class="block truncate font-mono text-xs text-foreground">{row.iam}</code>
                 {:else}
                   <span class="text-xs text-faint-foreground">—</span>
                 {/if}
               </td>
 
-              <td data-col="Client IP" class="px-3 py-2.5 whitespace-nowrap">
-                <code class="font-mono text-xs tabular-nums text-muted-foreground">
+              <td
+                data-col="Client IP"
+                class="who-col-wide who-slot-secondary px-2.5 py-2.5"
+                title={row.clientIp || undefined}
+              >
+                <code class="block truncate font-mono text-xs tabular-nums text-muted-foreground">
                   {row.clientIp || "—"}
                 </code>
               </td>
 
-              <td data-col="Result IP" class="px-3 py-2.5 whitespace-nowrap">
+              <td
+                data-col="Result IP"
+                class="who-col-med px-2.5 py-2.5"
+                title={parsedResults.length ? parsedResults.join(", ") : undefined}
+              >
                 {#if firstResultIp}
-                  <div class="inline-flex items-center gap-1">
-                    <code class="font-mono text-xs tabular-nums text-foreground">
+                  <div class="flex min-w-0 flex-nowrap items-center gap-1">
+                    <code class="min-w-0 truncate font-mono text-xs tabular-nums text-foreground">
                       {firstResultIp}
                     </code>
                     {#if extraResultCount > 0}
@@ -561,13 +573,13 @@ function handleRowKeydown(e, row) {
                 {/if}
               </td>
 
-              <td data-col="Status" class="px-3 py-2.5 whitespace-nowrap">
+              <td data-col="Status" class="who-slot-trail px-2.5 py-2.5 whitespace-nowrap">
                 <Tag tone={statusTone(row.statusCode)} class="font-mono tabular-nums">
                   {row.statusCode}
                 </Tag>
               </td>
 
-              <td data-col="Latency" class="px-3 py-2.5 whitespace-nowrap">
+              <td data-col="Latency" class="who-col-wide px-2.5 py-2.5 whitespace-nowrap">
                 <span class="font-mono text-xs tabular-nums text-muted-foreground">
                   {formatDurationUs(row.durationUs)}
                 </span>
@@ -575,14 +587,16 @@ function handleRowKeydown(e, row) {
 
               <td
                 data-col="Time"
-                class="px-4 py-2.5 text-right whitespace-nowrap tabular-nums"
+                class="who-slot-meta who-col-time pl-2 pr-4 py-2.5 text-right tabular-nums"
                 title={formatDateTime(row.createdAt)}
               >
-                <div class="text-xs text-foreground">
-                  {formatRelative(row.createdAt)}
-                </div>
-                <div class="font-mono text-[10.5px] text-faint-foreground">
-                  {formatDateTime(row.createdAt)}
+                <div class="who-time-cell">
+                  <span class="text-xs text-foreground">
+                    {formatRelative(row.createdAt)}
+                  </span>
+                  <span class="who-time-exact font-mono text-[10.5px] text-faint-foreground">
+                    {formatDateTime(row.createdAt)}
+                  </span>
                 </div>
               </td>
             </tr>
@@ -608,60 +622,3 @@ function handleRowKeydown(e, row) {
   entry={selectedEntry}
   onclose={() => (selectedEntry = null)}
 />
-
-<style>
-  .who-table-region {
-    container-type: inline-size;
-  }
-
-  .who-resp-table {
-    border-collapse: separate;
-    border-spacing: 0;
-  }
-
-  .who-resp-table thead {
-    position: sticky;
-    inset-block-start: 0;
-    z-index: 1;
-  }
-
-  @container (width < 680px) {
-    .who-resp-table,
-    .who-resp-table tbody,
-    .who-resp-table tr,
-    .who-resp-table th,
-    .who-resp-table td {
-      display: block;
-    }
-
-    .who-resp-table thead {
-      display: none;
-    }
-
-    .who-resp-table tbody tr {
-      padding-block: 0.35rem;
-    }
-
-    .who-resp-table tbody th {
-      padding-bottom: 0.35rem;
-    }
-
-    .who-resp-table tbody td {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 0.75rem;
-      padding: 0.35rem 1rem;
-      text-align: right;
-    }
-
-    .who-resp-table tbody td::before {
-      content: attr(data-col);
-      font-size: 0.72rem;
-      font-weight: 500;
-      color: var(--muted-foreground);
-      text-align: left;
-      flex-shrink: 0;
-    }
-  }
-</style>

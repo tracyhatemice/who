@@ -432,20 +432,20 @@ const topSections = $derived(
         ? 'opacity-65'
         : ''}"
     >
-      <table class="who-resp-table w-full text-left text-sm">
+      <table class="who-table w-full text-left text-sm">
         <caption class="sr-only">Delivery log entries</caption>
         <thead class="border-b border-border bg-sidebar/75 text-xs font-medium text-muted-foreground">
           <tr>
-            <th scope="col" class="px-4 py-2.5 font-medium">IAM</th>
-            <th scope="col" class="px-3 py-2.5 font-medium">Kind</th>
-            <th scope="col" class="px-3 py-2.5 font-medium">Target</th>
-            <th scope="col" class="px-3 py-2.5 font-medium">Status</th>
-            <th scope="col" class="px-3 py-2.5 font-medium">Duration</th>
-            <th scope="col" class="px-3 py-2.5 font-medium">Trigger</th>
-            <th scope="col" class="px-4 py-2.5 text-right font-medium">Timestamp</th>
+            <th scope="col" class="w-[17%] px-4 py-2.5 font-medium">IAM</th>
+            <th scope="col" class="who-col-med w-[108px] px-2.5 py-2.5 font-medium">Kind</th>
+            <th scope="col" class="px-2.5 py-2.5 font-medium">Target</th>
+            <th scope="col" class="w-[98px] px-2.5 py-2.5 font-medium">Status</th>
+            <th scope="col" class="who-col-wide w-[70px] px-2.5 py-2.5 font-medium">Duration</th>
+            <th scope="col" class="who-col-wide w-[120px] px-2.5 py-2.5 font-medium">Trigger</th>
+            <th scope="col" class="who-col-time w-[158px] pl-2 pr-4 py-2.5 text-right font-medium">Timestamp</th>
           </tr>
         </thead>
-        <tbody class="divide-y divide-border">
+        <tbody>
           {#each items as row (row.id)}
             <tr
               tabindex="0"
@@ -454,33 +454,33 @@ const topSections = $derived(
               onkeydown={(e) => handleRowKeydown(e, row)}
               class="cursor-pointer transition-colors hover:bg-muted/45 focus-visible:bg-muted/55 focus-visible:outline-none"
             >
-              <th scope="row" class="px-4 py-3 font-normal whitespace-nowrap">
-                <code class="font-mono text-xs font-semibold text-foreground">
+              <th scope="row" class="who-slot-primary px-4 py-3 font-normal" title={row.iam}>
+                <code class="block truncate font-mono text-xs font-semibold text-foreground">
                   {row.iam}
                 </code>
               </th>
 
-              <td data-col="Kind" class="px-3 py-3 whitespace-nowrap">
+              <td data-col="Kind" class="who-col-med px-2.5 py-3 whitespace-nowrap">
                 <span class="inline-flex items-center gap-1.5">
                   <Icon name={deliveryKindIcon(row.kind)} size={13} class="text-muted-foreground" />
                   <Tag tone="neutral">{deliveryKindLabel(row.kind)}</Tag>
                 </span>
               </td>
 
-              <td data-col="Target" class="max-w-xs px-3 py-3">
+              <td data-col="Target" class="who-slot-secondary px-2.5 py-3">
                 <div class="flex min-w-0 flex-col gap-0.5">
-                  <code class="truncate font-mono text-xs text-foreground" title={row.target}>
+                  <code class="block truncate font-mono text-xs text-foreground" title={row.target}>
                     {row.target || "—"}
                   </code>
                   {#if row.error}
-                    <span class="truncate font-mono text-[11px] text-error" title={row.error}>
+                    <span class="who-sub-wide block truncate font-mono text-[11px] text-error" title={row.error}>
                       {row.error}
                     </span>
                   {/if}
                 </div>
               </td>
 
-              <td data-col="Status" class="px-3 py-3 whitespace-nowrap">
+              <td data-col="Status" class="who-slot-trail px-2.5 py-3 whitespace-nowrap">
                 <Tag
                   tone={row.status === "ok" ? "success" : "danger"}
                   dot
@@ -490,13 +490,13 @@ const topSections = $derived(
                 </Tag>
               </td>
 
-              <td data-col="Duration" class="px-3 py-3 whitespace-nowrap">
+              <td data-col="Duration" class="who-col-wide px-2.5 py-3 whitespace-nowrap">
                 <span class="font-mono text-xs tabular-nums text-muted-foreground">
                   {formatDurationMs(row.durationMs)}
                 </span>
               </td>
 
-              <td data-col="Trigger" class="px-3 py-3 whitespace-nowrap">
+              <td data-col="Trigger" class="who-col-wide px-2.5 py-3 whitespace-nowrap">
                 <Tag tone={row.historyId > 0 ? "outline" : "brand"}>
                   {deliveryTriggerLabel(row)}
                 </Tag>
@@ -504,14 +504,16 @@ const topSections = $derived(
 
               <td
                 data-col="Timestamp"
-                class="px-4 py-3 text-right whitespace-nowrap tabular-nums"
+                class="who-slot-meta who-col-time pl-2 pr-4 py-3 text-right tabular-nums"
                 title={formatDateTime(row.createdAt)}
               >
-                <div class="text-xs text-foreground">
-                  {formatRelative(row.createdAt)}
-                </div>
-                <div class="font-mono text-[10.5px] text-faint-foreground">
-                  {formatDateTime(row.createdAt)}
+                <div class="who-time-cell">
+                  <span class="text-xs text-foreground">
+                    {formatRelative(row.createdAt)}
+                  </span>
+                  <span class="who-time-exact font-mono text-[10.5px] text-faint-foreground">
+                    {formatDateTime(row.createdAt)}
+                  </span>
                 </div>
               </td>
             </tr>
@@ -537,61 +539,3 @@ const topSections = $derived(
   entry={selectedEntry}
   onclose={() => (selectedEntry = null)}
 />
-
-<style>
-  .who-table-region {
-    container-type: inline-size;
-  }
-
-  .who-resp-table {
-    border-collapse: separate;
-    border-spacing: 0;
-  }
-
-  .who-resp-table thead {
-    position: sticky;
-    inset-block-start: 0;
-    z-index: 1;
-  }
-
-  @container (width < 680px) {
-    .who-resp-table,
-    .who-resp-table tbody,
-    .who-resp-table tr,
-    .who-resp-table th,
-    .who-resp-table td {
-      display: block;
-    }
-
-    .who-resp-table thead {
-      display: none;
-    }
-
-    .who-resp-table tbody tr {
-      padding-block: 0.35rem;
-    }
-
-    .who-resp-table tbody th {
-      padding-bottom: 0.35rem;
-    }
-
-    .who-resp-table tbody td {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 0.75rem;
-      max-width: none;
-      padding: 0.35rem 1rem;
-      text-align: right;
-    }
-
-    .who-resp-table tbody td::before {
-      content: attr(data-col);
-      font-size: 0.72rem;
-      font-weight: 500;
-      color: var(--muted-foreground);
-      text-align: left;
-      flex-shrink: 0;
-    }
-  }
-</style>

@@ -260,7 +260,6 @@ test.describe("DDNS, Webhooks, Touch Files CRUD & Live Side Effects", () => {
     await expect(ddnsHistoryItem).toContainText("200 OK");
     await drawer.getByRole("button", { name: "Close drawer" }).click();
     await expect(drawer).toHaveCount(0);
-    await expect(page.locator("dialog.who-drawer")).toBeHidden();
 
     // Edit DDNS TTL to 300 and trigger Sync
     await ddnsRow.getByRole("button", { name: `Edit ${DDNS_DOMAIN}` }).click();
@@ -408,7 +407,6 @@ test.describe("DDNS, Webhooks, Touch Files CRUD & Live Side Effects", () => {
     await expect(hookHistoryItem).toContainText("200 OK");
     await drawer.getByRole("button", { name: "Close drawer" }).click();
     await expect(drawer).toHaveCount(0);
-    await expect(page.locator("dialog.who-drawer")).toBeHidden();
 
     // Exercise row Test button
     await resetMockSink();

@@ -442,3 +442,200 @@ dialog.who-dialog[open]:where(:not([data-closing]))::backdrop {
     margin: 0;
   }
 }
+
+/* ============================================================================
+   Centralized 3-Tier Responsive Table System
+   Wide (>= 920px, or >= 640px for .who-table-region-compact): full fixed table
+   Medium (640px..919px): reduced-column fixed table + compact ActionMenu
+   Narrow (< 640px): uniform 2-line CSS Grid row (primary / trail / secondary / meta)
+   ============================================================================ */
+.who-table-region {
+  container: who-table / inline-size;
+}
+
+.who-table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+.who-table thead th {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.who-table tbody th,
+.who-table tbody td {
+  vertical-align: middle;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.who-table tbody tr:where(:not(:last-child)) > :is(th, td) {
+  border-bottom: 1px solid var(--border);
+}
+
+.who-actions-desktop {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.25rem;
+}
+
+.who-actions-compact {
+  display: none;
+}
+
+.who-copy-trail {
+  display: inline-grid;
+}
+
+.who-iam-wide {
+  display: inline-flex;
+}
+
+.who-iam-narrow {
+  display: none;
+}
+
+.who-time-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  line-height: 1.25;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.who-time-cell-start {
+  align-items: flex-start;
+}
+
+@container who-table (width < 920px) {
+  :where(.who-table-region:not(.who-table-region-compact)) .who-col-wide {
+    display: none;
+  }
+
+  :where(.who-table-region:not(.who-table-region-compact)) .who-actions-desktop {
+    display: none;
+  }
+
+  :where(.who-table-region:not(.who-table-region-compact)) .who-actions-compact {
+    display: inline-flex;
+  }
+
+  :where(.who-table-region:not(.who-table-region-compact)) .who-time-exact {
+    display: none;
+  }
+
+  :where(.who-table-region:not(.who-table-region-compact)) .who-col-actions {
+    width: 56px;
+  }
+
+  :where(.who-table-region:not(.who-table-region-compact)) thead th.who-col-actions {
+    color: transparent;
+  }
+
+  :where(.who-table-region:not(.who-table-region-compact)) .who-col-time {
+    width: 102px;
+  }
+}
+
+@container who-table (width < 640px) {
+  .who-table thead {
+    display: none;
+  }
+
+  .who-table,
+  .who-table tbody {
+    display: block;
+  }
+
+  .who-table tbody tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "primary trail"
+      "secondary meta";
+    align-items: center;
+    column-gap: 0.75rem;
+    row-gap: 0.25rem;
+    padding: 0.625rem 0.875rem;
+  }
+
+  .who-table tbody tr:not(:last-child) {
+    border-bottom: 1px solid var(--border);
+  }
+
+  .who-table tbody tr > :is(th, td) {
+    border-bottom: 0;
+    padding: 0;
+    width: auto;
+  }
+
+  .who-table .who-col-wide,
+  .who-table .who-col-med,
+  .who-table .who-actions-desktop,
+  .who-table .who-time-exact,
+  .who-table .who-sub-wide,
+  .who-table .who-copy-trail,
+  .who-table .who-iam-wide {
+    display: none;
+  }
+
+  .who-table .who-actions-compact {
+    display: inline-flex;
+  }
+
+  .who-table .who-iam-narrow {
+    display: block;
+  }
+
+  .who-table tbody .who-slot-primary {
+    display: block;
+    grid-area: primary;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .who-table tbody .who-slot-trail {
+    display: flex;
+    grid-area: trail;
+    justify-self: end;
+    align-items: center;
+  }
+
+  .who-table tbody .who-slot-secondary {
+    display: block;
+    grid-area: secondary;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .who-table tbody .who-slot-meta {
+    display: flex;
+    grid-area: meta;
+    justify-self: end;
+    align-items: center;
+    text-align: right;
+    white-space: nowrap;
+  }
+
+  .who-table-region .who-table tbody .who-col-wide.who-slot-secondary {
+    display: block;
+  }
+
+  .who-table-region .who-table tbody .who-col-wide.who-slot-trail {
+    display: flex;
+  }
+
+  .who-table .who-slot-meta .who-time-cell {
+    align-items: flex-end;
+  }
+
+  .who-table .who-copy-inline-nudge {
+    margin-inline-start: 0;
+  }
+}

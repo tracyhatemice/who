@@ -21,6 +21,7 @@ import CopyText from "../components/CopyText.svelte";
 import Drawer from "../components/Drawer.svelte";
 import Icon from "../components/Icon.svelte";
 import Tag from "../components/Tag.svelte";
+import { copyToClipboard } from "../lib/clipboard.js";
 import {
   deliveryKindLabel,
   deliveryOutcomeLabel,
@@ -74,18 +75,8 @@ async function copyError() {
   const value = entry?.error;
   if (!value) return;
   try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(value);
-    } else {
-      const ta = document.createElement("textarea");
-      ta.value = value;
-      ta.style.position = "fixed";
-      ta.style.opacity = "0";
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand("copy");
-      ta.remove();
-    }
+    const ok = await copyToClipboard(value);
+    if (!ok) return;
     copiedError = true;
     clearTimeout(copyTimer);
     copyTimer = setTimeout(() => {
@@ -145,7 +136,7 @@ async function copyError() {
             Target
           </span>
           {#if entry.target}
-            <CopyText value={entry.target} label="Copy delivery target" />
+            <CopyText wrap value={entry.target} label="Copy delivery target" />
           {:else}
             <span class="text-xs text-faint-foreground">—</span>
           {/if}
@@ -184,7 +175,7 @@ async function copyError() {
             <div class="flex flex-col gap-1">
               <dt class="text-xs font-medium text-muted-foreground">IAM Name</dt>
               <dd>
-                <CopyText value={entry.iam} label="Copy IAM name" />
+                <CopyText wrap value={entry.iam} label="Copy IAM name" />
               </dd>
             </div>
           {/if}

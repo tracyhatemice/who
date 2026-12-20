@@ -339,6 +339,71 @@ function buildRowMenuItems(r, busy) {
   return items;
 }
 
+function buildCompactRowMenuItems(r, busy, syncDisabled) {
+  const items = [
+    {
+      id: "history",
+      label: "Inspect History",
+      icon: "history",
+      disabled: busy,
+      onclick: () => openRecordDrawer(r.iam),
+    },
+    {
+      id: "sync",
+      label: "Sync Side Effects",
+      icon: "bolt",
+      disabled: syncDisabled,
+      onclick: () => handleSync(null, r),
+    },
+    {
+      id: "edit",
+      label: r.ephemeral ? "Persist & Edit" : "Edit",
+      icon: "edit",
+      disabled: busy,
+      onclick: () => onopenmodal?.(r.ephemeral ? "create" : "edit", r, records),
+    },
+  ];
+  if (r.ephemeral) {
+    items.push({
+      id: "persist",
+      label: "Persist to SQLite",
+      icon: "persist",
+      disabled: busy,
+      dividerBefore: true,
+      onclick: () => handlePersist(null, r),
+    });
+  } else if (!r.isAlias) {
+    items.push({
+      id: "token",
+      label: r.hasToken ? "Rotate Token" : "Add Token",
+      icon: "key",
+      disabled: busy,
+      dividerBefore: true,
+      onclick: () => handleRotateToken(null, r),
+    });
+    if (r.hasToken) {
+      items.push({
+        id: "clear-token",
+        label: "Clear Token",
+        icon: "unlock",
+        danger: true,
+        disabled: busy,
+        onclick: () => handleClearToken(null, r),
+      });
+    }
+  }
+  items.push({
+    id: "delete",
+    label: "Delete",
+    icon: "trash",
+    danger: true,
+    disabled: busy,
+    dividerBefore: true,
+    onclick: () => handleDelete(null, r),
+  });
+  return items;
+}
+
 function syncTooltip(r) {
   if (r.isAlias) return "Aliases cannot be synced directly — sync member records instead";
   if (r.ephemeral) return "Persist this ephemeral record before syncing side effects";
@@ -444,25 +509,32 @@ function handleRowKeydown(e, iam) {
       aria-label="IAM records and aliases"
       class="who-table-region overflow-x-auto rounded-xl border border-border bg-card shadow-panel outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
     >
-      <table class="who-resp-table w-full text-left text-sm">
+      <table class="who-table w-full text-left text-sm">
         <caption class="sr-only">IAM records and aliases</caption>
         <thead class="border-b border-border bg-sidebar/75 text-xs font-medium text-muted-foreground">
           <tr>
             <th scope="col" class="px-4 py-2.5 font-medium">IAM Name</th>
-            <th scope="col" class="px-3 py-2.5 font-medium">State &amp; Type</th>
-            <th scope="col" class="px-3 py-2.5 font-medium">Current IP(s)</th>
-            <th scope="col" class="px-3 py-2.5 font-medium">Last Change</th>
-            <th scope="col" class="px-3 py-2.5 font-medium">Side Effects</th>
-            <th scope="col" class="px-3 py-2.5 font-medium">/iam Auth</th>
-            <th scope="col" class="px-4 py-2.5 text-right font-medium">Actions</th>
+            <th scope="col" class="who-col-med w-[138px] px-2.5 py-2.5 font-medium">State &amp; Type</th>
+            <th scope="col" class="w-[18%] px-2.5 py-2.5 font-medium">Current IP(s)</th>
+            <th scope="col" class="who-col-time w-[152px] px-2.5 py-2.5 font-medium">Last Change</th>
+            <th scope="col" class="who-col-wide w-[112px] px-2.5 py-2.5 font-medium">Side Effects</th>
+            <th scope="col" class="who-col-wide w-[82px] px-2.5 py-2.5 font-medium">/iam Auth</th>
+            <th scope="col" class="who-col-actions w-[198px] pl-2 pr-3 py-2.5 text-right font-medium">Actions</th>
           </tr>
         </thead>
-        <tbody class="divide-y divide-border">
+        <tbody>
           {#each paged.items as r (r.iam)}
             {@const totalSideEffects = (r.ddnsCount ?? 0) + (r.webhookCount ?? 0) + (r.touchCount ?? 0)}
             {@const busy = busyIam === r.iam}
             {@const syncing = syncingIam === r.iam}
             {@const syncDisabled = busy || r.isAlias || r.ephemeral || !r.ip}
+            {@const sideEffectsText = [
+              r.ddnsCount ? `${r.ddnsCount} DNS` : "",
+              r.webhookCount ? `${r.webhookCount} Hook` : "",
+              r.touchCount ? `${r.touchCount} Touch` : "",
+            ]
+              .filter(Boolean)
+              .join(" · ")}
             <tr
               tabindex="0"
               aria-label="Inspect history for {r.iam}"
@@ -471,15 +543,15 @@ function handleRowKeydown(e, iam) {
               class="cursor-pointer transition-colors hover:bg-muted/45 focus-visible:bg-muted/55 focus-visible:outline-none"
             >
               <!-- IAM Name (Row Header) -->
-              <th scope="row" class="px-4 py-3 font-normal">
-                <span class="font-mono text-[13px] font-semibold text-foreground">
+              <th scope="row" class="who-slot-primary px-4 py-3 font-normal" title={r.iam}>
+                <span class="block truncate font-mono text-[13px] font-semibold text-foreground">
                   {r.iam}
                 </span>
               </th>
 
               <!-- State & Type Badges -->
-              <td data-col="State & Type" class="px-3 py-3">
-                <div class="flex flex-wrap items-center gap-1">
+              <td data-col="State & Type" class="who-col-med px-2.5 py-3">
+                <div class="flex flex-nowrap items-center gap-1">
                   {#each recordBadges(r) as b (b.label)}
                     <Tag tone={b.tone} dot={Boolean(b.dot)}>{b.label}</Tag>
                   {/each}
@@ -487,15 +559,13 @@ function handleRowKeydown(e, iam) {
               </td>
 
               <!-- Current IP(s) -->
-              <td data-col="Current IP(s)" class="px-3 py-3">
+              <td data-col="Current IP(s)" class="who-slot-secondary px-2.5 py-3">
                 {#if r.ips?.length}
-                  <div class="flex flex-wrap items-center gap-1">
-                    {#each r.ips.slice(0, 2) as addr, idx (`${idx}:${addr}`)}
-                      <CopyText inline value={addr} label="Copy IP" />
-                    {/each}
-                    {#if r.ips.length > 2}
+                  <div class="flex min-w-0 flex-nowrap items-center gap-1">
+                    <CopyText inline value={r.ips[0]} label="Copy IP" class="who-copy-inline-nudge -ms-1.5" />
+                    {#if r.ips.length > 1}
                       <Tag tone="neutral" class="tabular-nums">
-                        +{r.ips.length - 2} more
+                        +{r.ips.length - 1}
                       </Tag>
                     {/if}
                   </div>
@@ -505,13 +575,15 @@ function handleRowKeydown(e, iam) {
               </td>
 
               <!-- Last Change -->
-              <td data-col="Last Change" class="px-3 py-3 whitespace-nowrap tabular-nums">
+              <td data-col="Last Change" class="who-slot-meta who-col-time px-2.5 py-3 tabular-nums">
                 {#if r.lastUpdate > 0}
-                  <div class="text-xs text-foreground">
-                    {formatRelative(r.lastUpdate)}
-                  </div>
-                  <div class="font-mono text-[11px] text-faint-foreground">
-                    {formatDateTime(r.lastUpdate)}
+                  <div class="who-time-cell who-time-cell-start" title={formatDateTime(r.lastUpdate)}>
+                    <span class="text-xs text-foreground">
+                      {formatRelative(r.lastUpdate)}
+                    </span>
+                    <span class="who-time-exact font-mono text-[10.5px] text-faint-foreground">
+                      {formatDateTime(r.lastUpdate)}
+                    </span>
                   </div>
                 {:else}
                   <span class="text-xs text-faint-foreground">Never</span>
@@ -519,9 +591,9 @@ function handleRowKeydown(e, iam) {
               </td>
 
               <!-- Side Effects -->
-              <td data-col="Side Effects" class="px-3 py-3 whitespace-nowrap tabular-nums">
+              <td data-col="Side Effects" class="who-col-wide px-2.5 py-3 tabular-nums">
                 {#if totalSideEffects > 0}
-                  <div class="flex items-center gap-1.5 text-xs text-muted-foreground">
+                  <div class="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground" title={sideEffectsText}>
                     {#if r.lastDelivery}
                       <span
                         title="Last delivery: {r.lastDelivery.status}"
@@ -530,15 +602,7 @@ function handleRowKeydown(e, iam) {
                           : 'bg-error'}"
                       ></span>
                     {/if}
-                    <span>
-                      {[
-                        r.ddnsCount ? `${r.ddnsCount} DNS` : "",
-                        r.webhookCount ? `${r.webhookCount} Hook` : "",
-                        r.touchCount ? `${r.touchCount} Touch` : "",
-                      ]
-                        .filter(Boolean)
-                        .join(" · ")}
-                    </span>
+                    <span class="truncate">{sideEffectsText}</span>
                   </div>
                 {:else}
                   <span class="text-xs text-faint-foreground">None</span>
@@ -546,7 +610,7 @@ function handleRowKeydown(e, iam) {
               </td>
 
               <!-- Auth Status -->
-              <td data-col="/iam Auth" class="px-3 py-3 whitespace-nowrap">
+              <td data-col="/iam Auth" class="who-col-wide px-2.5 py-3 whitespace-nowrap">
                 {#if r.isAlias}
                   <span class="text-xs text-faint-foreground">—</span>
                 {:else if r.hasToken}
@@ -556,13 +620,13 @@ function handleRowKeydown(e, iam) {
                 {/if}
               </td>
 
-              <!-- Aligned Row Actions: Sync, Edit, ActionMenu, Delete -->
+              <!-- Aligned Row Actions: Desktop inline strip + Medium/Narrow ActionMenu -->
               <td
                 data-col="Actions"
-                class="px-4 py-3 text-right whitespace-nowrap"
+                class="who-slot-trail who-col-actions pl-2 pr-3 py-3 text-right whitespace-nowrap"
                 onclick={(e) => e.stopPropagation()}
               >
-                <div class="inline-flex items-center justify-end gap-1">
+                <div class="who-actions-desktop">
                   <Button
                     variant="secondary"
                     size="xs"
@@ -614,6 +678,14 @@ function handleRowKeydown(e, iam) {
                     <Icon name="trash" size={13.5} />
                   </Button>
                 </div>
+
+                <div class="who-actions-compact">
+                  <ActionMenu
+                    label="Actions for {r.iam}"
+                    disabled={busy}
+                    items={buildCompactRowMenuItems(r, busy, syncDisabled)}
+                  />
+                </div>
               </td>
             </tr>
           {/each}
@@ -633,61 +705,3 @@ function handleRowKeydown(e, iam) {
     />
   {/if}
 </div>
-
-<style>
-  .who-table-region {
-    container-type: inline-size;
-  }
-
-  .who-resp-table {
-    border-collapse: separate;
-    border-spacing: 0;
-  }
-
-  .who-resp-table thead {
-    position: sticky;
-    inset-block-start: 0;
-    z-index: 1;
-  }
-
-  /* Responsive stacked card layout on narrow containers per modern-web-guidance `responsive-table` */
-  @container (width < 680px) {
-    .who-resp-table,
-    .who-resp-table tbody,
-    .who-resp-table tr,
-    .who-resp-table th,
-    .who-resp-table td {
-      display: block;
-    }
-
-    .who-resp-table thead {
-      display: none;
-    }
-
-    .who-resp-table tbody tr {
-      padding-block: 0.35rem;
-    }
-
-    .who-resp-table tbody th {
-      padding-bottom: 0.35rem;
-    }
-
-    .who-resp-table tbody td {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 0.75rem;
-      padding: 0.35rem 1rem;
-      text-align: right;
-    }
-
-    .who-resp-table tbody td::before {
-      content: attr(data-col);
-      font-size: 0.72rem;
-      font-weight: 500;
-      color: var(--muted-foreground);
-      text-align: left;
-      flex-shrink: 0;
-    }
-  }
-</style>

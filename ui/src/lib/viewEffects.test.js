@@ -433,3 +433,497 @@ test("loading Button components animate icons in place instead of prepending a s
     `Loading Button violations:\n${errors.join("\n")}`,
   );
 });
+
+function getStaticClassTokens(node) {
+  const clsAttr = (node.attributes ?? []).find(
+    (a) => a.type === "Attribute" && a.name === "class",
+  );
+  if (!clsAttr) return [];
+  const tokens = [];
+  for (const part of Array.isArray(clsAttr.value) ? clsAttr.value : []) {
+    if (part.type === "Text" && part.data) {
+      for (const tok of part.data.trim().split(/\s+/)) {
+        if (tok) tokens.push(tok);
+      }
+    }
+  }
+  return tokens;
+}
+
+function hasElementWithClass(fragment, tagName, classToken) {
+  let found = false;
+  walkAst(fragment, (node) => {
+    if (found || node.type !== "RegularElement") return;
+    if (tagName && node.name !== tagName) return;
+    if (getStaticClassTokens(node).includes(classToken)) {
+      found = true;
+    }
+  });
+  return found;
+}
+
+function hasComponent(fragment, name, predicate = null) {
+  let found = false;
+  walkAst(fragment, (node) => {
+    if (found || node.type !== "Component" || node.name !== name) return;
+    if (!predicate || predicate(node)) {
+      found = true;
+    }
+  });
+  return found;
+}
+
+function hasComponentAttr(node, attrName) {
+  return (node.attributes ?? []).some(
+    (a) => a.type === "Attribute" && a.name === attrName,
+  );
+}
+
+function hasInstanceBinding(instance, bindingName) {
+  let found = false;
+  walkAst(instance, (node) => {
+    if (found) return;
+    if (
+      (node.type === "VariableDeclarator" || node.type === "FunctionDeclaration") &&
+      node.id?.type === "Identifier" &&
+      node.id.name === bindingName
+    ) {
+      found = true;
+    }
+  });
+  return found;
+}
+
+function hasImportBinding(instance, specifierName, sourceSuffix = "") {
+  let found = false;
+  walkAst(instance, (node) => {
+    if (found || node.type !== "ImportDeclaration") return;
+    if (sourceSuffix && !String(node.source?.value ?? "").endsWith(sourceSuffix)) {
+      return;
+    }
+    for (const spec of node.specifiers ?? []) {
+      if (spec.local?.name === specifierName) {
+        found = true;
+        return;
+      }
+    }
+  });
+  return found;
+}
+
+function hasStyleContainerQuery(ast, src) {
+  if (!ast.css) return false;
+  const cssSlice = src.slice(ast.css.start, ast.css.end);
+  return /@container\b/.test(cssSlice);
+}
+
+test("app.css defines the centralized 3-tier @container who-table responsive table system", () => {
+  const css = fs.readFileSync(path.join(SRC_DIR, "app.css"), "utf8");
+  const patterns = [
+    [/\.who-table-region\s*\{[^}]*container:\s*who-table\s*\/\s*inline-size\s*;/s, ".who-table-region container declaration"],
+    [/\.who-table-region-compact\b/, ".who-table-region-compact selector"],
+    [/\.who-table\s*\{[^}]*table-layout:\s*fixed\s*;/s, ".who-table fixed table-layout"],
+    [/@container\s+who-table\s*\(\s*width\s*<\s*920px\s*\)/, "Medium @container query (< 920px)"],
+    [/@container\s+who-table\s*\(\s*width\s*<\s*640px\s*\)/, "Narrow @container query (< 640px)"],
+    [/\.who-slot-primary\b/, ".who-slot-primary"],
+    [/\.who-slot-trail\b/, ".who-slot-trail"],
+    [/\.who-slot-secondary\b/, ".who-slot-secondary"],
+    [/\.who-slot-meta\b/, ".who-slot-meta"],
+    [/\.who-col-wide\.who-slot-secondary\b/, ".who-col-wide.who-slot-secondary override"],
+    [/\.who-col-wide\.who-slot-trail\b/, ".who-col-wide.who-slot-trail override"],
+    [/thead\s+th\.who-col-actions\b/, "Medium Actions header rule"],
+  ];
+  for (const [re, label] of patterns) {
+    assert.match(css, re, `expected app.css to define ${label}`);
+  }
+});
+
+test("CopyText accepts iconOnly and wrap props and compiles with 0 warnings", () => {
+  const relPath = "components/CopyText.svelte";
+  const src = fs.readFileSync(path.join(SRC_DIR, relPath), "utf8");
+  const ast = parse(src, { modern: true, filename: relPath });
+  const compiled = compile(src, { generate: "client", filename: relPath });
+  assert.deepEqual(
+    compiled.warnings,
+    [],
+    `expected 0 Svelte warnings in ${relPath}, got: ${JSON.stringify(compiled.warnings)}`,
+  );
+
+  const props = new Set();
+  walkAst(ast.instance, (node) => {
+    if (
+      node.type === "VariableDeclarator" &&
+      isCallTo(node.init, "$props") &&
+      node.id?.type === "ObjectPattern"
+    ) {
+      for (const p of node.id.properties ?? []) {
+        if (p.type === "Property" && p.key?.type === "Identifier") {
+          props.add(p.key.name);
+        }
+      }
+    }
+  });
+  assert.equal(props.has("iconOnly"), true, "CopyText.svelte must accept iconOnly prop");
+  assert.equal(props.has("wrap"), true, "CopyText.svelte must accept wrap prop");
+});
+
+test("Records, AccessLog, IPHistory, and DeliveryLog use centralized .who-table without local @container styles", () => {
+  for (const relPath of [
+    "views/Records.svelte",
+    "views/AccessLog.svelte",
+    "views/IPHistory.svelte",
+    "views/DeliveryLog.svelte",
+  ]) {
+    const src = fs.readFileSync(path.join(SRC_DIR, relPath), "utf8");
+    const ast = parse(src, { modern: true, filename: relPath });
+    const compiled = compile(src, { generate: "client", filename: relPath });
+    assert.deepEqual(
+      compiled.warnings,
+      [],
+      `expected 0 Svelte warnings in ${relPath}, got: ${JSON.stringify(compiled.warnings)}`,
+    );
+    assert.equal(hasElementWithClass(ast.fragment, "div", "who-table-region"), true, `${relPath}: missing .who-table-region`);
+    assert.equal(hasElementWithClass(ast.fragment, "table", "who-table"), true, `${relPath}: missing <table class="who-table">`);
+    assert.equal(hasElementWithClass(ast.fragment, null, "who-resp-table"), false, `${relPath}: must remove legacy .who-resp-table`);
+    assert.equal(hasStyleContainerQuery(ast, src), false, `${relPath}: must remove duplicated local @container CSS`);
+    assert.equal(hasElementWithClass(ast.fragment, "div", "who-time-cell"), true, `${relPath}: missing .who-time-cell wrapper`);
+    for (const slot of [
+      "who-slot-primary",
+      "who-slot-trail",
+      "who-slot-secondary",
+      "who-slot-meta",
+    ]) {
+      assert.equal(hasElementWithClass(ast.fragment, null, slot), true, `${relPath}: missing .${slot}`);
+    }
+  }
+});
+
+test("AuditDrawer compiles cleanly and AuditLog wires clickable .who-table rows to it", () => {
+  const drawerPath = path.join(SRC_DIR, "views/AuditDrawer.svelte");
+  assert.equal(fs.existsSync(drawerPath), true, "expected views/AuditDrawer.svelte to exist");
+  const drawerSrc = fs.readFileSync(drawerPath, "utf8");
+  const drawerCompiled = compile(drawerSrc, {
+    generate: "client",
+    filename: "views/AuditDrawer.svelte",
+  });
+  assert.deepEqual(
+    drawerCompiled.warnings,
+    [],
+    `expected 0 Svelte warnings in AuditDrawer.svelte`,
+  );
+  for (const field of [
+    "entry.summary",
+    "entry.target",
+    "entry.actorEmail",
+    "entry.actorSub",
+    "entry.ip",
+    "UTC (ISO 8601)",
+    "Local Time",
+  ]) {
+    assert.equal(drawerSrc.includes(field), true, `AuditDrawer.svelte missing ${field}`);
+  }
+
+  const auditSrc = fs.readFileSync(path.join(SRC_DIR, "views/AuditLog.svelte"), "utf8");
+  const auditAst = parse(auditSrc, { modern: true, filename: "views/AuditLog.svelte" });
+  const auditCompiled = compile(auditSrc, {
+    generate: "client",
+    filename: "views/AuditLog.svelte",
+  });
+  assert.deepEqual(auditCompiled.warnings, []);
+  assert.equal(hasElementWithClass(auditAst.fragment, "table", "who-table"), true, "AuditLog.svelte missing .who-table");
+  assert.equal(hasElementWithClass(auditAst.fragment, null, "who-resp-table"), false, "AuditLog.svelte must remove who-resp-table");
+  assert.equal(hasStyleContainerQuery(auditAst, auditSrc), false, "AuditLog.svelte must remove local @container");
+  assert.equal(hasComponent(auditAst.fragment, "AuditDrawer"), true, "AuditLog.svelte must render AuditDrawer");
+  assert.equal(hasInstanceBinding(auditAst.instance, "handleRowKeydown"), true, "AuditLog.svelte must define handleRowKeydown");
+});
+
+test("DDNSDrawer, WebhookDrawer, and TouchDrawer compile with <= 2 header action buttons and views migrate to .who-table", () => {
+  const pairs = [
+    ["views/DDNSDrawer.svelte", "views/DDNS.svelte", "DDNSDrawer"],
+    ["views/WebhookDrawer.svelte", "views/Webhooks.svelte", "WebhookDrawer"],
+    ["views/TouchDrawer.svelte", "views/Touch.svelte", "TouchDrawer"],
+  ];
+
+  for (const [drawerRel, viewRel, drawerName] of pairs) {
+    const drawerPath = path.join(SRC_DIR, drawerRel);
+    assert.equal(fs.existsSync(drawerPath), true, `expected ${drawerRel} to exist`);
+    const drawerSrc = fs.readFileSync(drawerPath, "utf8");
+    const drawerAst = parse(drawerSrc, { modern: true, filename: drawerRel });
+    const drawerCompiled = compile(drawerSrc, { generate: "client", filename: drawerRel });
+    assert.deepEqual(drawerCompiled.warnings, [], `expected 0 warnings in ${drawerRel}`);
+
+    let headerButtonCount = 0;
+    walkAst(drawerAst.fragment, (node) => {
+      if (node.type === "SnippetBlock" && node.expression?.name === "actions") {
+        walkAst(node.body, (inner) => {
+          if (inner.type === "Component" && inner.name === "Button") {
+            headerButtonCount++;
+          }
+        });
+      }
+    });
+    assert.ok(
+      headerButtonCount <= 2,
+      `${drawerRel} header actions snippet must have <= 2 Buttons for 360-390px fit, got ${headerButtonCount}`,
+    );
+
+    const viewSrc = fs.readFileSync(path.join(SRC_DIR, viewRel), "utf8");
+    const viewAst = parse(viewSrc, { modern: true, filename: viewRel });
+    const viewCompiled = compile(viewSrc, { generate: "client", filename: viewRel });
+    assert.deepEqual(viewCompiled.warnings, [], `expected 0 warnings in ${viewRel}`);
+    assert.equal(hasElementWithClass(viewAst.fragment, "table", "who-table"), true, `${viewRel} missing .who-table`);
+    assert.equal(hasElementWithClass(viewAst.fragment, null, "who-resp-table"), false, `${viewRel} must remove who-resp-table`);
+    assert.equal(hasStyleContainerQuery(viewAst, viewSrc), false, `${viewRel} must remove local @container`);
+    assert.equal(
+      hasComponent(viewAst.fragment, "CopyText", (n) => hasComponentAttr(n, "iconOnly")),
+      true,
+      `${viewRel} must render <CopyText iconOnly ... />`,
+    );
+    assert.equal(hasComponent(viewAst.fragment, "ActionMenu"), true, `${viewRel} must render ActionMenu`);
+    assert.equal(hasComponent(viewAst.fragment, drawerName), true, `${viewRel} must render ${drawerName}`);
+    assert.equal(hasInstanceBinding(viewAst.instance, "selectedId"), true, `${viewRel} must declare reactive selectedId`);
+  }
+});
+
+test("SecretDrawer compiles with <= 1 header action button and all 9 table views use centralized .who-table", () => {
+  const drawerRel = "views/SecretDrawer.svelte";
+  const drawerPath = path.join(SRC_DIR, drawerRel);
+  assert.equal(fs.existsSync(drawerPath), true, `expected ${drawerRel} to exist`);
+  const drawerSrc = fs.readFileSync(drawerPath, "utf8");
+  const drawerAst = parse(drawerSrc, { modern: true, filename: drawerRel });
+  const drawerCompiled = compile(drawerSrc, { generate: "client", filename: drawerRel });
+  assert.deepEqual(drawerCompiled.warnings, [], `expected 0 warnings in ${drawerRel}`);
+
+  let headerButtonCount = 0;
+  walkAst(drawerAst.fragment, (node) => {
+    if (node.type === "SnippetBlock" && node.expression?.name === "actions") {
+      walkAst(node.body, (inner) => {
+        if (inner.type === "Component" && inner.name === "Button") {
+          headerButtonCount++;
+        }
+      });
+    }
+  });
+  assert.ok(
+    headerButtonCount <= 1,
+    `${drawerRel} header actions snippet must have <= 1 Button, got ${headerButtonCount}`,
+  );
+
+  const settingsSrc = fs.readFileSync(path.join(SRC_DIR, "views/Settings.svelte"), "utf8");
+  const settingsAst = parse(settingsSrc, { modern: true, filename: "views/Settings.svelte" });
+  const settingsCompiled = compile(settingsSrc, {
+    generate: "client",
+    filename: "views/Settings.svelte",
+  });
+  assert.deepEqual(settingsCompiled.warnings, [], "expected 0 warnings in views/Settings.svelte");
+  assert.equal(
+    hasElementWithClass(settingsAst.fragment, "div", "who-table-region-compact"),
+    true,
+    "Settings.svelte must use .who-table-region-compact for Provider Secrets",
+  );
+  assert.equal(
+    hasComponent(settingsAst.fragment, "SecretDrawer"),
+    true,
+    "Settings.svelte must render SecretDrawer",
+  );
+  assert.equal(
+    hasComponent(settingsAst.fragment, "ActionMenu"),
+    true,
+    "Settings.svelte must render ActionMenu",
+  );
+
+  const allTableViews = [
+    "views/Records.svelte",
+    "views/DDNS.svelte",
+    "views/Webhooks.svelte",
+    "views/Touch.svelte",
+    "views/AccessLog.svelte",
+    "views/IPHistory.svelte",
+    "views/DeliveryLog.svelte",
+    "views/AuditLog.svelte",
+    "views/Settings.svelte",
+  ];
+  for (const relPath of allTableViews) {
+    const src = fs.readFileSync(path.join(SRC_DIR, relPath), "utf8");
+    const ast = parse(src, { modern: true, filename: relPath });
+    assert.equal(hasElementWithClass(ast.fragment, "div", "who-table-region"), true, `${relPath}: missing .who-table-region`);
+    assert.equal(hasElementWithClass(ast.fragment, "table", "who-table"), true, `${relPath}: missing .who-table`);
+  }
+
+  for (const entry of fs.readdirSync(path.join(SRC_DIR, "views"), { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith(".svelte")) continue;
+    const rel = path.posix.join("views", entry.name);
+    const src = fs.readFileSync(path.join(SRC_DIR, rel), "utf8");
+    const ast = parse(src, { modern: true, filename: rel });
+    assert.equal(
+      hasElementWithClass(ast.fragment, null, "who-resp-table") || /\bwho-resp-table\b/.test(src),
+      false,
+      `${rel}: legacy who-resp-table must be completely removed`,
+    );
+  }
+});
+
+test("review hardening: td.who-col-time presence, Medium time headroom, Narrow copy-nudge reset, and stale drawer ID pruning", () => {
+  const css = fs.readFileSync(path.join(SRC_DIR, "app.css"), "utf8");
+  assert.match(
+    css,
+    /\.who-col-time\s*\{\s*width:\s*(9[6-9]|1\d\d)px;/,
+    "Medium .who-col-time must be >= 96px so relative dates and short dates never clip",
+  );
+  assert.match(
+    css,
+    /\.who-copy-inline-nudge\s*\{\s*margin-inline-start:\s*0\s*;/,
+    "app.css must reset .who-copy-inline-nudge margin-inline-start on Narrow < 640px",
+  );
+
+  const recordsSrc = fs.readFileSync(path.join(SRC_DIR, "views/Records.svelte"), "utf8");
+  const recordsAst = parse(recordsSrc, { modern: true, filename: "views/Records.svelte" });
+  assert.equal(
+    hasComponent(
+      recordsAst.fragment,
+      "CopyText",
+      (n) => getStaticClassTokens(n).includes("who-copy-inline-nudge"),
+    ),
+    true,
+    "Records.svelte inline CopyText must carry who-copy-inline-nudge class",
+  );
+
+  for (const relPath of [
+    "views/Records.svelte",
+    "views/AccessLog.svelte",
+    "views/IPHistory.svelte",
+    "views/DeliveryLog.svelte",
+    "views/AuditLog.svelte",
+  ]) {
+    const src = fs.readFileSync(path.join(SRC_DIR, relPath), "utf8");
+    const ast = parse(src, { modern: true, filename: relPath });
+    assert.equal(
+      hasElementWithClass(ast.fragment, "th", "who-col-time"),
+      true,
+      `${relPath}: expected <th class="... who-col-time ...">`,
+    );
+    assert.equal(
+      hasElementWithClass(ast.fragment, "td", "who-col-time"),
+      true,
+      `${relPath}: expected <td class="... who-col-time ...">`,
+    );
+  }
+
+  for (const [relPath, idVar] of [
+    ["views/DDNS.svelte", "selectedId"],
+    ["views/Webhooks.svelte", "selectedId"],
+    ["views/Touch.svelte", "selectedId"],
+    ["views/Settings.svelte", "selectedSecretId"],
+  ]) {
+    const src = fs.readFileSync(path.join(SRC_DIR, relPath), "utf8");
+    assert.match(
+      src,
+      new RegExp(`if\\s*\\(${idVar}\\s*!==\\s*null\\s*&&\\s*!\\w+\\.some\\(`),
+      `${relPath}: must prune stale ${idVar} after reload if backing row disappeared externally`,
+    );
+  }
+});
+
+test("deferred minors: shared clipboard helper, drawer wrapping/flex-wrap, IPHistory flex, and Settings compact padding", () => {
+  for (const relPath of [
+    "components/CopyText.svelte",
+    "views/DeliveryDrawer.svelte",
+    "views/DDNSDrawer.svelte",
+    "views/WebhookDrawer.svelte",
+    "views/TouchDrawer.svelte",
+    "views/Touch.svelte",
+  ]) {
+    const src = fs.readFileSync(path.join(SRC_DIR, relPath), "utf8");
+    const ast = parse(src, { modern: true, filename: relPath });
+    assert.equal(
+      hasImportBinding(ast.instance, "copyToClipboard", "clipboard.js"),
+      true,
+      `${relPath} must import copyToClipboard from clipboard.js`,
+    );
+    assert.equal(
+      src.includes('execCommand("copy")'),
+      false,
+      `${relPath} must not duplicate document.execCommand("copy")`,
+    );
+  }
+
+  const ddnsDrawerSrc = fs.readFileSync(path.join(SRC_DIR, "views/DDNSDrawer.svelte"), "utf8");
+  const ddnsDrawerAst = parse(ddnsDrawerSrc, { modern: true, filename: "views/DDNSDrawer.svelte" });
+  assert.equal(
+    hasElementWithClass(ddnsDrawerAst.fragment, "dd", "break-all"),
+    true,
+    "DDNSDrawer.svelte secretName <dd> must include break-all",
+  );
+
+  const hookDrawerSrc = fs.readFileSync(path.join(SRC_DIR, "views/WebhookDrawer.svelte"), "utf8");
+  const hookDrawerAst = parse(hookDrawerSrc, { modern: true, filename: "views/WebhookDrawer.svelte" });
+  let headerLiWraps = false;
+  walkAst(hookDrawerAst.fragment, (node) => {
+    if (node.type === "RegularElement" && node.name === "li") {
+      const toks = getStaticClassTokens(node);
+      if (toks.includes("flex-wrap")) {
+        let hasTruncateChild = false;
+        let hasBreakAllChild = false;
+        walkAst(node.fragment, (inner) => {
+          if (inner.type === "RegularElement" && inner.name === "span") {
+            const innerToks = getStaticClassTokens(inner);
+            if (innerToks.includes("truncate")) hasTruncateChild = true;
+            if (innerToks.includes("break-all")) hasBreakAllChild = true;
+          }
+        });
+        if (hasBreakAllChild && !hasTruncateChild) headerLiWraps = true;
+      }
+    }
+  });
+  assert.equal(
+    headerLiWraps,
+    true,
+    "WebhookDrawer.svelte custom header items must wrap with break-all instead of truncate",
+  );
+
+  for (const relPath of [
+    "views/DDNSDrawer.svelte",
+    "views/WebhookDrawer.svelte",
+    "views/TouchDrawer.svelte",
+  ]) {
+    const src = fs.readFileSync(path.join(SRC_DIR, relPath), "utf8");
+    const ast = parse(src, { modern: true, filename: relPath });
+    let dangerSectionWraps = false;
+    walkAst(ast.fragment, (node) => {
+      if (node.type === "RegularElement" && node.name === "section") {
+        const toks = getStaticClassTokens(node);
+        if (toks.includes("flex-wrap") && hasComponent(node.fragment, "Button", (b) => {
+          const v = (b.attributes ?? []).find((a) => a.type === "Attribute" && a.name === "variant");
+          return v && src.slice(v.start, v.end).includes("danger-ghost");
+        })) {
+          dangerSectionWraps = true;
+        }
+      }
+    });
+    assert.equal(dangerSectionWraps, true, `${relPath} Danger Zone section must use flex-wrap`);
+  }
+
+  const historySrc = fs.readFileSync(path.join(SRC_DIR, "views/IPHistory.svelte"), "utf8");
+  const historyAst = parse(historySrc, { modern: true, filename: "views/IPHistory.svelte" });
+  assert.equal(
+    hasElementWithClass(historyAst.fragment, "span", "max-w-[50%]"),
+    false,
+    "IPHistory.svelte must not cap newIp transition pill at max-w-[50%]",
+  );
+
+  const settingsSrc = fs.readFileSync(path.join(SRC_DIR, "views/Settings.svelte"), "utf8");
+  const settingsAst = parse(settingsSrc, { modern: true, filename: "views/Settings.svelte" });
+  let nameThTight = false;
+  walkAst(settingsAst.fragment, (node) => {
+    if (node.type === "RegularElement" && node.name === "th") {
+      const dataCol = (node.attributes ?? []).find((a) => a.type === "Attribute" && a.name === "data-col");
+      if (dataCol && settingsSrc.slice(dataCol.start, dataCol.end).includes('"Name"')) {
+        const toks = getStaticClassTokens(node);
+        if (toks.includes("px-4") && !toks.includes("px-5")) {
+          nameThTight = true;
+        }
+      }
+    }
+  });
+  assert.equal(nameThTight, true, "Settings.svelte Provider Secrets Name <th> must use px-4");
+});

@@ -1,5 +1,6 @@
 <script>
 import { tick, untrack } from "svelte";
+import ActionMenu from "../components/ActionMenu.svelte";
 import Button from "../components/Button.svelte";
 import Empty from "../components/Empty.svelte";
 import Icon from "../components/Icon.svelte";
@@ -36,6 +37,7 @@ import {
   signOut,
 } from "../lib/state.svelte.js";
 import { confirmDialog, toast } from "../lib/toast.svelte.js";
+import SecretDrawer from "./SecretDrawer.svelte";
 import SecretModal from "./SecretModal.svelte";
 
 const SECTIONS = [
@@ -80,6 +82,11 @@ let deletingSecretId = $state(null);
 let secretModalOpen = $state(false);
 let secretModalMode = $state("create");
 let secretModalItem = $state(null);
+let selectedSecretId = $state(null);
+
+const selectedSecret = $derived(
+  secrets.find((s) => s.id === selectedSecretId) ?? null,
+);
 
 // Sessions State
 let sessions = $state([]);
@@ -155,6 +162,9 @@ async function loadAll(preserveDirty = false) {
 
   if (secRes.status === "fulfilled" && secRes.value) {
     secrets = secRes.value.items ?? [];
+    if (selectedSecretId !== null && !secrets.some((s) => s.id === selectedSecretId)) {
+      selectedSecretId = null;
+    }
     secretsError = "";
   } else if (secRes.status === "rejected") {
     secretsError = secRes.reason?.message || "Failed to load provider secrets.";
@@ -355,6 +365,41 @@ function openEditSecretModal(sec) {
   secretModalOpen = true;
 }
 
+function handleSecretRowKeydown(e, sec) {
+  if (e.target !== e.currentTarget) return;
+  if (e.key === "Enter" || e.key === " ") {
+    e.preventDefault();
+    selectedSecretId = sec.id;
+  }
+}
+
+function buildSecretMenuItems(sec, inUse, deleting) {
+  return [
+    {
+      id: "inspect",
+      label: "Inspect Details",
+      icon: "key",
+      onclick: () => (selectedSecretId = sec.id),
+    },
+    {
+      id: "edit",
+      label: "Edit",
+      icon: "edit",
+      disabled: deleting,
+      onclick: () => openEditSecretModal(sec),
+    },
+    {
+      id: "delete",
+      label: "Delete Secret",
+      icon: "trash",
+      danger: true,
+      dividerBefore: true,
+      disabled: inUse || deleting,
+      onclick: () => handleDeleteSecret(sec),
+    },
+  ];
+}
+
 async function handleDeleteSecret(sec) {
   if (sec.usageCount > 0) return;
   const ok = await confirmDialog({
@@ -369,6 +414,9 @@ async function handleDeleteSecret(sec) {
   try {
     await deleteSecret(sec.id);
     secrets = secrets.filter((x) => x.id !== sec.id);
+    if (selectedSecretId === sec.id) {
+      selectedSecretId = null;
+    }
     toast.success(`Deleted secret ${sec.name}`);
     bumpDataVersion();
   } catch (err) {
@@ -676,48 +724,55 @@ function summarizeUserAgent(ua) {
           tabindex="0"
           role="region"
           aria-label="Saved provider secrets"
-          class="overflow-x-auto outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
+          class="who-table-region who-table-region-compact overflow-x-auto outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
         >
-          <table class="w-full text-left text-sm">
+          <table class="who-table text-left text-sm">
             <caption class="sr-only">Saved provider secrets</caption>
             <thead class="border-b border-border bg-sidebar/75 text-xs font-medium text-muted-foreground">
               <tr>
-                <th scope="col" class="px-5 py-2.5 font-medium">Name</th>
-                <th scope="col" class="px-3 py-2.5 font-medium">Provider</th>
-                <th scope="col" class="px-3 py-2.5 font-medium">Credentials</th>
-                <th scope="col" class="px-3 py-2.5 font-medium">Used By</th>
-                <th scope="col" class="px-5 py-2.5 text-right font-medium">Actions</th>
+                <th scope="col" class="px-4 py-2.5 font-medium">Name</th>
+                <th scope="col" class="w-[112px] px-2.5 py-2.5 font-medium">Provider</th>
+                <th scope="col" class="w-[32%] px-2.5 py-2.5 font-medium">Credentials</th>
+                <th scope="col" class="w-[84px] who-col-med px-2.5 py-2.5 font-medium">Used By</th>
+                <th scope="col" class="w-[114px] who-col-actions pl-2 pr-4 py-2.5 text-right font-medium">Actions</th>
               </tr>
             </thead>
-            <tbody class="divide-y divide-border">
+            <tbody>
               {#each secretsPaged.items as sec (sec.id)}
                 {@const inUse = (sec.usageCount ?? 0) > 0}
                 {@const missingSecret = hasMissingRequiredSecret(sec)}
                 {@const deleting = deletingSecretId === sec.id}
-                <tr class="transition-colors hover:bg-muted/35">
-                  <th scope="row" class="px-5 py-3 font-mono text-xs font-semibold text-foreground">
-                    <div class="flex items-center gap-1.5">
+                {@const summary = formatSecretSummary(sec)}
+                <tr
+                  tabindex="0"
+                  aria-label="Inspect secret {sec.name}"
+                  onclick={() => (selectedSecretId = sec.id)}
+                  onkeydown={(e) => handleSecretRowKeydown(e, sec)}
+                  class="cursor-pointer transition-colors hover:bg-muted/35 focus-visible:bg-muted/45 focus-visible:outline-none"
+                >
+                  <th scope="row" data-col="Name" class="who-slot-primary px-4 py-3 font-mono text-xs font-semibold text-foreground">
+                    <div class="flex min-w-0 items-center gap-1.5">
                       <Icon name="key" size={13} class="shrink-0 text-muted-foreground" />
-                      <span>{sec.name}</span>
+                      <span class="min-w-0 truncate" title={sec.name}>{sec.name}</span>
                     </div>
                   </th>
 
-                  <td class="px-3 py-3 whitespace-nowrap">
+                  <td data-col="Provider" class="who-slot-meta px-2.5 py-3 whitespace-nowrap">
                     <Tag tone="brand">{providerLabel(sec.provider)}</Tag>
                   </td>
 
-                  <td class="px-3 py-3">
-                    <div class="flex flex-wrap items-center gap-1.5">
-                      <span class="font-mono text-xs text-muted-foreground">
-                        {formatSecretSummary(sec)}
+                  <td data-col="Credentials" class="who-slot-secondary px-2.5 py-3">
+                    <div class="flex min-w-0 flex-nowrap items-center gap-1.5">
+                      <span class="min-w-0 truncate font-mono text-xs text-muted-foreground" title={summary}>
+                        {summary}
                       </span>
                       {#if missingSecret}
-                        <Tag tone="warning" dot>Needs secret</Tag>
+                        <Tag tone="warning" dot class="shrink-0">Needs secret</Tag>
                       {/if}
                     </div>
                   </td>
 
-                  <td class="px-3 py-3 whitespace-nowrap">
+                  <td data-col="Used By" class="who-col-med px-2.5 py-3 whitespace-nowrap">
                     {#if inUse}
                       <Tag tone="outline" class="tabular-nums">
                         {formatNumber(sec.usageCount)} {sec.usageCount === 1 ? "rule" : "rules"}
@@ -727,8 +782,12 @@ function summarizeUserAgent(ua) {
                     {/if}
                   </td>
 
-                  <td class="px-5 py-3 text-right whitespace-nowrap">
-                    <div class="inline-flex items-center justify-end gap-1">
+                  <td
+                    data-col="Actions"
+                    class="who-slot-trail who-col-actions pl-2 pr-4 py-3 text-right whitespace-nowrap"
+                    onclick={(e) => e.stopPropagation()}
+                  >
+                    <div class="who-actions-desktop">
                       <Button
                         variant="ghost"
                         size="xs"
@@ -757,6 +816,13 @@ function summarizeUserAgent(ua) {
                           onclick={() => handleDeleteSecret(sec)}
                         />
                       </span>
+                    </div>
+
+                    <div class="who-actions-compact">
+                      <ActionMenu
+                        label="Actions for secret {sec.name}"
+                        items={buildSecretMenuItems(sec, inUse, deleting)}
+                      />
                     </div>
                   </td>
                 </tr>
@@ -1268,6 +1334,14 @@ function summarizeUserAgent(ua) {
   bind:open={secretModalOpen}
   mode={secretModalMode}
   secret={secretModalItem}
+/>
+
+<SecretDrawer
+  secret={selectedSecret}
+  deleting={selectedSecret ? deletingSecretId === selectedSecret.id : false}
+  onclose={() => (selectedSecretId = null)}
+  onedit={(sec) => openEditSecretModal(sec)}
+  ondelete={(sec) => handleDeleteSecret(sec)}
 />
 
 <style>

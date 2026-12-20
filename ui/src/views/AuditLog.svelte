@@ -15,6 +15,7 @@ import { addUniqueChip } from "../lib/filterQuery.js";
 import { formatDateTime, formatRelative } from "../lib/format.js";
 import { app } from "../lib/state.svelte.js";
 import { toast } from "../lib/toast.svelte.js";
+import AuditDrawer from "./AuditDrawer.svelte";
 
 const FILTER_SCHEMA = [
   {
@@ -61,6 +62,8 @@ let facets = $state({});
 let loading = $state(true);
 let refreshing = $state(false);
 let loadError = $state("");
+
+let selectedEntry = $state(null);
 
 let debounceTimer = null;
 let lastChipSig = "";
@@ -225,6 +228,14 @@ function categoryTone(cat) {
   return "neutral";
 }
 
+function handleRowKeydown(e, row) {
+  if (e.target !== e.currentTarget) return;
+  if (e.key === "Enter" || e.key === " ") {
+    e.preventDefault();
+    selectedEntry = row;
+  }
+}
+
 const hasActiveFilter = $derived(
   filterChips.length > 0 ||
     Boolean(committedText) ||
@@ -374,58 +385,77 @@ const topSections = $derived(
         ? 'opacity-65'
         : ''}"
     >
-      <table class="who-resp-table w-full text-left text-sm">
+      <table class="who-table w-full text-left text-sm">
         <caption class="sr-only">Audit log entries</caption>
         <thead class="border-b border-border bg-sidebar/75 text-xs font-medium text-muted-foreground">
           <tr>
             <th scope="col" class="px-4 py-2.5 font-medium">Summary</th>
-            <th scope="col" class="px-3 py-2.5 font-medium">Action</th>
-            <th scope="col" class="px-3 py-2.5 font-medium">Actor</th>
-            <th scope="col" class="px-3 py-2.5 font-medium">IP</th>
-            <th scope="col" class="px-4 py-2.5 text-right font-medium">Timestamp</th>
+            <th scope="col" class="w-[180px] px-2.5 py-2.5 font-medium">Action</th>
+            <th scope="col" class="w-[20%] px-2.5 py-2.5 font-medium">Actor</th>
+            <th scope="col" class="who-col-wide w-[144px] px-2.5 py-2.5 font-medium">IP</th>
+            <th scope="col" class="who-col-time w-[158px] pl-2 pr-4 py-2.5 text-right font-medium">Timestamp</th>
           </tr>
         </thead>
-        <tbody class="divide-y divide-border">
+        <tbody>
           {#each items as row (row.id)}
-            <tr class="transition-colors hover:bg-muted/35">
-              <th scope="row" class="max-w-md px-4 py-3 font-normal">
-                <div class="flex flex-col gap-0.5">
-                  <span class="text-sm font-medium text-foreground">
+            <tr
+              tabindex="0"
+              aria-label="Inspect audit event {row.action} at {formatDateTime(row.createdAt)}"
+              onclick={() => (selectedEntry = row)}
+              onkeydown={(e) => handleRowKeydown(e, row)}
+              class="cursor-pointer transition-colors hover:bg-muted/45 focus-visible:bg-muted/55 focus-visible:outline-none"
+            >
+              <th scope="row" class="who-slot-primary px-4 py-3 font-normal" title={row.summary}>
+                <div class="flex min-w-0 flex-col gap-0.5">
+                  <span class="block truncate text-sm font-medium text-foreground">
                     {row.summary}
                   </span>
                   {#if row.target}
-                    <span class="truncate font-mono text-[11px] text-faint-foreground">
+                    <span
+                      class="who-sub-wide block truncate font-mono text-[11px] text-faint-foreground"
+                      title={row.target}
+                    >
                       Target: {row.target}
                     </span>
                   {/if}
                 </div>
               </th>
 
-              <td data-col="Action" class="px-3 py-3 whitespace-nowrap">
-                <div class="inline-flex items-center gap-1.5">
+              <td data-col="Action" class="who-slot-trail px-2.5 py-3">
+                <div class="flex min-w-0 flex-nowrap items-center gap-1.5">
                   <Tag tone={categoryTone(row.category)}>
                     {row.category}
                   </Tag>
-                  <code class="font-mono text-xs text-muted-foreground">
+                  <code
+                    class="who-sub-wide min-w-0 truncate font-mono text-xs text-muted-foreground"
+                    title={row.action}
+                  >
                     {row.action}
                   </code>
                 </div>
               </td>
 
-              <td data-col="Actor" class="px-3 py-3">
-                <div class="flex flex-col gap-0.5">
-                  <span class="text-xs font-medium text-foreground">
+              <td
+                data-col="Actor"
+                class="who-slot-secondary px-2.5 py-3"
+                title={row.actorEmail || row.actorSub || "system"}
+              >
+                <div class="flex min-w-0 flex-col gap-0.5">
+                  <span class="block truncate text-xs font-medium text-foreground">
                     {row.actorEmail || row.actorSub || "system"}
                   </span>
                   {#if row.actorEmail && row.actorSub}
-                    <span class="max-w-[12rem] truncate font-mono text-[10.5px] text-faint-foreground" title={row.actorSub}>
+                    <span
+                      class="who-sub-wide block truncate font-mono text-[10.5px] text-faint-foreground"
+                      title={row.actorSub}
+                    >
                       {row.actorSub}
                     </span>
                   {/if}
                 </div>
               </td>
 
-              <td data-col="IP" class="px-3 py-3 whitespace-nowrap">
+              <td data-col="IP" class="who-col-wide px-2.5 py-3">
                 {#if row.ip}
                   <CopyText inline value={row.ip} label="Copy actor IP" class="-ms-1.5" />
                 {:else}
@@ -435,14 +465,16 @@ const topSections = $derived(
 
               <td
                 data-col="Timestamp"
-                class="px-4 py-3 text-right whitespace-nowrap tabular-nums"
+                class="who-slot-meta who-col-time pl-2 pr-4 py-3 text-right tabular-nums"
                 title={formatDateTime(row.createdAt)}
               >
-                <div class="text-xs text-foreground">
-                  {formatRelative(row.createdAt)}
-                </div>
-                <div class="font-mono text-[10.5px] text-faint-foreground">
-                  {formatDateTime(row.createdAt)}
+                <div class="who-time-cell">
+                  <span class="text-xs text-foreground">
+                    {formatRelative(row.createdAt)}
+                  </span>
+                  <span class="who-time-exact font-mono text-[10.5px] text-faint-foreground">
+                    {formatDateTime(row.createdAt)}
+                  </span>
                 </div>
               </td>
             </tr>
@@ -464,59 +496,8 @@ const topSections = $derived(
   {/if}
 </div>
 
-<style>
-  .who-table-region {
-    container-type: inline-size;
-  }
-
-  .who-resp-table {
-    border-collapse: separate;
-    border-spacing: 0;
-  }
-
-  .who-resp-table thead {
-    position: sticky;
-    inset-block-start: 0;
-    z-index: 1;
-  }
-
-  @container (width < 680px) {
-    .who-resp-table,
-    .who-resp-table tbody,
-    .who-resp-table tr,
-    .who-resp-table th,
-    .who-resp-table td {
-      display: block;
-    }
-
-    .who-resp-table thead {
-      display: none;
-    }
-
-    .who-resp-table tbody tr {
-      padding-block: 0.35rem;
-    }
-
-    .who-resp-table tbody th {
-      padding-bottom: 0.35rem;
-    }
-
-    .who-resp-table tbody td {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 0.75rem;
-      padding: 0.35rem 1rem;
-      text-align: right;
-    }
-
-    .who-resp-table tbody td::before {
-      content: attr(data-col);
-      font-size: 0.72rem;
-      font-weight: 500;
-      color: var(--muted-foreground);
-      text-align: left;
-      flex-shrink: 0;
-    }
-  }
-</style>
+<AuditDrawer
+  entry={selectedEntry}
+  {categoryTone}
+  onclose={() => (selectedEntry = null)}
+/>

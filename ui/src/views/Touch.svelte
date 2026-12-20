@@ -1,5 +1,6 @@
 <script>
 import { untrack } from "svelte";
+import ActionMenu from "../components/ActionMenu.svelte";
 import Button from "../components/Button.svelte";
 import CopyText from "../components/CopyText.svelte";
 import Dialog from "../components/Dialog.svelte";
@@ -17,8 +18,10 @@ import {
   updateTouch,
   writeTouchNow,
 } from "../lib/api.js";
+import { copyToClipboard } from "../lib/clipboard.js";
 import { matchesClientFilters } from "../lib/filterQuery.js";
 import {
+  deliveryOutcomeLabel,
   deliveryStatusLabel,
   formatDateTime,
   formatDurationMs,
@@ -31,6 +34,7 @@ import {
   openRecordDrawer,
 } from "../lib/state.svelte.js";
 import { confirmDialog, toast } from "../lib/toast.svelte.js";
+import TouchDrawer from "./TouchDrawer.svelte";
 import TouchModal from "./TouchModal.svelte";
 
 const FILTER_SCHEMA = [
@@ -85,6 +89,7 @@ let pageSize = $state(25);
 
 let busyId = $state(null);
 let writingId = $state(null);
+let selectedId = $state(null);
 
 let modalOpen = $state(false);
 let modalMode = $state("create");
@@ -92,6 +97,8 @@ let modalItem = $state(null);
 
 let previewItem = $state(null);
 let previewCopied = $state(false);
+
+const selectedTouch = $derived(items.find((t) => t.id === selectedId) ?? null);
 
 let reqSeq = 0;
 
@@ -104,6 +111,9 @@ async function load(isManual = false) {
     const [touchRes, recRes] = await Promise.all([listTouch(), listRecords()]);
     if (seq !== reqSeq) return;
     items = touchRes?.items ?? [];
+    if (selectedId !== null && !items.some((t) => t.id === selectedId)) {
+      selectedId = null;
+    }
     existingRecords = recRes?.items ?? [];
     if (previewItem) {
       const updated = items.find((t) => t.id === previewItem.id);
@@ -178,7 +188,8 @@ const formattedPreviewJson = $derived(
 async function copyPreviewJson() {
   if (!formattedPreviewJson) return;
   try {
-    await navigator.clipboard.writeText(formattedPreviewJson);
+    const ok = await copyToClipboard(formattedPreviewJson);
+    if (!ok) return;
     previewCopied = true;
     setTimeout(() => {
       previewCopied = false;
@@ -245,6 +256,7 @@ async function handleDelete(item) {
   try {
     await deleteTouch(item.id);
     if (previewItem?.id === item.id) previewItem = null;
+    if (selectedId === item.id) selectedId = null;
     toast.success("Deleted touch file rule", item.path);
     bumpDataVersion();
   } catch (err) {
@@ -252,6 +264,69 @@ async function handleDelete(item) {
   } finally {
     busyId = null;
   }
+}
+
+function openEdit(item) {
+  modalMode = "edit";
+  modalItem = item;
+  modalOpen = true;
+}
+
+function handleRowKeydown(e, item) {
+  if (e.target !== e.currentTarget) return;
+  if (e.key === "Enter" || e.key === " ") {
+    e.preventDefault();
+    selectedId = item.id;
+  }
+}
+
+function buildCompactMenu(item, busy, writing) {
+  return [
+    {
+      id: "inspect",
+      label: "Inspect Details",
+      icon: "info",
+      disabled: busy,
+      onclick: () => (selectedId = item.id),
+    },
+    {
+      id: "write",
+      label: "Write Now",
+      icon: "persist",
+      disabled: busy || writing,
+      onclick: () => handleWriteNow(item),
+    },
+    {
+      id: "preview",
+      label: "Preview JSON",
+      icon: "file",
+      disabled: busy,
+      onclick: () => (previewItem = item),
+    },
+    {
+      id: "toggle",
+      label: item.enabled ? "Pause Rule" : "Enable Rule",
+      icon: item.enabled ? "lock" : "unlock",
+      disabled: busy,
+      onclick: () => handleToggle(item, !item.enabled),
+    },
+    {
+      id: "edit",
+      label: "Edit",
+      icon: "edit",
+      disabled: busy || writing,
+      onclick: () => openEdit(item),
+    },
+    {
+      id: "delete",
+      label: "Delete Rule",
+      icon: "trash",
+      danger: true,
+      disabled: busy || writing,
+      dividerBefore: true,
+      onclick: () => handleDelete(item),
+    },
+  ];
 }
 </script>
 
@@ -351,42 +426,68 @@ async function handleDelete(item) {
       aria-label="Touch file rules"
       class="who-table-region overflow-x-auto rounded-xl border border-border bg-card shadow-panel outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
     >
-      <table class="who-resp-table w-full text-left text-sm">
+      <table class="who-table w-full text-left text-sm">
         <caption class="sr-only">Touch file rules</caption>
         <thead class="border-b border-border bg-sidebar/75 text-xs font-medium text-muted-foreground">
           <tr>
             <th scope="col" class="px-4 py-2.5 font-medium">File Path</th>
-            <th scope="col" class="px-3 py-2.5 font-medium">IAM</th>
-            <th scope="col" class="px-3 py-2.5 font-medium">Resolved IPs</th>
-            <th scope="col" class="px-3 py-2.5 font-medium">Enabled</th>
-            <th scope="col" class="px-3 py-2.5 font-medium">Last Write</th>
-            <th scope="col" class="px-4 py-2.5 text-right font-medium">Actions</th>
+            <th scope="col" class="w-[17%] px-2.5 py-2.5 font-medium">IAM</th>
+            <th scope="col" class="who-col-wide w-[17%] px-2.5 py-2.5 font-medium">Resolved IPs</th>
+            <th scope="col" class="who-col-med w-[74px] px-2.5 py-2.5 font-medium">Enabled</th>
+            <th scope="col" class="w-[130px] px-2.5 py-2.5 font-medium">Last Write</th>
+            <th scope="col" class="who-col-actions w-[244px] pl-2 pr-3 py-2.5 text-right font-medium">Actions</th>
           </tr>
         </thead>
-        <tbody class="divide-y divide-border">
+        <tbody>
           {#each paged.items as item (item.id)}
             {@const busy = busyId === item.id}
             {@const writing = writingId === item.id}
             {@const resolvedCount = item.preview?.ip?.length ?? 0}
-            <tr class="transition-colors hover:bg-muted/35">
-              <th scope="row" class="max-w-md px-4 py-3 font-normal">
-                <CopyText inline value={item.path} label="Copy file path" class="-ms-1.5" />
+            <tr
+              tabindex="0"
+              aria-label="Inspect touch file {item.path}"
+              onclick={() => (selectedId = item.id)}
+              onkeydown={(e) => handleRowKeydown(e, item)}
+              class="cursor-pointer transition-colors hover:bg-muted/45 focus-visible:bg-muted/55 focus-visible:outline-none"
+            >
+              <th scope="row" class="who-slot-primary px-4 py-3 font-normal" title={item.path}>
+                <div class="flex min-w-0 items-center gap-1">
+                  <span class="min-w-0 truncate font-mono text-xs font-semibold text-foreground">
+                    {item.path}
+                  </span>
+                  <CopyText
+                    iconOnly
+                    value={item.path}
+                    label="Copy file path"
+                    class="who-copy-trail"
+                  />
+                </div>
               </th>
 
-              <td data-col="IAM" class="px-3 py-3 whitespace-nowrap">
+              <td data-col="IAM" class="who-slot-secondary px-2.5 py-3" title={item.iam}>
                 <button
                   type="button"
-                  onclick={() => openRecordDrawer(item.iam)}
-                  class="inline-flex items-center gap-1 rounded-md border border-border bg-sidebar px-2 py-0.5 font-mono text-xs text-foreground transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring/60"
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    openRecordDrawer(item.iam);
+                  }}
+                  class="who-iam-wide max-w-full min-w-0 items-center gap-1 rounded-md border border-border bg-sidebar px-2 py-0.5 font-mono text-xs text-foreground transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring/60"
                 >
-                  {item.iam}
+                  <span class="truncate">{item.iam}</span>
                 </button>
+                <span class="who-iam-narrow truncate font-mono text-xs text-muted-foreground">
+                  {item.iam}
+                </span>
               </td>
 
-              <td data-col="Resolved IPs" class="px-3 py-3 whitespace-nowrap">
+              <td
+                data-col="Resolved IPs"
+                class="who-col-wide px-2.5 py-3"
+                title={resolvedCount > 0 ? item.preview.ip.join(", ") : undefined}
+              >
                 {#if resolvedCount > 0}
-                  <div class="flex flex-wrap items-center gap-1">
-                    <code class="font-mono text-xs tabular-nums text-foreground">
+                  <div class="flex min-w-0 flex-nowrap items-center gap-1">
+                    <code class="min-w-0 truncate font-mono text-xs tabular-nums text-foreground">
                       {item.preview.ip[0]}
                     </code>
                     {#if resolvedCount > 1}
@@ -400,7 +501,11 @@ async function handleDelete(item) {
                 {/if}
               </td>
 
-              <td data-col="Enabled" class="px-3 py-3 whitespace-nowrap">
+              <td
+                data-col="Enabled"
+                class="who-col-med px-2.5 py-3 whitespace-nowrap"
+                onclick={(e) => e.stopPropagation()}
+              >
                 <Switch
                   checked={item.enabled}
                   disabled={busy}
@@ -409,10 +514,13 @@ async function handleDelete(item) {
                 />
               </td>
 
-              <td data-col="Last Write" class="px-3 py-3">
+              <td data-col="Last Write" class="who-slot-meta px-2.5 py-3">
                 {#if item.lastDelivery}
-                  <div class="flex flex-col items-start gap-1">
-                    <div class="flex flex-wrap items-center gap-1.5">
+                  <div class="who-iam-wide min-w-0">
+                    <div
+                      class="flex min-w-0 flex-col items-start gap-0.5"
+                      title={item.lastDelivery.error || formatDateTime(item.lastDelivery.createdAt)}
+                    >
                       <Tag
                         tone={item.lastDelivery.status === "ok" ? "success" : "danger"}
                         dot
@@ -420,26 +528,38 @@ async function handleDelete(item) {
                       >
                         {deliveryStatusLabel(item.lastDelivery)}
                       </Tag>
-                      <span
-                        class="text-xs tabular-nums text-muted-foreground"
-                        title={formatDateTime(item.lastDelivery.createdAt)}
-                      >
+                      <span class="text-xs tabular-nums text-muted-foreground">
                         {formatRelative(item.lastDelivery.createdAt)}
                       </span>
                     </div>
-                    {#if item.lastDelivery.error}
-                      <span class="max-w-xs truncate font-mono text-[11px] text-error" title={item.lastDelivery.error}>
-                        {item.lastDelivery.error}
-                      </span>
-                    {/if}
+                  </div>
+                  <div class="who-iam-narrow">
+                    <Tag
+                      tone={item.lastDelivery.status === "ok" ? "success" : "danger"}
+                      dot
+                      class="tabular-nums"
+                    >
+                      {deliveryOutcomeLabel(item.lastDelivery)}
+                    </Tag>
                   </div>
                 {:else}
-                  <span class="text-xs text-faint-foreground">Not written yet</span>
+                  <div class="who-iam-wide">
+                    <span class="text-xs text-faint-foreground">
+                      {item.enabled ? "Not written yet" : "Paused"}
+                    </span>
+                  </div>
+                  <div class="who-iam-narrow">
+                    <Tag tone="neutral">{item.enabled ? "Unwritten" : "Paused"}</Tag>
+                  </div>
                 {/if}
               </td>
 
-              <td data-col="Actions" class="px-4 py-3 text-right whitespace-nowrap">
-                <div class="inline-flex flex-wrap items-center justify-end gap-1">
+              <td
+                data-col="Actions"
+                class="who-slot-trail who-col-actions pl-2 pr-3 py-3 text-right whitespace-nowrap"
+                onclick={(e) => e.stopPropagation()}
+              >
+                <div class="who-actions-desktop">
                   <Button
                     variant="secondary"
                     size="xs"
@@ -448,9 +568,10 @@ async function handleDelete(item) {
                     loading={writing}
                     disabled={busy}
                     aria-label="Write Now {item.path}"
+                    title="Write touch file now"
                     onclick={() => handleWriteNow(item)}
                   >
-                    Write Now
+                    Write
                   </Button>
 
                   <Button
@@ -458,10 +579,11 @@ async function handleDelete(item) {
                     size="xs"
                     disabled={busy}
                     aria-label="Preview JSON for {item.path}"
+                    title="Preview JSON payload"
                     onclick={() => (previewItem = item)}
                   >
                     <Icon name="file" size={12.5} />
-                    Preview JSON
+                    JSON
                   </Button>
 
                   <Button
@@ -469,11 +591,7 @@ async function handleDelete(item) {
                     size="xs"
                     disabled={busy || writing}
                     aria-label="Edit {item.path}"
-                    onclick={() => {
-                      modalMode = "edit";
-                      modalItem = item;
-                      modalOpen = true;
-                    }}
+                    onclick={() => openEdit(item)}
                   >
                     <Icon name="edit" size={12.5} />
                     Edit
@@ -490,6 +608,14 @@ async function handleDelete(item) {
                   >
                     <Icon name="trash" size={13.5} />
                   </Button>
+                </div>
+
+                <div class="who-actions-compact">
+                  <ActionMenu
+                    label="Actions for {item.path}"
+                    disabled={busy}
+                    items={buildCompactMenu(item, busy, writing)}
+                  />
                 </div>
               </td>
             </tr>
@@ -510,6 +636,17 @@ async function handleDelete(item) {
     />
   {/if}
 </div>
+
+<TouchDrawer
+  item={selectedTouch}
+  busy={selectedTouch ? busyId === selectedTouch.id : false}
+  writing={selectedTouch ? writingId === selectedTouch.id : false}
+  onclose={() => (selectedId = null)}
+  ontoggle={handleToggle}
+  onwrite={handleWriteNow}
+  onedit={openEdit}
+  ondelete={handleDelete}
+/>
 
 <TouchModal
   bind:open={modalOpen}
@@ -573,60 +710,3 @@ async function handleDelete(item) {
     {/snippet}
   </Dialog>
 {/if}
-
-<style>
-  .who-table-region {
-    container-type: inline-size;
-  }
-
-  .who-resp-table {
-    border-collapse: separate;
-    border-spacing: 0;
-  }
-
-  .who-resp-table thead {
-    position: sticky;
-    inset-block-start: 0;
-    z-index: 1;
-  }
-
-  @container (width < 680px) {
-    .who-resp-table,
-    .who-resp-table tbody,
-    .who-resp-table tr,
-    .who-resp-table th,
-    .who-resp-table td {
-      display: block;
-    }
-
-    .who-resp-table thead {
-      display: none;
-    }
-
-    .who-resp-table tbody tr {
-      padding-block: 0.35rem;
-    }
-
-    .who-resp-table tbody th {
-      padding-bottom: 0.35rem;
-    }
-
-    .who-resp-table tbody td {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 0.75rem;
-      padding: 0.35rem 1rem;
-      text-align: right;
-    }
-
-    .who-resp-table tbody td::before {
-      content: attr(data-col);
-      font-size: 0.72rem;
-      font-weight: 500;
-      color: var(--muted-foreground);
-      text-align: left;
-      flex-shrink: 0;
-    }
-  }
-</style>
