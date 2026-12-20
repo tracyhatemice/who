@@ -16,12 +16,18 @@ import {
 } from "../lib/format.js";
 import { app, navigate, openRecordDrawer } from "../lib/state.svelte.js";
 import { toast } from "../lib/toast.svelte.js";
+import DeliveryDrawer from "./DeliveryDrawer.svelte";
 
 let data = $state(null);
 let loading = $state(true);
 let refreshing = $state(false);
 let loadError = $state("");
 let activeBucketIdx = $state(null);
+let selectedDeliveryId = $state(null);
+
+const selectedDelivery = $derived(
+  (data?.recentErrors ?? []).find((e) => e.id === selectedDeliveryId) ?? null,
+);
 
 let reqSeq = 0;
 
@@ -34,6 +40,12 @@ async function load(isManual = false) {
     const res = await getOverview();
     if (seq !== reqSeq) return;
     data = res;
+    if (
+      selectedDeliveryId !== null &&
+      !(res?.recentErrors ?? []).some((e) => e.id === selectedDeliveryId)
+    ) {
+      selectedDeliveryId = null;
+    }
     loadError = "";
   } catch (err) {
     if (seq !== reqSeq) return;
@@ -137,7 +149,7 @@ function openCreateRecord() {
       <button
         type="button"
         onclick={() => navigate("records")}
-        class="group flex flex-col justify-between rounded-xl border border-border bg-card p-4 text-left shadow-panel transition-colors hover:border-input focus-visible:ring-2 focus-visible:ring-ring/60"
+        class="group flex min-w-0 flex-col justify-between rounded-xl border border-border bg-card p-4 text-left shadow-panel transition-colors hover:border-input focus-visible:ring-2 focus-visible:ring-ring/60"
       >
         <div class="flex w-full items-center justify-between gap-2">
           <span class="text-xs font-medium text-muted-foreground">
@@ -169,7 +181,7 @@ function openCreateRecord() {
       <button
         type="button"
         onclick={() => navigate({ view: "history", query: { range: "24h" } })}
-        class="group flex flex-col justify-between rounded-xl border border-border bg-card p-4 text-left shadow-panel transition-colors hover:border-input focus-visible:ring-2 focus-visible:ring-ring/60"
+        class="group flex min-w-0 flex-col justify-between rounded-xl border border-border bg-card p-4 text-left shadow-panel transition-colors hover:border-input focus-visible:ring-2 focus-visible:ring-ring/60"
       >
         <div class="flex w-full items-center justify-between gap-2">
           <span class="text-xs font-medium text-muted-foreground">
@@ -184,12 +196,18 @@ function openCreateRecord() {
         <div class="mt-2.5 text-2xl font-semibold tracking-tight tabular-nums text-foreground">
           {formatNumber(data.changes24h)}
         </div>
-        <div class="mt-2 w-full truncate text-xs text-muted-foreground tabular-nums">
+        <div
+          class="mt-2 flex w-full min-w-0 items-center gap-1 text-xs text-muted-foreground tabular-nums"
+          title={data.recentChanges?.length
+            ? `Latest: ${data.recentChanges[0].iam} · ${formatDateTime(data.recentChanges[0].createdAt)}`
+            : undefined}
+        >
           {#if data.recentChanges?.length}
-            Latest: <span class="font-mono text-foreground">{data.recentChanges[0].iam}</span>
-            · {formatRelative(data.recentChanges[0].createdAt)}
+            <span class="shrink-0">Latest:</span>
+            <span class="min-w-0 truncate font-mono text-foreground">{data.recentChanges[0].iam}</span>
+            <span class="shrink-0">· {formatRelative(data.recentChanges[0].createdAt)}</span>
           {:else}
-            No IP transitions recorded yet
+            <span class="truncate">No IP transitions recorded yet</span>
           {/if}
         </div>
       </button>
@@ -198,7 +216,7 @@ function openCreateRecord() {
       <button
         type="button"
         onclick={() => navigate("ddns")}
-        class="group flex flex-col justify-between rounded-xl border border-border bg-card p-4 text-left shadow-panel transition-colors hover:border-input focus-visible:ring-2 focus-visible:ring-ring/60"
+        class="group flex min-w-0 flex-col justify-between rounded-xl border border-border bg-card p-4 text-left shadow-panel transition-colors hover:border-input focus-visible:ring-2 focus-visible:ring-ring/60"
       >
         <div class="flex w-full items-center justify-between gap-2">
           <span class="text-xs font-medium text-muted-foreground">
@@ -218,7 +236,10 @@ function openCreateRecord() {
             {totalRules === 1 ? "rule" : "rules"}
           </span>
         </div>
-        <div class="mt-2 truncate text-xs text-muted-foreground tabular-nums">
+        <div
+          class="mt-2 w-full min-w-0 truncate text-xs text-muted-foreground tabular-nums"
+          title="{formatNumber(data.ddnsCount)} DDNS · {formatNumber(data.webhookCount)} webhooks · {formatNumber(data.touchCount)} touch"
+        >
           {formatNumber(data.ddnsCount)} DDNS · {formatNumber(data.webhookCount)} webhooks · {formatNumber(data.touchCount)} touch
         </div>
       </button>
@@ -227,7 +248,7 @@ function openCreateRecord() {
       <button
         type="button"
         onclick={() => navigate("access")}
-        class="group flex flex-col justify-between rounded-xl border border-border bg-card p-4 text-left shadow-panel transition-colors hover:border-input focus-visible:ring-2 focus-visible:ring-ring/60"
+        class="group flex min-w-0 flex-col justify-between rounded-xl border border-border bg-card p-4 text-left shadow-panel transition-colors hover:border-input focus-visible:ring-2 focus-visible:ring-ring/60"
       >
         <div class="flex w-full items-center justify-between gap-2">
           <span class="text-xs font-medium text-muted-foreground">
@@ -242,7 +263,10 @@ function openCreateRecord() {
         <div class="mt-2.5 text-2xl font-semibold tracking-tight tabular-nums text-foreground">
           {formatNumber(totalTraffic24h)}
         </div>
-        <div class="mt-2 truncate text-xs text-muted-foreground tabular-nums">
+        <div
+          class="mt-2 w-full min-w-0 truncate text-xs text-muted-foreground tabular-nums"
+          title="{formatNumber(data.iamHits24h)} /iam · {formatNumber(data.whoisHits24h)} /whois · {formatNumber(data.whoamiHits24h)} /whoami"
+        >
           {formatNumber(data.iamHits24h)} /iam · {formatNumber(data.whoisHits24h)} /whois · {formatNumber(data.whoamiHits24h)} /whoami
         </div>
       </button>
@@ -253,8 +277,8 @@ function openCreateRecord() {
       aria-label="24-hour request volume"
       class="rounded-xl border border-border bg-card p-4 shadow-panel"
     >
-      <div class="flex flex-wrap items-center justify-between gap-2 pb-3">
-        <div>
+      <div class="flex flex-col gap-2 pb-3 sm:flex-row sm:items-center sm:justify-between">
+        <div class="min-w-0">
           <h2 class="text-sm font-semibold text-foreground">
             24-Hour Request Strip
           </h2>
@@ -339,19 +363,19 @@ function openCreateRecord() {
     </section>
 
     <!-- Lower Grid: Recent IP Transitions & Recent Delivery Failures -->
-    <div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
+    <div class="grid grid-cols-1 gap-4 xl:grid-cols-2">
       <!-- Recent IP Transitions -->
-      <section class="flex flex-col overflow-hidden rounded-xl border border-border bg-card shadow-panel">
-        <div class="flex items-center justify-between gap-2 border-b border-border px-4 py-3">
-          <div>
+      <section class="flex min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-card shadow-panel">
+        <div class="flex items-start justify-between gap-2 border-b border-border px-4 py-3">
+          <div class="min-w-0 flex-1">
             <h2 class="text-sm font-semibold text-foreground">
               Recent IP Transitions
             </h2>
-            <p class="text-xs text-muted-foreground">
+            <p class="mt-0.5 text-xs text-muted-foreground">
               Select a transition to inspect full record &amp; delivery history
             </p>
           </div>
-          <Button variant="ghost" size="xs" onclick={() => navigate("history")}>
+          <Button variant="ghost" size="xs" class="shrink-0" onclick={() => navigate("history")}>
             All history
             <Icon name="chevron-right" size={13} />
           </Button>
@@ -366,41 +390,54 @@ function openCreateRecord() {
             {#each data.recentChanges as change (change.id)}
               {@const errCount = (change.deliveries ?? []).filter((d) => d.status === "error").length}
               {@const okCount = (change.deliveries ?? []).filter((d) => d.status === "ok").length}
-              <li>
+              <li class="min-w-0">
                 <button
                   type="button"
                   onclick={() => openRecordDrawer(change.iam)}
-                  class="flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition-colors hover:bg-muted/55 focus-visible:bg-muted/55 focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:ring-inset"
+                  class="flex w-full flex-col gap-1.5 px-4 py-3 text-left transition-colors hover:bg-muted/55 focus-visible:bg-muted/55 focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:ring-inset"
                 >
-                  <div class="min-w-0 flex-1">
-                    <div class="flex flex-wrap items-center gap-2">
-                      <span class="font-mono text-xs font-semibold text-foreground">
-                        {change.iam}
-                      </span>
-                      <Tag tone="outline">{change.source}</Tag>
+                  <div class="flex w-full min-w-0 items-center justify-between gap-2.5">
+                    <span
+                      class="min-w-0 flex-1 truncate font-mono text-xs font-semibold text-foreground"
+                      title={change.iam}
+                    >
+                      {change.iam}
+                    </span>
+
+                    <div class="flex shrink-0 items-center justify-end gap-1.5">
+                      <Tag tone="outline">{change.source || "iam"}</Tag>
                       {#if errCount > 0}
-                        <Tag tone="danger" dot>{errCount} failed</Tag>
+                        <Tag tone="danger" dot class="tabular-nums">{errCount} failed</Tag>
                       {:else if okCount > 0}
-                        <Tag tone="success">{okCount} delivered</Tag>
+                        <Tag tone="success" class="tabular-nums">{okCount} delivered</Tag>
                       {/if}
-                    </div>
-                    <div class="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-xs tabular-nums text-muted-foreground">
-                      <span class="truncate">{change.oldIp || "unset"}</span>
-                      <Icon name="arrow-right" size={12} class="text-faint-foreground" />
-                      <span class="truncate text-foreground">{change.newIp || "unset"}</span>
                     </div>
                   </div>
 
-                  <div
-                    class="shrink-0 text-right text-xs tabular-nums text-muted-foreground"
-                    title={formatDateTime(change.createdAt)}
-                  >
-                    <div>{formatRelative(change.createdAt)}</div>
-                    {#if change.clientIp}
-                      <div class="mt-0.5 font-mono text-[11px] text-faint-foreground">
-                        {change.clientIp}
-                      </div>
-                    {/if}
+                  <div class="flex w-full min-w-0 items-center justify-between gap-2.5">
+                    <div
+                      class="flex min-w-0 flex-1 flex-nowrap items-center gap-1.5 font-mono text-xs tabular-nums"
+                      title="{change.oldIp || 'unset'} → {change.newIp || 'cleared'}"
+                    >
+                      <span
+                        class="{change.oldIp ? 'max-w-[46%]' : 'shrink-0'} min-w-0 truncate rounded bg-muted px-1.5 py-0.5 text-muted-foreground"
+                      >
+                        {change.oldIp || "unset"}
+                      </span>
+                      <Icon name="arrow-right" size={12} class="shrink-0 text-faint-foreground" />
+                      <span
+                        class="min-w-0 truncate rounded bg-sidebar px-1.5 py-0.5 font-semibold text-foreground ring-1 ring-inset ring-border"
+                      >
+                        {change.newIp || "cleared"}
+                      </span>
+                    </div>
+
+                    <span
+                      class="shrink-0 text-right text-xs tabular-nums text-muted-foreground"
+                      title={formatDateTime(change.createdAt)}
+                    >
+                      {formatRelative(change.createdAt)}
+                    </span>
                   </div>
                 </button>
               </li>
@@ -410,29 +447,30 @@ function openCreateRecord() {
       </section>
 
       <!-- Recent Delivery Failures -->
-      <section class="flex flex-col overflow-hidden rounded-xl border border-border bg-card shadow-panel">
-        <div class="flex items-center justify-between gap-2 border-b border-border px-4 py-3">
-          <div>
-            <h2 class="text-sm font-semibold text-foreground">
-              Recent Delivery Failures
-            </h2>
-            <p class="text-xs text-muted-foreground">
-              DDNS, webhook, and touch file errors from recent dispatches
+      <section class="flex min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-card shadow-panel">
+        <div class="flex items-start justify-between gap-2 border-b border-border px-4 py-3">
+          <div class="min-w-0 flex-1">
+            <div class="flex flex-wrap items-center gap-2">
+              <h2 class="text-sm font-semibold text-foreground">
+                Recent Delivery Failures
+              </h2>
+              {#if data.deliveryErrors24h > 0}
+                <Tag tone="danger" class="tabular-nums">{formatNumber(data.deliveryErrors24h)} in 24h</Tag>
+              {/if}
+            </div>
+            <p class="mt-0.5 text-xs text-muted-foreground">
+              Select a failure to inspect target, error details, and delivery context
             </p>
           </div>
-          <div class="flex shrink-0 items-center gap-2">
-            {#if data.deliveryErrors24h > 0}
-              <Tag tone="danger">{formatNumber(data.deliveryErrors24h)} in 24h</Tag>
-            {/if}
-            <Button
-              variant="ghost"
-              size="xs"
-              onclick={() => navigate({ view: "deliveries", query: { status: "error" } })}
-            >
-              All failures
-              <Icon name="chevron-right" size={13} />
-            </Button>
-          </div>
+          <Button
+            variant="ghost"
+            size="xs"
+            class="shrink-0"
+            onclick={() => navigate({ view: "deliveries", query: { status: "error" } })}
+          >
+            All failures
+            <Icon name="chevron-right" size={13} />
+          </Button>
         </div>
 
         {#if !data.recentErrors?.length}
@@ -442,36 +480,46 @@ function openCreateRecord() {
         {:else}
           <ul class="divide-y divide-border">
             {#each data.recentErrors as err (err.id)}
-              <li>
+              <li class="min-w-0">
                 <button
                   type="button"
-                  onclick={() => openRecordDrawer(err.iam)}
-                  class="flex w-full flex-col gap-1.5 px-4 py-3 text-left transition-colors hover:bg-muted/55 focus-visible:bg-muted/55 focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:ring-inset"
+                  onclick={() => (selectedDeliveryId = err.id)}
+                  class="flex w-full flex-col gap-1 px-4 py-3 text-left transition-colors hover:bg-muted/55 focus-visible:bg-muted/55 focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:ring-inset"
                 >
-                  <div class="flex flex-wrap items-center justify-between gap-2">
-                    <div class="flex min-w-0 items-center gap-2">
-                      <span class="font-mono text-xs font-semibold text-foreground">
-                        {err.iam}
-                      </span>
-                      <Tag tone="neutral">{deliveryKindLabel(err.kind)}</Tag>
-                      <Tag tone="danger" class="tabular-nums">
-                        {deliveryStatusLabel(err)}
-                      </Tag>
-                    </div>
+                  <div class="flex w-full min-w-0 items-center justify-between gap-2.5">
                     <span
-                      class="shrink-0 text-xs tabular-nums text-muted-foreground"
+                      class="min-w-0 flex-1 truncate font-mono text-xs font-semibold text-foreground"
+                      title={err.iam}
+                    >
+                      {err.iam}
+                    </span>
+
+                    <Tag tone="danger" dot class="shrink-0 tabular-nums">
+                      {deliveryStatusLabel(err)}
+                    </Tag>
+                  </div>
+
+                  <div class="flex w-full min-w-0 items-center justify-between gap-2.5">
+                    <div class="flex min-w-0 flex-1 flex-nowrap items-center gap-1.5" title={err.target}>
+                      <Tag tone="neutral" class="shrink-0">{deliveryKindLabel(err.kind)}</Tag>
+                      <span class="min-w-0 truncate font-mono text-xs text-muted-foreground">
+                        {err.target}
+                      </span>
+                    </div>
+
+                    <span
+                      class="shrink-0 text-right text-xs tabular-nums text-muted-foreground"
                       title={formatDateTime(err.createdAt)}
                     >
                       {formatRelative(err.createdAt)}
                     </span>
                   </div>
 
-                  <div class="truncate font-mono text-xs text-muted-foreground">
-                    {err.target}
-                  </div>
-
                   {#if err.error}
-                    <div class="line-clamp-2 rounded-md bg-[var(--badge-red-bg)] px-2.5 py-1.5 font-mono text-[11.5px] text-[var(--badge-red-fg)]">
+                    <div
+                      class="w-full min-w-0 truncate font-mono text-[11px] text-[var(--badge-red-fg)]"
+                      title={err.error}
+                    >
                       {err.error}
                     </div>
                   {/if}
@@ -484,3 +532,8 @@ function openCreateRecord() {
     </div>
   {/if}
 </div>
+
+<DeliveryDrawer
+  entry={selectedDelivery}
+  onclose={() => (selectedDeliveryId = null)}
+/>

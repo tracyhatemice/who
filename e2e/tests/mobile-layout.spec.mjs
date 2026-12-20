@@ -891,4 +891,152 @@ test.describe("Responsive Tabular Views & Detail Drawers across Viewports", () =
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
   });
+
+  test("keeps Overview cards and lower lists compact with zero overflow across 360-1280px and opens RecordDrawer/DeliveryDrawer", async ({
+    page,
+  }) => {
+    test.setTimeout(60_000);
+    const { pageErrors, consoleErrors } = attachErrorCollector(page);
+
+    const overviewViewports = [
+      { name: "360", width: 360, height: 800 },
+      ...STRESS_VIEWPORTS,
+    ];
+
+    for (const vp of overviewViewports) {
+      await page.setViewportSize({ width: vp.width, height: vp.height });
+      await page.goto("/who/#/overview");
+      await expect(page.locator("#main header h1")).toHaveText("Overview");
+      await expect(page.locator('#main [aria-busy="true"]')).toHaveCount(0);
+      await expect(page.locator('section[aria-label="Key metrics"]')).toBeVisible();
+
+      const transitionsSection = page.locator("section", {
+        has: page.getByRole("heading", { name: "Recent IP Transitions", level: 2 }),
+      });
+      const failuresSection = page.locator("section", {
+        has: page.getByRole("heading", { name: "Recent Delivery Failures", level: 2 }),
+      });
+      await expect(transitionsSection.locator("ul > li").first()).toBeVisible();
+      await expect(failuresSection.locator("ul > li").first()).toBeVisible();
+
+      const metrics = await page.evaluate(() => {
+        const main = document.getElementById("main");
+        const sections = [...document.querySelectorAll("#main section")];
+        const overflowedSections = sections
+          .filter((sec) => sec.scrollWidth > sec.clientWidth + 1)
+          .map((sec) => sec.getAttribute("aria-label") || sec.querySelector("h2")?.textContent?.trim());
+
+        const stripHeading = [...document.querySelectorAll("#main h2")].find((h) =>
+          h.textContent?.includes("24-Hour Request Strip"),
+        );
+        const stripHeadingH = Math.round(stripHeading?.getBoundingClientRect().height ?? 0);
+
+        const transitionsSec = [...sections].find((s) =>
+          s.querySelector("h2")?.textContent?.includes("Recent IP Transitions"),
+        );
+        const failuresSec = [...sections].find((s) =>
+          s.querySelector("h2")?.textContent?.includes("Recent Delivery Failures"),
+        );
+        const maxTransitionH = Math.max(
+          0,
+          ...[...(transitionsSec?.querySelectorAll("ul > li") ?? [])].map((li) =>
+            Math.round(li.getBoundingClientRect().height),
+          ),
+        );
+        const maxFailureH = Math.max(
+          0,
+          ...[...(failuresSec?.querySelectorAll("ul > li") ?? [])].map((li) =>
+            Math.round(li.getBoundingClientRect().height),
+          ),
+        );
+
+        return {
+          docScrollWidth: document.documentElement.scrollWidth,
+          innerWidth: window.innerWidth,
+          mainOverflow: Math.round((main?.scrollWidth ?? 0) - (main?.clientWidth ?? 0)),
+          overflowedSections,
+          stripHeadingH,
+          maxTransitionH,
+          maxFailureH,
+        };
+      });
+
+      expect(metrics.docScrollWidth, `Overview doc overflow @ ${vp.name}px`).toBeLessThanOrEqual(
+        metrics.innerWidth + 1,
+      );
+      expect(metrics.mainOverflow, `Overview #main overflow @ ${vp.name}px`).toBeLessThanOrEqual(1);
+      expect(metrics.overflowedSections, `Overview card overflow @ ${vp.name}px`).toEqual([]);
+      expect(metrics.stripHeadingH, `24-Hour Request Strip heading height @ ${vp.name}px`).toBeLessThanOrEqual(32);
+      expect(metrics.maxTransitionH, `Recent IP Transitions row height @ ${vp.name}px`).toBeLessThanOrEqual(84);
+      expect(metrics.maxFailureH, `Recent Delivery Failures row height @ ${vp.name}px`).toBeLessThanOrEqual(104);
+    }
+
+    // At 390px, verify clicking Recent IP Transitions opens RecordDrawer and Recent Delivery Failures opens DeliveryDrawer
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto("/who/#/overview");
+    await expect(page.locator('#main [aria-busy="true"]')).toHaveCount(0);
+
+    const transitionsSection = page.locator("section", {
+      has: page.getByRole("heading", { name: "Recent IP Transitions", level: 2 }),
+    });
+    const transitionBtn = transitionsSection
+      .locator("ul > li button", { hasText: STRESS_HOST_IAM })
+      .first();
+    await transitionBtn.scrollIntoViewIfNeeded();
+    await transitionBtn.click();
+
+    const recordDrawer = page.locator("dialog.who-drawer[open]");
+    await expect(recordDrawer).toHaveCount(1);
+    await expect(recordDrawer).toContainText(STRESS_HOST_IAM);
+    await expect(recordDrawer).toContainText(STRESS_IPV6_B);
+    await recordDrawer.getByRole("button", { name: "Close drawer" }).click();
+    await expect(page.locator("dialog.who-drawer[open]")).toHaveCount(0);
+
+    const failuresSection = page.locator("section", {
+      has: page.getByRole("heading", { name: "Recent Delivery Failures", level: 2 }),
+    });
+    const failureBtn = failuresSection
+      .locator("ul > li button", { hasText: STRESS_HOOK_URL })
+      .first();
+    await failureBtn.scrollIntoViewIfNeeded();
+    await failureBtn.click();
+
+    const deliveryDrawer = page.locator("dialog.who-drawer[open]");
+    await expect(deliveryDrawer).toHaveCount(1);
+    await expect(deliveryDrawer).toContainText(STRESS_HOOK_URL);
+    await expect(deliveryDrawer).toContainText(STRESS_HOST_IAM);
+    await expect(deliveryDrawer).toContainText("simulated webhook failure");
+    await expect
+      .poll(
+        async () =>
+          await deliveryDrawer.evaluate((dlg) => {
+            const rect = dlg.getBoundingClientRect();
+            return Math.abs(rect.right - window.innerWidth) <= 1;
+          }),
+        { timeout: 3000, intervals: [50] },
+      )
+      .toBe(true);
+    const drawerBox = await deliveryDrawer.evaluate((dlg) => ({
+      h1Width: Math.round(dlg.querySelector("h1")?.getBoundingClientRect().width ?? 0),
+      closeRight: Math.round(
+        dlg.querySelector('button[aria-label="Close drawer"]')?.getBoundingClientRect().right ?? 0,
+      ),
+      innerWidth: window.innerWidth,
+    }));
+    expect(drawerBox.closeRight).toBeLessThanOrEqual(drawerBox.innerWidth);
+    expect(drawerBox.h1Width).toBeGreaterThanOrEqual(80);
+
+    // Jump from DeliveryDrawer to RecordDrawer via header Record History button
+    await deliveryDrawer.getByRole("button", { name: /Record History/i }).click();
+    const jumpedRecordDrawer = page.locator("dialog.who-drawer[open]");
+    await expect(jumpedRecordDrawer).toHaveCount(1);
+    await expect(
+      jumpedRecordDrawer.getByRole("heading", { name: STRESS_HOST_IAM, level: 1 }),
+    ).toBeVisible();
+    await jumpedRecordDrawer.getByRole("button", { name: "Close drawer" }).click();
+    await expect(page.locator("dialog.who-drawer[open]")).toHaveCount(0);
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
 });
